@@ -53,6 +53,31 @@ pub const CARGO_DOORWAY_Z: (f32, f32) = (-0.590, 0.345);
 /// Top of the cab and cargo floor.
 pub const FLOOR_Y: f32 = 0.73;
 
+/// Low wall behind the front seats, as `(min, max)`: Blender y -0.655..-0.640, z .737..1.30, from
+/// wall to wall. The player cannot step over it from the cargo floor.
+const PARTITION: (Vec3, Vec3) = (blender(-0.86, -0.640, 0.737), blender(0.86, -0.655, 1.30));
+
+/// Opening in the panel of the partition around the battery, as `(min x, max x, top y)` from the
+/// floor up. The engine tunnel cover fills its own cut-out, so that one hides like the panel.
+const BATTERY_NOTCH: (f32, f32, f32) = (0.428, 0.732, 1.008);
+
+/// Distance along the unit `dir` at which a look from inside the cargo bay meets the panel of the
+/// partition. All in vehicle space. `None` for an eye anywhere else, so that looking from the cab,
+/// from outside and from under the van stays as it is.
+pub fn partition_in_view(eye: Vec3, dir: Vec3) -> Option<f32> {
+    let (lo, hi) = PARTITION;
+    let in_cargo_bay = eye.x.abs() < OUTSIDE_X && eye.y > FLOOR_Y && eye.z > OUTSIDE_REAR_Z && eye.z < lo.z;
+    if !in_cargo_bay || dir.z <= 0.0 {
+        return None;
+    }
+    let distance = ((lo.z + hi.z) * 0.5 - eye.z) / dir.z;
+    let at = eye + dir * distance;
+    let in_panel = at.x >= lo.x && at.x <= hi.x && at.y >= lo.y && at.y <= hi.y;
+    let (x0, x1, top) = BATTERY_NOTCH;
+    let through_notch = at.x > x0 && at.x < x1 && at.y < top;
+    (in_panel && !through_notch).then_some(distance)
+}
+
 /// Vehicle-space spindle axis of a wiper. The glass is bowed, so each side has its own axis:
 /// measured on the model, the blade then stays 1.6 to 4.3 mm off the glass over the whole stroke.
 pub fn wiper_axis(plus_x: bool) -> Vec3 {
@@ -177,6 +202,19 @@ pub fn doorway_colliders() -> impl Iterator<Item = impl Bundle> {
     })
 }
 
+/// The partition behind the front seats, for the player only. Spawn it as a child of the vehicle
+/// root. Like the doorway colliders it weighs nothing and the crosshair ray ignores it.
+pub fn partition_collider() -> impl Bundle {
+    (
+        Name::new("Partition_Player"),
+        compound(&[PARTITION]),
+        ColliderDensity(0.0),
+        Friction::new(0.0).with_combine_rule(CoefficientCombine::Min),
+        CollisionLayers::new(SimLayer::Doorway, [SimLayer::Player]),
+        Transform::IDENTITY,
+    )
+}
+
 /// Switches each doorway between its steps and its leaf as the door opens, closes or comes off.
 /// A leaf that closes on the player waits until they are clear of it, with the steps still there:
 /// a collider that appears around the capsule would throw it up.
@@ -273,6 +311,7 @@ mod tests {
         for collider in doorway_colliders() {
             world.spawn((collider, ChildOf(root)));
         }
+        world.spawn((partition_collider(), ChildOf(root)));
         for (door, ..) in doorways() {
             let part = DetachablePart {
                 name: door.to_owned(),
@@ -416,6 +455,40 @@ mod tests {
     }
 
     #[test]
+    fn the_partition_keeps_the_cargo_bay_from_the_cab() {
+        assert!(PARTITION.0.abs_diff_eq(Vec3::new(-0.86, 0.737, 0.640), 1e-6), "{PARTITION:?}");
+        assert!(PARTITION.1.abs_diff_eq(Vec3::new(0.86, 1.30, 0.655), 1e-6), "{PARTITION:?}");
+        // Forward from the cargo doorway and back from the cab, on both sides of the engine cover.
+        for x in [-0.45, 0.45] {
+            for (from, dir) in [(-0.4, Vec3::Z), (1.3, Vec3::NEG_Z)] {
+                let p = walk(None, Vec3::new(x, 1.75, from), dir, 1.0);
+                assert!((p.z > 0.655) == (from > 0.655), "crossed the partition from z {from} to {p}");
+                assert!((p.z - 0.6475).abs() < 0.45, "never reached the partition: {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_partition_hides_the_cab_only_from_the_cargo_bay() {
+        let meets = |eye: Vec3, at: Vec3| partition_in_view(eye, (at - eye).normalize()).is_some();
+        let eye = Vec3::new(0.1, 1.6, -0.3);
+        // The foot of the cab seats and a doghouse latch are behind the panel.
+        assert!(meets(eye, Vec3::new(0.6, 0.8, 1.2)));
+        assert!(meets(eye, Vec3::new(0.31, 0.75, 0.82)));
+        // So is what lies beyond the engine tunnel cover.
+        assert!(meets(Vec3::new(0.0, 1.2, 0.3), Vec3::new(0.0, 0.5, 1.0)));
+        assert!(meets(Vec3::new(-0.3, 1.85, -0.4), Vec3::new(0.22, 0.9, 0.65)));
+        // Over the top, through the battery notch and away from the cab the view is free.
+        assert!(!meets(eye, Vec3::new(0.6, 1.5, 1.2)));
+        assert!(!meets(Vec3::new(0.58, 1.1, 0.3), Vec3::new(0.58, 0.9, 1.0)));
+        assert!(!meets(eye, Vec3::new(0.0, 1.0, -1.5)));
+        // Nor is anything changed for an eye in the cab, outside the van or under it.
+        for eye in [Vec3::new(0.6, 1.6, 1.05), Vec3::new(1.5, 1.6, 0.3), Vec3::new(0.3, 1.6, -2.6), Vec3::new(0.3, 0.3, 0.2)] {
+            assert!(!meets(eye, Vec3::new(0.0, 1.0, 1.0)), "{eye}");
+        }
+    }
+
+    #[test]
     fn chassis_leaves_the_doorways_free() {
         // Air from just above the floor to the roof, across the depth of the wall.
         for (z, s) in [(CAB_DOORWAY_Z, -1.0), (CAB_DOORWAY_Z, 1.0), (CARGO_DOORWAY_Z, -1.0)] {
@@ -450,6 +523,7 @@ mod tests {
                 .spawn((RigidBody::Dynamic, chassis_collider(), Mass(1880.0), com, inertia))
                 .id();
             if doorways {
+                world.spawn((partition_collider(), ChildOf(root)));
                 for collider in doorway_colliders() {
                     let child = world.spawn((collider, ChildOf(root))).id();
                     world.entity_mut(child).remove::<ColliderDisabled>();

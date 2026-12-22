@@ -1,5 +1,6 @@
 //! Runs the real game, points the player's camera at the van, opens the doors, runs the wipers,
-//! saves screenshots and prints what the crosshair reports on every door handle.
+//! opens the glovebox, folds the table and winds a window down, saves screenshots and prints what
+//! the crosshair reports on every door handle.
 //!
 //! `cargo run --example qa_shots -- OUT_DIR`
 
@@ -27,10 +28,15 @@ struct Shot {
     doors: bool,
     wipers: bool,
     lights: bool,
+    glovebox: bool,
+    table_folded: bool,
+    /// Turns of the driver's window crank, and whether the key and the dome lamps are on.
+    window_turns: f32,
+    cab_on: bool,
 }
 
 const fn shot(name: &'static str, eye: Vec3, look: Vec3) -> Shot {
-    Shot { name, eye, look, doors: false, wipers: false, lights: false }
+    Shot { name, eye, look, doors: false, wipers: false, lights: false, glovebox: false, table_folded: false, window_turns: 0.0, cab_on: false }
 }
 
 const SHOTS: &[Shot] = &[
@@ -42,6 +48,13 @@ const SHOTS: &[Shot] = &[
     Shot { wipers: true, ..shot("06_wipers", b(0.6, -3.6, 1.75), b(0.0, -1.8, 1.55)) },
     Shot { doors: true, ..shot("07_doors_left", b(-4.2, -2.6, 1.8), b(0.0, 0.0, 0.95)) },
     Shot { doors: true, ..shot("08_doors_rear", b(2.6, 4.6, 1.8), b(0.0, 0.6, 0.95)) },
+    Shot { cab_on: true, ..shot("09_dash", b(0.615, -1.05, 1.62), b(0.55, -1.9, 1.18)) },
+    Shot { cab_on: true, glovebox: true, ..shot("10_glovebox", b(-0.45, -0.95, 1.55), b(-0.45, -1.8, 1.10)) },
+    Shot { cab_on: true, ..shot("11_cargo_front", b(0.0, 1.75, 1.60), b(0.0, -0.8, 1.0)) },
+    Shot { cab_on: true, table_folded: true, ..shot("12_table_folded", b(0.0, 1.0, 1.55), b(0.0, -0.7, 1.0)) },
+    Shot { cab_on: true, ..shot("13_cargo_rear", b(0.0, -0.40, 1.65), b(0.0, 1.9, 1.0)) },
+    shot("14_window_up", b(2.6, -1.9, 1.65), b(0.9, -1.2, 1.45)),
+    Shot { window_turns: 5.0, ..shot("15_window_down", b(2.6, -1.9, 1.65), b(0.9, -1.2, 1.45)) },
 ];
 
 const HANDLES: &[(&str, Vec3)] = &[
@@ -133,19 +146,33 @@ fn drive(
     if let Some(s) = SHOTS.get(qa.step) {
         aim(van.transform_point(s.eye), van.transform_point(s.look));
         for mut h in &mut hinges {
-            if !matches!(h.kind, HingeKind::EngineDoghouse | HingeKind::GloveboxLid) {
-                h.is_open = s.doors;
+            match h.kind {
+                HingeKind::EngineDoghouse => {}
+                HingeKind::GloveboxLid => h.is_open = s.glovebox,
+                HingeKind::FoldingTable => h.is_open = s.table_folded,
+                _ => h.is_open = s.doors,
             }
         }
+        cab.window_crank_l_turns = s.window_turns;
+        cab.cabin_light_on = s.cab_on;
+        sim.ignition_on = s.cab_on || s.wipers;
         sim.headlights_on = s.lights;
         if s.wipers {
             (cab.ignition_pos, cab.wiper_mode) = (IgnitionPos::Acc, WiperMode::Slow);
         } else {
-            (cab.ignition_pos, cab.wiper_mode) = (IgnitionPos::Off, WiperMode::Off);
+            let key = if s.cab_on { IgnitionPos::Acc } else { IgnitionPos::Off };
+            (cab.ignition_pos, cab.wiper_mode) = (key, WiperMode::Off);
         }
         let ready = qa.frame > SETTLE && (!s.wipers || cab.wiper_angle > 0.90);
         if ready {
             println!("QA shot {} wiper {:.2}", s.name, cab.wiper_angle);
+            for name in ["Part_Door_Glass_FR", "Part_Body_GloveboxLid", "Part_Body_FoldingTable"] {
+                if let Some(g) = registry.parts_by_name.get(name).and_then(|e| globals.get(*e).ok()) {
+                    let at = van.affine().inverse().transform_point3(g.translation());
+                    let up = van.rotation().inverse() * (g.rotation() * Vec3::Y);
+                    println!("QA part {name} at {at:.3} up {up:.3}");
+                }
+            }
             commands
                 .spawn(Screenshot::primary_window())
                 .observe(save_to_disk(format!("{}/{}.png", qa.dir, s.name)));

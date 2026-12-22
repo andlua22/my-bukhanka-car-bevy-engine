@@ -508,3 +508,147 @@ fn phase_0a_parts_are_exported() {
     }
     check("Phase 0A part list", bad);
 }
+
+fn parent_name<'a>(g: &'a Glb, n: &Node) -> Option<&'a str> {
+    n.parent.map(|p| g.nodes[p].name.as_str())
+}
+
+/// The game drives the pane on the +X side with `WindowCrank_L` and the one on -X with `_R`.
+#[test]
+fn window_cranks_hang_on_the_doors_of_their_side() {
+    let g = body();
+    let mut bad = Vec::new();
+    for (crank, door, side) in [
+        ("Part_Door_WindowCrank_L", "Part_Body_Door_FR", 1.0),
+        ("Part_Door_WindowCrank_R", "Part_Body_Door_FL", -1.0),
+    ] {
+        let n = g.node(crank).unwrap_or_else(|| panic!("{crank} is missing"));
+        if parent_name(g, n) != Some(door) || n.world.w_axis.x * side <= 0.0 {
+            bad.push(format!("{crank}: under {:?} at x = {:.3}", parent_name(g, n), n.world.w_axis.x));
+        }
+    }
+    check("window cranks", bad);
+}
+
+/// The game turns a needle about its local Z from the pose it was exported in.
+#[test]
+fn needles_are_built_to_turn_about_their_z() {
+    let g = body();
+    let mut bad = Vec::new();
+    for needle in ["Speed", "Temp", "Oil", "Amp", "Fuel"] {
+        let name = format!("Part_Needle_{needle}");
+        let n = g.node(&name).unwrap_or_else(|| panic!("{name} is missing"));
+        let (_, rest, at) = n.local.to_scale_rotation_translation();
+        let mesh = g.mesh_bounds(n, Mat4::IDENTITY).unwrap();
+        // The dial faces the driver, who sits on +X.
+        if !(rest * Vec3::Z).abs_diff_eq(Vec3::Z, 1e-3) || at.x <= 0.0 {
+            bad.push(format!("{name}: rest {rest} at {at}"));
+        }
+        if mesh.hi.y < 0.01 || mesh.hi.y < -mesh.lo.y {
+            bad.push(format!("{name}: does not point up from its origin, {mesh:?}"));
+        }
+    }
+    check("gauge needles", bad);
+}
+
+#[test]
+fn glovebox_lid_hinges_on_its_bottom_edge() {
+    let g = body();
+    let lid = g.node("Part_Body_GloveboxLid").expect("Part_Body_GloveboxLid is missing");
+    let b = g.mesh_bounds(lid, Mat4::IDENTITY).unwrap();
+    assert!(b.lo.y > -0.02 && b.hi.y > 0.10, "the lid does not stand up from its hinge: {b:?}");
+}
+
+/// Rules for the door panes, the folding table and the rear lamp. A body without them passes.
+#[test]
+fn optional_interior_parts_are_built_as_the_game_reads_them() {
+    let g = body();
+    let mut bad = Vec::new();
+    for side in ["FL", "FR"] {
+        let name = format!("Part_Door_Glass_{side}");
+        let Some(glass) = g.node(&name) else { continue };
+        if parent_name(g, glass) != Some(&format!("Part_Body_Door_{side}")) {
+            bad.push(format!("{name} is under {:?}", parent_name(g, glass)));
+        }
+        let anchor = format!("Anchor_GlassDown_{side}");
+        match g.node(&anchor) {
+            Some(a) if parent_name(g, a) == Some(&name) => {
+                let travel = a.world.w_axis.truncate() - glass.world.w_axis.truncate();
+                if !(0.30..=0.40).contains(&travel.length()) || travel.y > -0.30 {
+                    bad.push(format!("{anchor}: travel {travel} is not about 0.36 m down"));
+                }
+            }
+            _ => bad.push(format!("{anchor} is not a child of {name}")),
+        }
+    }
+    if let Some(table) = g.node("Part_Body_FoldingTable") {
+        let b = g.mesh_bounds(table, table.world).unwrap();
+        let hinge = table.world.w_axis.truncate();
+        // Deployed: flat, and reaching back from a hinge behind the partition (Bevy z <= 0.64).
+        if b.hi.y - b.lo.y >= b.hi.z - b.lo.z || (b.hi.z - hinge.z).abs() > 0.05 || hinge.z > 0.645 {
+            bad.push(format!("Part_Body_FoldingTable: hinge {hinge}, mesh {b:?}"));
+        }
+        if g.node("Leg_FoldingTable").and_then(|l| parent_name(g, l)) != Some("Part_Body_FoldingTable") {
+            bad.push("Leg_FoldingTable is not a child of the table".to_owned());
+        }
+        // Folded as the game does it: the table by -1.57 about X, the leg by -1.57 more on the table.
+        let turn = |about: Vec3| {
+            Mat4::from_translation(about) * Mat4::from_rotation_x(-1.57) * Mat4::from_translation(-about)
+        };
+        let leg = g.node("Leg_FoldingTable").map(|l| (l, turn(hinge) * turn(l.world.w_axis.truncate()) * l.world));
+        for (node, m) in std::iter::once((table, turn(hinge) * table.world)).chain(leg) {
+            let Some(f) = g.mesh_bounds(node, m) else { continue };
+            // The partition's rear face is at Bevy z 0.640.
+            if f.hi.z > 0.6405 {
+                bad.push(format!("folded, {} goes into the partition: z up to {}", node.name, f.hi.z));
+            }
+            if node.name == "Part_Body_FoldingTable" && f.hi.y > hinge.y + 0.02 {
+                bad.push(format!("folded, the table does not hang below its hinge: {f:?}"));
+            }
+        }
+        for side in ["L", "R"] {
+            let socket = format!("Socket_Bolt_M6_FoldTable_{side}");
+            if g.node(&socket).and_then(|s| parent_name(g, s)) != Some("Part_Body_FoldingTable") {
+                bad.push(format!("{socket} is not a child of the table"));
+            }
+        }
+    }
+    if let Some(lamp) = g.node("Part_Elec_CabinLamp_Rear") {
+        let at = lamp.world.w_axis.truncate();
+        if at.y < 1.85 || at.z > -0.8 {
+            bad.push(format!("Part_Elec_CabinLamp_Rear is not on the rear ceiling: {at}"));
+        }
+    }
+    check("interior parts", bad);
+}
+
+/// Names that Phase 0B adds and removes.
+#[test]
+fn phase_0b_parts_are_exported() {
+    let names: BTreeSet<&str> = glbs().iter().flat_map(|g| &g.nodes).map(|n| n.name.as_str()).collect();
+    let mut bad = Vec::new();
+    let new = "Part_Door_Glass_FL Part_Door_Glass_FR Anchor_GlassDown_FL Anchor_GlassDown_FR \
+        Part_Body_FoldingTable Leg_FoldingTable Socket_Bolt_M6_FoldTable_L Socket_Bolt_M6_FoldTable_R \
+        Part_Elec_CabinLamp_Rear Socket_Bolt_M6_CabinLampRear Socket_Bolt_M6_IgnSw Bolt_M6_IgnSw \
+        Anchor_Glovebox Anchor_SteeringWheel_Grip_L Anchor_SteeringWheel_Grip_R";
+    bad.extend(new.split_whitespace().filter(|n| !names.contains(n)).map(|n| format!("{n} is missing")));
+    if names.contains("Part_Elec_IgnitionSwitch") {
+        bad.push("Part_Elec_IgnitionSwitch should be gone".to_owned());
+    }
+    let g = body();
+    let key = g.node("Part_Switch_IgnitionKey").expect("Part_Switch_IgnitionKey is missing");
+    if let Some(socket) = g.node("Socket_Bolt_M6_IgnSw") {
+        let below = key.world.w_axis.y - socket.world.w_axis.y;
+        if parent_name(g, socket) != Some("Part_Switch_IgnitionKey") || !(0.015..=0.04).contains(&below) {
+            bad.push(format!("Socket_Bolt_M6_IgnSw: under {:?}, {below:.3} m below the key", parent_name(g, socket)));
+        }
+    }
+    for needle in ["Speed", "Temp", "Oil", "Amp", "Fuel"] {
+        let name = format!("Part_Needle_{needle}");
+        let rest = g.node(&name).map(|n| n.local.to_scale_rotation_translation().1);
+        if !rest.is_some_and(|r| r.abs_diff_eq(Quat::IDENTITY, 1e-4)) {
+            bad.push(format!("{name}: rest rotation is {rest:?}, not identity"));
+        }
+    }
+    check("Phase 0B part list", bad);
+}

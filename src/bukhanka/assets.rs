@@ -142,6 +142,8 @@ pub struct ParsedColliderProxy {
 pub struct AnimGaugeNeedle {
     pub kind: GaugeKind,
     pub rest_rotation: Quat,
+    /// Smoothed position on the scale, `0..=1`.
+    pub shown: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +222,16 @@ pub enum HingeKind {
     GloveboxLid,
     ToolboxLid,
     BackpackFlap,
+    /// Rest pose is the deployed table, "open" is folded up.
+    FoldingTable,
+}
+
+/// Child mesh that turns about its own X axis as the hinge of its parent moves.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct HingeFollower {
+    /// Angle at the parent's full travel.
+    pub angle_rad: f32,
+    pub closed_rotation: Quat,
 }
 
 /// Extending hydraulic piston child on `Tool_BottleJack` (2T) and `Tool_BottleJack_5T` (5T).
@@ -464,6 +476,7 @@ fn spawn_bukhanka_modules(
     for collider in body_layout::doorway_colliders() {
         commands.spawn((collider, ChildOf(root)));
     }
+    commands.spawn((body_layout::partition_collider(), ChildOf(root)));
 
     for (module, path) in BUKHANKA_GLBS {
         let scene_handle: Handle<WorldAsset> = asset_server.load(*path);
@@ -806,11 +819,8 @@ pub(crate) fn on_module_scene_ready(
                     Collider::cuboid(0.52, 0.112, 0.03),
                 ));
             } else if n == "Part_Body_GrabHandle" {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.32, 0.10, 0.10),
-                ));
+                // As thin as the bar: the glovebox lid ends 3 mm below it.
+                spawn_pick_child(&mut commands, ent, n, Collider::cuboid(0.40, 0.034, 0.08), Vec3::new(0.0, 0.0, -0.022));
             } else if n.starts_with("Part_Body_FloorMat_") {
                 commands.entity(ent).insert((
                     Sensor,
@@ -823,32 +833,26 @@ pub(crate) fn on_module_scene_ready(
                     CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
                     Collider::cuboid(0.42, 0.14, 0.08),
                 ));
-            } else if n == "Part_Body_RearViewMirror" || n == "Part_Elec_CabinLamp" {
+            } else if n == "Part_Body_RearViewMirror" || n == "Part_Elec_CabinLamp" || n == "Part_Elec_CabinLamp_Rear" {
                 commands.entity(ent).insert((
                     Sensor,
                     CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
                     Collider::sphere(0.11),
                 ));
             } else if n == "Part_Body_GloveboxLid" {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.48, 0.16, 0.06),
-                ));
+                // The origin is the bottom hinge: the box covers the lid standing up from it.
+                spawn_pick_child(&mut commands, ent, n, Collider::cuboid(0.50, 0.146, 0.045), Vec3::new(0.0, 0.075, -0.008));
             }
             // The windscreen is bowed: its own triangles leave the space behind the glass free, a hull would not.
+            // Door panes and the table use their triangles too when the body has no proxy for them.
             let has_proxy = children_q.get(ent).is_ok_and(|chs| {
                 chs.iter().any(|c| names_q.get(c).is_ok_and(|cn| cn.as_str().starts_with("Col_")))
             });
-            if n == "Part_Body_Windshield"
+            if (n == "Part_Body_Windshield" || n == "Part_Body_FoldingTable" || n.starts_with("Part_Door_Glass_"))
                 && !has_proxy
                 && let Some(collider) = build_mesh_collider(ent, n, &children_q, &names_q, &mesh_q, &meshes)
             {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    collider,
-                ));
+                spawn_pick_child(&mut commands, ent, n, collider, Vec3::ZERO);
             }
             if let Some(cond_label) = consumable_condition_label(n) {
                 commands.entity(ent).insert(PartCondition {
@@ -856,6 +860,11 @@ pub(crate) fn on_module_scene_ready(
                     condition: 1.0,
                 });
             }
+        } else if n == "Leg_FoldingTable" {
+            commands.entity(ent).insert(HingeFollower {
+                angle_rad: -1.57,
+                closed_rotation: transforms_q.get(ent).map_or(Quat::IDENTITY, |t| t.rotation),
+            });
         } else if n.starts_with("Conn_") {
             commands.entity(ent).insert((
                 WiringConnector {
@@ -926,6 +935,16 @@ pub(crate) fn on_module_scene_ready(
 
         if let Some(part_ent) = parent_part {
             part_bolts.entry(part_ent).or_default().push(ent);
+            // The screws that hold a switch or latch do not turn with it: hang their sockets on the
+            // panel behind it. The control still owns them.
+            if names_q.get(part_ent).is_ok_and(|n| cab_control_kind(n.as_str()).is_some())
+                && parents_q.get(ent).is_ok_and(|p| p.parent() == part_ent)
+                && let Ok(panel) = parents_q.get(part_ent)
+            {
+                let at = transforms_q.get(part_ent).copied().unwrap_or_default()
+                    * transforms_q.get(ent).copied().unwrap_or_default();
+                commands.entity(ent).insert((ChildOf(panel.parent()), at));
+            }
         }
         registry.sockets_by_name.insert(n.to_owned(), ent);
         registry.sockets_count += 1;
@@ -958,6 +977,21 @@ pub(crate) fn on_module_scene_ready(
         registry.harnesses_count,
         registry.anchors_by_name.len(),
     );
+}
+
+/// Pick volume of a part without a `Col_*` proxy, at `offset` from its origin. It is a child like a
+/// proxy, so that a refitted part loses the box it had as a loose item.
+fn spawn_pick_child(commands: &mut Commands, part: Entity, name: &str, collider: Collider, offset: Vec3) {
+    commands.spawn((
+        Name::new(format!("Pick_{name}")),
+        ParsedColliderProxy { source_name: name.to_owned() },
+        Sensor,
+        CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
+        collider,
+        ColliderDensity(0.0),
+        Transform::from_translation(offset),
+        ChildOf(part),
+    ));
 }
 
 /// Transform of a loaded node in vehicle space. Module scene roots sit at the vehicle origin.
@@ -1137,6 +1171,12 @@ fn estimate_part_mass_kg(name: &str) -> f32 {
         3.0
     } else if name.contains("Radiator") && !name.contains("Hose") {
         12.5
+    } else if name.contains("Door_Glass") {
+        3.0
+    } else if name.contains("FoldingTable") {
+        4.0
+    } else if name.contains("CabinLamp_Rear") {
+        0.3
     } else if name.contains("Door") {
         22.0
     } else if name.contains("Body_Windshield") {
@@ -1175,6 +1215,7 @@ fn tag_animated_or_hinged(
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Speedo,
                 rest_rotation: local_rot,
+                shown: 0.0,
             });
             true
         }
@@ -1182,6 +1223,7 @@ fn tag_animated_or_hinged(
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Temp,
                 rest_rotation: local_rot,
+                shown: 0.0,
             });
             true
         }
@@ -1189,6 +1231,7 @@ fn tag_animated_or_hinged(
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Oil,
                 rest_rotation: local_rot,
+                shown: 0.0,
             });
             true
         }
@@ -1196,6 +1239,7 @@ fn tag_animated_or_hinged(
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Ammeter,
                 rest_rotation: local_rot,
+                shown: 0.5,
             });
             true
         }
@@ -1203,6 +1247,7 @@ fn tag_animated_or_hinged(
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Fuel,
                 rest_rotation: local_rot,
+                shown: 0.0,
             });
             true
         }
@@ -1363,7 +1408,19 @@ fn tag_animated_or_hinged(
                 kind: HingeKind::GloveboxLid,
                 axis: Vec3::X,
                 closed_rotation: local_rot,
-                open_angle_rad: 1.42,
+                open_angle_rad: -1.42,
+                progress: 0.0,
+                is_open: false,
+            });
+            true
+        }
+        "Part_Body_FoldingTable" => {
+            commands.entity(ent).insert(HingePart {
+                kind: HingeKind::FoldingTable,
+                axis: Vec3::X,
+                closed_rotation: local_rot,
+                // The table reaches back (-Z) from its hinge and folds down behind the partition.
+                open_angle_rad: -1.57,
                 progress: 0.0,
                 is_open: false,
             });
@@ -1404,21 +1461,28 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Switch_IgnitionKey" => tag_cab_ctrl(commands, ent, CabControlKind::IgnitionKey, local_tf),
-        "Part_Switch_Headlights" => tag_cab_ctrl(commands, ent, CabControlKind::HeadlightsSwitch, local_tf),
-        "Part_Switch_Wipers" => tag_cab_ctrl(commands, ent, CabControlKind::WipersSwitch, local_tf),
-        "Part_Switch_HeaterFan" => tag_cab_ctrl(commands, ent, CabControlKind::HeaterFanSwitch, local_tf),
-        "Part_Switch_CabinLight" => tag_cab_ctrl(commands, ent, CabControlKind::CabinLightSwitch, local_tf),
-        "Part_Lever_Choke" => tag_cab_ctrl(commands, ent, CabControlKind::ChokeLever, local_tf),
-        "Part_Lever_FuelTankSelector" => tag_cab_ctrl(commands, ent, CabControlKind::FuelTankSelector, local_tf),
-        "Part_Door_WindowCrank_L" => tag_cab_ctrl(commands, ent, CabControlKind::WindowCrankL, local_tf),
-        "Part_Door_WindowCrank_R" => tag_cab_ctrl(commands, ent, CabControlKind::WindowCrankR, local_tf),
-        "Part_Doghouse_Latch_1" => tag_cab_ctrl(commands, ent, CabControlKind::DoghouseLatch(1), local_tf),
-        "Part_Doghouse_Latch_2" => tag_cab_ctrl(commands, ent, CabControlKind::DoghouseLatch(2), local_tf),
-        "Part_Doghouse_Latch_3" => tag_cab_ctrl(commands, ent, CabControlKind::DoghouseLatch(3), local_tf),
-        "Part_Doghouse_Latch_4" => tag_cab_ctrl(commands, ent, CabControlKind::DoghouseLatch(4), local_tf),
-        _ => false,
+        _ => cab_control_kind(name).is_some_and(|kind| tag_cab_ctrl(commands, ent, kind, local_tf)),
     }
+}
+
+/// The interactive control a node is, if any. `_L` window crank and latches 1-2 are on +X.
+fn cab_control_kind(name: &str) -> Option<CabControlKind> {
+    Some(match name {
+        "Part_Switch_IgnitionKey" => CabControlKind::IgnitionKey,
+        "Part_Switch_Headlights" => CabControlKind::HeadlightsSwitch,
+        "Part_Switch_Wipers" => CabControlKind::WipersSwitch,
+        "Part_Switch_HeaterFan" => CabControlKind::HeaterFanSwitch,
+        "Part_Switch_CabinLight" => CabControlKind::CabinLightSwitch,
+        "Part_Lever_Choke" => CabControlKind::ChokeLever,
+        "Part_Lever_FuelTankSelector" => CabControlKind::FuelTankSelector,
+        "Part_Door_WindowCrank_L" => CabControlKind::WindowCrankL,
+        "Part_Door_WindowCrank_R" => CabControlKind::WindowCrankR,
+        "Part_Doghouse_Latch_1" => CabControlKind::DoghouseLatch(1),
+        "Part_Doghouse_Latch_2" => CabControlKind::DoghouseLatch(2),
+        "Part_Doghouse_Latch_3" => CabControlKind::DoghouseLatch(3),
+        "Part_Doghouse_Latch_4" => CabControlKind::DoghouseLatch(4),
+        _ => return None,
+    })
 }
 
 fn tag_cab_ctrl(commands: &mut Commands, ent: Entity, kind: CabControlKind, local_tf: Transform) -> bool {
@@ -1614,5 +1678,76 @@ mod tests {
         assert_eq!(reg.anchor_or("Anchor_DoorHandle_FR", Vec3::ONE), Vec3::ONE);
         assert_eq!(reg.missing_anchors.lock().unwrap().len(), 1);
         assert!(!reg.vehicle_ready, "one module is not the whole vehicle");
+    }
+
+    /// The 0B nodes as the loader meets them: a table with its leg and a screwed-on switch.
+    #[test]
+    fn table_leg_and_switch_screws_are_wired_up() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            TransformPlugin,
+            bevy::mesh::MeshPlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+        ))
+        .init_asset::<StandardMaterial>()
+        .init_resource::<FastenerLibrary>()
+        .init_resource::<BukhankaRegistry>()
+        .init_resource::<WorkshopSpawnQueue>()
+        .add_observer(on_module_scene_ready);
+        app.finish();
+        app.cleanup();
+        let mut scene = World::new();
+        let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
+        let mut node = |name: &str, at: Vec3, parent: Entity| {
+            scene.spawn((Name::new(name.to_owned()), Transform::from_translation(at), Visibility::default(), ChildOf(parent))).id()
+        };
+        let table = node("Part_Body_FoldingTable", Vec3::new(0.0, 1.25, 0.62), top);
+        node("Leg_FoldingTable", Vec3::new(0.0, -0.02, -0.3), table);
+        let key = node("Part_Switch_IgnitionKey", Vec3::new(0.33, 1.22, 1.76), top);
+        node("Socket_Bolt_M6_IgnSw", Vec3::new(0.0, -0.025, 0.0), key);
+        let scene = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
+        app.world_mut().spawn((
+            Name::new("Module_BodyBukhanka"),
+            ModuleSceneRoot { module: VehicleModule::BodyBukhanka, parsed: false },
+            WorldAssetRoot(scene),
+            Transform::IDENTITY,
+        ));
+        for _ in 0..4 {
+            app.update();
+        }
+        let reg = app.world().resource::<BukhankaRegistry>();
+        let (table, key) = (reg.parts_by_name["Part_Body_FoldingTable"], reg.parts_by_name["Part_Switch_IgnitionKey"]);
+        let socket = reg.sockets_by_name["Socket_Bolt_M6_IgnSw"];
+        let hinge = app.world().get::<HingePart>(table).unwrap();
+        assert_eq!((hinge.kind, hinge.axis, hinge.open_angle_rad, hinge.is_open), (HingeKind::FoldingTable, Vec3::X, -1.57, false));
+        let folded = Quat::from_axis_angle(hinge.axis, hinge.open_angle_rad) * Vec3::NEG_Z;
+        assert!(folded.abs_diff_eq(Vec3::NEG_Y, 1e-3), "the folded table points {folded}, not down");
+        let mut legs = app.world_mut().query::<(&HingeFollower, &ChildOf)>();
+        let (leg, of) = legs.single(app.world()).unwrap();
+        assert_eq!((leg.angle_rad, of.parent()), (-1.57, table));
+        // The key still owns its screw, but the screw hangs on the dash and keeps its place.
+        assert_eq!(app.world().get::<DetachablePart>(key).unwrap().required_bolts, [socket]);
+        assert_ne!(app.world().get::<ChildOf>(socket).unwrap().parent(), key);
+        let at = app.world().get::<Transform>(socket).unwrap().translation;
+        assert!(at.abs_diff_eq(Vec3::new(0.33, 1.195, 1.76), 1e-5), "{at}");
+
+        // Turned to START, the key leaves its screw where it was.
+        use super::super::cab_controls::{CabControlsState, IgnitionPos, animate_cab_controls_and_wipers};
+        app.init_resource::<CabControlsState>()
+            .init_resource::<super::super::engine_sim::EngineSimState>()
+            .init_resource::<super::super::fluids::VehicleFluids>()
+            .add_systems(Update, animate_cab_controls_and_wipers)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(100)));
+        app.update();
+        let pose = |app: &App, e: Entity| app.world().get::<GlobalTransform>(e).unwrap().compute_transform();
+        let (key_off, screw_off) = (pose(&app, key), pose(&app, socket));
+        app.world_mut().resource_mut::<CabControlsState>().ignition_pos = IgnitionPos::Start;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(pose(&app, key).rotation.angle_between(key_off.rotation) > 1.0, "the key did not turn");
+        assert_eq!(pose(&app, socket), screw_off);
     }
 }

@@ -84,6 +84,10 @@ fn part_passport_mass(name: &str) -> (f32, Vec3) {
         "Part_Body_RearDoor_R" => (21.0, layout::REAR_DOOR_R),
         "Part_Body_Bumper_Front" => (24.0, layout::BUMPER_FRONT),
         "Part_Body_Bumper_Rear" => (20.0, layout::BUMPER_REAR),
+        "Part_Door_Glass_FL" => (3.0, layout::DOOR_FL + Vec3::Y * 0.40),
+        "Part_Door_Glass_FR" => (3.0, layout::DOOR_FR + Vec3::Y * 0.40),
+        "Part_Body_FoldingTable" => (4.0, layout::blender(0.0, -0.40, 1.20)),
+        "Part_Elec_CabinLamp_Rear" => (0.3, layout::blender(0.0, 1.20, 2.03)),
         "Part_Body_Seat_Driver" => (17.0, Vec3::new(0.636, 1.05, 1.18)),
         "Part_Body_Seat_Passenger" => (17.0, Vec3::new(-0.651, 1.05, 1.18)),
         "Part_Body_Seat_RearBench_L" => (24.0, Vec3::new(-0.664, 0.98, -1.22)),
@@ -102,10 +106,11 @@ fn part_passport_mass(name: &str) -> (f32, Vec3) {
     }
 }
 
-/// Doors and bumpers are weighed where their mesh is, so they follow the exported body.
+/// Doors, their panes and bumpers are weighed where their mesh is, so they follow the exported body.
 fn weighed_at_mesh(name: &str) -> bool {
     [
         "Part_Body_Door_",
+        "Part_Door_Glass_",
         "Part_Body_CargoDoor_",
         "Part_Body_RearDoor_",
         "Part_Body_Bumper_",
@@ -143,7 +148,11 @@ fn recompute_vehicle_mass_and_com(
     let mut points: Vec<(f32, Vec3)> = vec![(75.0, Vec3::new(0.0, 0.90, 0.0))];
 
     for part in &parts_q {
-        if !part.installed {
+        // A pane leaves the van with its door.
+        let carried_off = part
+            .mount_parent
+            .is_some_and(|p| parts_q.get(p).is_ok_and(|parent| !parent.installed));
+        if !part.installed || carried_off {
             continue;
         }
         let (pm, design_pos) = part_passport_mass(&part.name);

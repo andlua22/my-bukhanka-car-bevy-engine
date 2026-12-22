@@ -490,6 +490,8 @@ struct RaycastWorldQueries<'w, 's> {
     children_q: Query<'w, 's, &'static Children>,
     sensors_q: Query<'w, 's, (), With<Sensor>>,
     gtf_q: Query<'w, 's, &'static GlobalTransform>,
+    tf_q: Query<'w, 's, &'static Transform>,
+    shapes_q: Query<'w, 's, &'static Collider>,
     root_marker_q: Query<'w, 's, (), With<super::assets::BukhankaRoot>>,
     registry: Res<'w, BukhankaRegistry>,
 }
@@ -570,6 +572,33 @@ fn update_interaction_raycast(
         .is_some_and(|(p, _, _)| p.kind == WorkshopKind::VehiclePart);
     // Re-install sockets are ONLY interactable (and visible) while a part is actually in the hands.
     all_hits.retain(|h| holding_part || rq.asm_q.get(h.entity).is_err());
+    // The part a hit belongs to. A `Col_*` proxy is a node with a primitive child, both of them
+    // sensors, so the part can be two levels up.
+    let part_of = |mut e: Entity| -> Option<Entity> {
+        for _ in 0..4 {
+            if rq.parts_q.get(e).is_ok() {
+                return Some(e);
+            }
+            e = parents_q.get(e).ok()?.parent();
+        }
+        None
+    };
+    // A lowered pane hangs inside its door: only what is still above its closed lower edge shows.
+    all_hits.retain(|h| {
+        let pane = part_of(h.entity).unwrap_or(h.entity);
+        let Ok((part, _)) = rq.parts_q.get(pane) else {
+            return true;
+        };
+        if !part.installed || !part.name.starts_with("Part_Door_Glass_") {
+            return true;
+        }
+        let (Ok(tf), Ok(gtf), Ok(shape)) = (rq.tf_q.get(pane), rq.gtf_q.get(pane), rq.shapes_q.get(h.entity)) else {
+            return true;
+        };
+        let moved = part.mount_local_tf.rotation.inverse() * (tf.translation - part.mount_local_tf.translation);
+        let at = gtf.affine().inverse().transform_point3(origin + *dir * h.distance);
+        at.y + moved.y >= shape.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0).min.y - 1e-3
+    });
 
     let is_descendant_of = |mut c: Entity, anc: Entity| -> bool {
         for _ in 0..8 {
@@ -612,6 +641,22 @@ fn update_interaction_raycast(
         .and_then(|r| rq.gtf_q.get(r).ok())
         .map(|g| g.compute_transform().compute_affine().inverse());
     let cam_local = veh_inv.map(|inv| inv.transform_point3(origin)).unwrap_or(Vec3::new(0.0, 1.5, 1.2));
+    // The folding table hides what is behind it, and from the cargo bay so does the partition: the
+    // cab seats and latches behind them take no click, not even the controls no panel can hide.
+    if !sim.driving_mode {
+        let table = all_hits.iter().find_map(|h| {
+            let part = part_of(h.entity)?;
+            let (p, _) = rq.parts_q.get(part).ok()?;
+            (p.installed && p.name == "Part_Body_FoldingTable").then_some((part, h.distance))
+        });
+        all_hits.retain(|h| {
+            table.is_none_or(|(table, d)| h.distance <= d || is_descendant_of(h.entity, table))
+        });
+    }
+    let wall = veh_inv
+        .filter(|_| !sim.driving_mode)
+        .and_then(|inv| layout::partition_in_view(cam_local, inv.transform_vector3(*dir).normalize_or_zero()));
+    all_hits.retain(|h| wall.is_none_or(|w| h.distance <= w));
     let doghouse_accessible = rq.registry.doghouse.is_none_or(|de| {
         let open = rq.hinges_q.get(de).is_ok_and(|h| h.progress > 0.35);
         let removed = rq.parts_q.get(de).is_ok_and(|(p, _)| !p.installed);
@@ -797,8 +842,9 @@ fn update_interaction_raycast(
     // A pane is picked through it, anything else behind it stays hidden.
     let is_chassis = |e: Entity| rq.root_marker_q.get(e).is_ok();
     let is_pane = |e: Entity| {
-        let own = rq.parts_q.get(e).or_else(|_| rq.parts_q.get(parents_q.get(e).map_or(e, |p| p.parent())));
-        own.is_ok_and(|(p, _)| p.installed && super::inventory::is_sealed_glass(&p.name))
+        part_of(e)
+            .and_then(|part| rq.parts_q.get(part).ok())
+            .is_some_and(|(p, _)| p.installed && super::inventory::is_sealed_glass(&p.name))
     };
     let first_hit = all_hits.first().map(|first| {
         all_hits
@@ -809,7 +855,19 @@ fn update_interaction_raycast(
             .unwrap_or(first.entity)
     });
 
+    // A cab door's proxy spans its window. With the screwdriver in hand the pane behind it is meant.
+    let pane_in_door = first_hit
+        .filter(|_| !sim.driving_mode && held_kind == Some(WorkshopKind::Screwdriver))
+        .and_then(|first| {
+            let door = part_of(first)?;
+            all_hits.iter().filter(|h| is_pane(h.entity)).find_map(|h| {
+                let pane = part_of(h.entity)?;
+                (parents_q.get(pane).is_ok_and(|p| p.parent() == door)).then_some(h.entity)
+            })
+        });
+
     let hit_entity = prioritized
+        .or(pane_in_door)
         .or(first_hit)
         .or_else(|| {
             if sim.driving_mode {
@@ -822,7 +880,8 @@ fn update_interaction_raycast(
                     origin + dir * 0.12,
                     Quat::IDENTITY,
                     dir,
-                    &ShapeCastConfig::from_max_distance(3.5),
+                    // Not past the partition: the cast starts 0.12 ahead with a radius of 0.05.
+                    &ShapeCastConfig::from_max_distance(wall.map_or(3.5, |w| (w - 0.17).clamp(0.0, 3.5))),
                     &filter,
                 )
                 .map(|h| h.entity)
@@ -1017,9 +1076,19 @@ fn update_interaction_raycast(
                 HingeKind::GloveboxLid => "Glovebox Lid",
                 HingeKind::ToolboxLid => "Toolbox Lid",
                 HingeKind::BackpackFlap => "Backpack Top Flap",
+                HingeKind::FoldingTable => "Folding Table",
             };
+            let is_table = hinge.kind == HingeKind::FoldingTable;
+            // Deployed is the rest pose; "open" is stowed, hanging down behind the partition.
+            let fold = if hinge.is_open { "Raise the table" } else { "Fold the table down" };
             let sub = if (is_door || is_doghouse) && all_bolts_loose {
                 "UNBOLTED! E / Click: Remove into Hands  |  Handle: Open/Close".to_owned()
+            } else if is_table && all_bolts_loose {
+                "UNBOLTED! E / Click: Remove into Hands".to_owned()
+            } else if is_table && tight_cnt > 0 {
+                format!("E / Click: {fold}  |  {tight_cnt}/{total_cnt} bolts tight ({bolt_mm}mm)")
+            } else if is_table {
+                format!("E / Click: {fold}")
             } else if tight_cnt > 0 {
                 format!(
                     "{tight_cnt}/{total_cnt} fasteners still tight ({bolt_mm}mm) — glowing bolts · E: open/close"
@@ -1262,6 +1331,15 @@ mod tests {
     const MIRROR_BOLT: Vec3 = Vec3::new(0.05, -0.15, -0.04);
     const SIDE_GLASS: Vec3 = Vec3::new(0.894, 1.57, 0.567);
     const WINDSCREEN: Vec3 = Vec3::new(0.0, 1.615, 1.781);
+    /// The pane of the cab door, inside the thickness of the leaf's proxy, relative to the door.
+    const DOOR_PANE: Vec3 = Vec3::new(0.0, 0.55, -0.55);
+    const TABLE: Vec3 = Vec3::new(0.0, 1.211, 0.59);
+    const SEAT: Vec3 = Vec3::new(0.615, 0.74, 1.24);
+    const LATCH: Vec3 = Vec3::new(0.308, 0.747, 0.82);
+    const GLOVEBOX: Vec3 = Vec3::new(-0.505, 1.158, 1.762);
+    const GRAB_HANDLE: Vec3 = Vec3::new(-0.505, 1.326, 1.755);
+    /// Eye of someone in the cargo bay.
+    const CARGO_EYE: Vec3 = Vec3::new(0.1, 1.85, -0.4);
 
     struct Rig {
         app: App,
@@ -1270,9 +1348,21 @@ mod tests {
     }
 
     impl Rig {
-        /// A cab door with its mirror and two windows, loaded the way the glTF loader delivers them
-        /// into a van that is not at the origin, with the real crosshair and click systems.
+        /// A cab door with its mirror and two windows, the folding table and the glovebox lid under
+        /// its grab handle. Loaded the way the
+        /// glTF loader delivers them (a `Col_*` mesh is a node with a primitive child of the same
+        /// name) into a van that is not at the origin, with the real crosshair and click systems.
         fn new() -> Self {
+            Self::build(false)
+        }
+
+        /// With the driver seat and a doghouse latch beyond the table. Only for the tests that need
+        /// them: the seat takes clicks through the doors, which no panel hides it from.
+        fn with_cab() -> Self {
+            Self::build(true)
+        }
+
+        fn build(cab: bool) -> Self {
             let mut app = App::new();
             app.add_plugins((
                 MinimalPlugins,
@@ -1313,6 +1403,10 @@ mod tests {
             let leaf = slab(Vec3::new(0.10, 1.30, 0.95), Vec3::new(0.0, 0.18, -0.475));
             let pane = slab(Vec3::new(0.03, 0.42, 0.38), Vec3::ZERO);
             let screen = slab(Vec3::new(1.58, 0.45, 0.01), Vec3::ZERO);
+            let door_pane = slab(Vec3::new(0.01, 0.36, 0.50), Vec3::ZERO);
+            let table_top = slab(Vec3::new(0.56, 0.018, 0.268), Vec3::new(0.0, 0.04, -0.126));
+            let seat_box = slab(Vec3::new(0.47, 0.637, 0.593), Vec3::new(0.021, 0.44, -0.057));
+            let lid = slab(Vec3::new(0.49, 0.146, 0.04), Vec3::new(0.005, 0.076, -0.01));
             let mut scene = World::new();
             let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
             let mut node = |name: &str, tf: Transform, parent: Entity| {
@@ -1322,15 +1416,44 @@ mod tests {
             let bolt = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_z(FRAC_PI_2));
             let door = node("Part_Body_Door_FL", Transform::from_translation(DOOR), top);
             let leaf_node = node("Col_Body_Door_FL", Transform::IDENTITY, door);
+            let leaf_prim = node("Col_Body_Door_FL", Transform::IDENTITY, leaf_node);
             node("Socket_Bolt_M8_Door_FL_Hinge_98", bolt(Vec3::new(-0.05, -0.26, -0.036)), door);
             let mirror = node("Part_Body_Mirror_L", Transform::from_translation(MIRROR), door);
             node("Socket_Bolt_M6_Mirror_L_Top", bolt(MIRROR_BOLT), mirror);
+            let pane_node = node("Part_Door_Glass_FL", Transform::from_translation(DOOR_PANE), door);
+            let pane_prim = node("Part_Door_Glass_FL.Glass", Transform::IDENTITY, pane_node);
             let side = node("Part_Body_SideGlass_L1", Transform::from_translation(SIDE_GLASS), top);
             let side_col = node("Col_Body_SideGlass_L1", Transform::IDENTITY, side);
+            let side_prim = node("Col_Body_SideGlass_L1", Transform::IDENTITY, side_col);
             let front = node("Part_Body_Windshield", Transform::from_translation(WINDSCREEN), top);
             let front_prim = node("Part_Body_Windshield.Glass", Transform::IDENTITY, front);
-            for (ent, mesh) in [(leaf_node, leaf), (side_col, pane), (front_prim, screen)] {
+            let table = node("Part_Body_FoldingTable", Transform::from_translation(TABLE), top);
+            let table_col = node("Col_Body_FoldingTable", Transform::IDENTITY, table);
+            let table_prim = node("Col_Body_FoldingTable", Transform::IDENTITY, table_col);
+            let seat_prim = cab.then(|| {
+                let seat = node("Part_Body_Seat_Driver", Transform::from_translation(SEAT), top);
+                let seat_col = node("Col_Body_Seat_Driver", Transform::IDENTITY, seat);
+                node("Part_Doghouse_Latch_2", Transform::from_translation(LATCH), top);
+                node("Col_Body_Seat_Driver", Transform::IDENTITY, seat_col)
+            });
+            let glovebox = node("Part_Body_GloveboxLid", Transform::from_translation(GLOVEBOX), top);
+            let lid_prim = node("Part_Body_GloveboxLid.Paint", Transform::IDENTITY, glovebox);
+            // On the back of the lid, so that the box of the lid is in front of it.
+            let screw = Transform::from_xyz(-0.21, 0.016, 0.02).with_rotation(Quat::from_rotation_x(FRAC_PI_2));
+            node("Socket_Bolt_M6_Glovebox_L", screw, glovebox);
+            node("Part_Body_GrabHandle", Transform::from_translation(GRAB_HANDLE), top);
+            for (ent, mesh) in [
+                (leaf_prim, leaf),
+                (side_prim, pane),
+                (front_prim, screen),
+                (pane_prim, door_pane),
+                (table_prim, table_top),
+                (lid_prim, lid),
+            ] {
                 scene.entity_mut(ent).insert(mesh);
+            }
+            if let Some(ent) = seat_prim {
+                scene.entity_mut(ent).insert(seat_box);
             }
             let scene = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
 
@@ -1395,6 +1518,22 @@ mod tests {
         fn click(&mut self) {
             self.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
             self.run(3);
+        }
+
+        /// Puts a flat screwdriver in the hand.
+        fn take_screwdriver(&mut self) -> Entity {
+            let tool = PhysicalItem {
+                label: "Screwdriver Flat".to_owned(),
+                kind: WorkshopKind::Screwdriver,
+                weight_kg: 0.2,
+                volume_l: 0.2,
+                size: ItemSizeClass::Small,
+                stowed_in: None,
+                hung_on: None,
+            };
+            let tool = self.app.world_mut().spawn((tool, Transform::IDENTITY, Visibility::default())).id();
+            self.app.world_mut().resource_mut::<HandsState>().main_hand = Some(tool);
+            tool
         }
 
         fn hand(&self) -> Option<Entity> {
@@ -1518,7 +1657,17 @@ mod tests {
         ] {
             let mut r = Rig::new();
             let (glass, root) = (r.part(name), r.root);
-            assert_eq!(r.app.world_mut().query::<&ParsedColliderProxy>().iter(r.app.world()).count(), 2);
+            // The exported proxies are a node and its primitive, the pane and the windscreen get one.
+            let proxies: Vec<String> = r
+                .app
+                .world_mut()
+                .query::<&ParsedColliderProxy>()
+                .iter(r.app.world())
+                .map(|p| p.source_name.clone())
+                .collect();
+            for (proxy, n) in [("Col_Body_SideGlass_L1", 2), ("Part_Body_Windshield", 1), ("Part_Door_Glass_FL", 1)] {
+                assert_eq!(proxies.iter().filter(|p| *p == proxy).count(), n, "{proxy}");
+            }
             // Also low, where the chassis collider stands in front of the pane, and from inside.
             for view in [out - Vec3::Y * 0.12, -out * 0.5, out] {
                 let spot = at - Vec3::Y * 0.12;
@@ -1531,17 +1680,7 @@ mod tests {
             r.click();
             assert!(r.installed(glass) && r.hand().is_none(), "{name} came off with bare hands");
 
-            let tool = PhysicalItem {
-                label: "Screwdriver Flat".to_owned(),
-                kind: WorkshopKind::Screwdriver,
-                weight_kg: 0.2,
-                volume_l: 0.2,
-                size: ItemSizeClass::Small,
-                stowed_in: None,
-                hung_on: None,
-            };
-            let tool = r.app.world_mut().spawn((tool, Transform::IDENTITY, Visibility::default())).id();
-            r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(tool);
+            let tool = r.take_screwdriver();
             r.aim(root, at + out, at);
             r.click();
             assert!(!r.installed(glass), "{name} stayed in its seal");
@@ -1557,5 +1696,176 @@ mod tests {
             let t = r.aim(root, at + out, at);
             assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(glass)), "{name}: {t:?}");
         }
+    }
+
+    #[test]
+    fn a_lowered_pane_is_not_picked_through_the_door_skin() {
+        let mut r = Rig::new();
+        let (door, pane, root) = (r.part("Part_Body_Door_FL"), r.part("Part_Door_Glass_FL"), r.root);
+        r.take_screwdriver();
+        let rest = r.app.world().get::<Transform>(pane).unwrap().translation;
+        let aim_at = |r: &mut Rig, lowered: f32, height: f32| {
+            r.app.world_mut().get_mut::<Transform>(pane).unwrap().translation = rest - Vec3::Y * lowered;
+            r.run(3);
+            let at = DOOR + DOOR_PANE.with_y(height);
+            let t = r.aim(root, at + OUT, at);
+            (t.kind, t.entity)
+        };
+        // The closed pane spans 0.37 to 0.73 above the door's origin.
+        let (glass, leaf) = ((InteractKind::Part, Some(pane)), (InteractKind::Hinge, Some(door)));
+        assert_eq!(aim_at(&mut r, 0.0, 0.40), glass);
+        // Half down: what still shows is glass, what has gone below the closed edge is door.
+        assert_eq!(aim_at(&mut r, 0.18, 0.45), glass);
+        assert_eq!(aim_at(&mut r, 0.18, 0.28), leaf);
+        assert_eq!(aim_at(&mut r, 0.36, 0.20), leaf);
+        assert_eq!(aim_at(&mut r, 0.36, 0.55), leaf);
+    }
+
+    #[test]
+    fn a_door_pane_is_the_door_to_a_hand_and_glass_to_a_screwdriver() {
+        let mut r = Rig::new();
+        let (door, pane, root) = (r.part("Part_Body_Door_FL"), r.part("Part_Door_Glass_FL"), r.root);
+        let at = DOOR + DOOR_PANE;
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "bare hands: {t:?}");
+        let tool = r.take_screwdriver();
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(pane)), "{t:?}");
+        // Below the window the screwdriver still finds the door.
+        let low = DOOR + Vec3::new(-0.05, -0.2, -0.5);
+        let t = r.aim(root, low + OUT, low);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+        r.aim(root, at + OUT, at);
+        r.click();
+        assert!(!r.installed(pane) && r.installed(door));
+        assert_eq!(r.hand(), Some(tool));
+
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(pane);
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(pane));
+        assert_eq!(r.app.world().get::<ChildOf>(pane).unwrap().parent(), door);
+        // The box of the loose pane is gone: with bare hands the window is the door again.
+        assert!(r.app.world().get::<Collider>(pane).is_none());
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+
+        // A door that is taken off takes its pane along.
+        r.loosen(door);
+        r.app.world_mut().get_mut::<HingePart>(door).unwrap().is_open = true;
+        r.run(200);
+        let leaf = Vec3::new(-0.05, -0.2, -0.5);
+        r.aim(door, leaf + OUT, leaf);
+        r.click();
+        assert_eq!(r.hand(), Some(door));
+        assert!(r.installed(pane));
+        assert_eq!(r.app.world().get::<ChildOf>(pane).unwrap().parent(), door);
+    }
+
+    /// The door proxy is two sensors, at the same distance: whichever sorts first, a screwdriver
+    /// aimed at the window finds the pane.
+    #[test]
+    fn a_screwdriver_finds_the_pane_through_both_sensors_of_the_door_proxy() {
+        let mut r = Rig::new();
+        let (door, pane, root) = (r.part("Part_Body_Door_FL"), r.part("Part_Door_Glass_FL"), r.root);
+        r.take_screwdriver();
+        for up in [-0.12, 0.0, 0.12] {
+            for along in [-0.18, 0.0, 0.18] {
+                let at = DOOR + DOOR_PANE + Vec3::new(0.0, up, along);
+                for eye in [at + OUT, at - OUT * 0.5, at + Vec3::new(-0.6, 0.2, -0.4)] {
+                    let t = r.aim(root, eye, at);
+                    assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(pane)), "{at} from {eye}: {t:?}");
+                }
+            }
+        }
+        let low = DOOR + Vec3::new(-0.05, -0.2, -0.5);
+        let t = r.aim(root, low + OUT, low);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+    }
+
+    #[test]
+    fn the_table_prompt_offers_the_other_position() {
+        let mut r = Rig::new();
+        let (table, root) = (r.part("Part_Body_FoldingTable"), r.root);
+        let t = r.aim(root, CARGO_EYE, TABLE + Vec3::new(0.1, 0.049, -0.14));
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(table)), "{t:?}");
+        assert_eq!(t.subtitle, "E / Click: Fold the table down");
+        r.click();
+        r.run(150);
+        assert!(r.app.world().get::<HingePart>(table).unwrap().is_open);
+        // Folded, it hangs below its hinge.
+        let t = r.aim(root, CARGO_EYE, TABLE + Vec3::new(0.1, -0.14, -0.049));
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(table)), "{t:?}");
+        assert_eq!(t.subtitle, "E / Click: Raise the table");
+        r.click();
+        r.run(150);
+        assert!(!r.app.world().get::<HingePart>(table).unwrap().is_open);
+    }
+
+    #[test]
+    fn the_table_and_the_partition_hide_the_cab_from_the_cargo_bay() {
+        let mut r = Rig::with_cab();
+        let [table, seat, latch] =
+            ["Part_Body_FoldingTable", "Part_Body_Seat_Driver", "Part_Doghouse_Latch_2"].map(|n| r.part(n));
+        let root = r.root;
+        for eye in [CARGO_EYE, Vec3::new(0.0, 2.0, -0.3), Vec3::new(0.3, 1.85, -0.5), Vec3::new(-0.3, 1.85, -0.4)] {
+            for x in [-0.25, -0.1, 0.0, 0.1, 0.25] {
+                for z in [0.34, 0.42, 0.5, 0.58] {
+                    let t = r.aim(root, eye, Vec3::new(x, 1.26, z));
+                    assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(table)), "x {x} z {z} from {eye}: {t:?}");
+                }
+            }
+        }
+        // Crouched, looking up at the underside: the seat back is beyond the table.
+        let t = r.aim(root, Vec3::new(-0.1, 1.1, 0.0), Vec3::new(0.25, 1.245, 0.45));
+        assert_eq!(t.entity, Some(table), "from below: {t:?}");
+        // Below the top of the partition the latch and the seat are out of reach from the bay.
+        for at in [LATCH, SEAT + Vec3::new(0.0, 0.2, -0.1)] {
+            let t = r.aim(root, Vec3::new(0.2, 1.6, -0.2), at);
+            assert!(t.entity != Some(seat) && t.entity != Some(latch), "through the partition at {at}: {t:?}");
+        }
+        // Over its top the seat is in reach, and in the cab and outside nothing has changed.
+        let back = SEAT + Vec3::new(0.0, 0.72, -0.1);
+        assert_eq!(r.aim(root, Vec3::new(0.5, 1.75, -0.2), back).entity, Some(seat));
+        assert_eq!(r.aim(root, Vec3::new(0.0, 1.6, 1.1), LATCH).entity, Some(latch));
+        assert_eq!(r.aim(root, Vec3::new(1.6, 1.6, 0.3), SEAT + Vec3::Y * 0.5).entity, Some(seat));
+    }
+
+    #[test]
+    fn the_glovebox_lid_and_the_grab_handle_are_picked_where_they_are() {
+        let mut r = Rig::new();
+        let (lid, handle, root) = (r.part("Part_Body_GloveboxLid"), r.part("Part_Body_GrabHandle"), r.root);
+        // Level with the top of the lid: from higher up the handle covers that edge.
+        let eye = Vec3::new(-0.45, 1.29, 1.1);
+        let lid_top_to_bottom = |r: &mut Rig| {
+            for up in [0.01, 0.075, 0.14] {
+                // The left screw of the lid has the bottom corner to itself.
+                for along in [-0.23, 0.0, 0.23].into_iter().filter(|x| up > 0.05 || *x > -0.2) {
+                    let t = r.aim(root, eye, GLOVEBOX + Vec3::new(along, up, -0.03));
+                    assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(lid)), "{up} {along}: {t:?}");
+                }
+            }
+            let t = r.aim(root, eye, GLOVEBOX + Vec3::new(0.0, -0.03, -0.03));
+            assert_ne!(t.entity, Some(lid), "below the hinge: {t:?}");
+        };
+        lid_top_to_bottom(&mut r);
+        for along in [-0.18, 0.0, 0.18] {
+            let t = r.aim(root, eye, GRAB_HANDLE + Vec3::new(along, 0.0, -0.06));
+            assert_eq!(t.entity, Some(handle), "{along}: {t:?}");
+        }
+        // Taken off and put back, the lid is still picked over its whole face.
+        r.loosen(lid);
+        lid_top_to_bottom(&mut r);
+        r.aim(root, eye, GLOVEBOX + Vec3::new(0.0, 0.075, -0.03));
+        r.click();
+        assert_eq!(r.hand(), Some(lid));
+        r.run(20);
+        let t = r.aim(root, eye, GLOVEBOX + Vec3::new(0.0, 0.01, -0.01));
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(lid));
+        r.run(20);
+        lid_top_to_bottom(&mut r);
     }
 }

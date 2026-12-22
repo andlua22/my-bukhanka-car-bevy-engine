@@ -399,6 +399,12 @@ pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
         ("Light Socket", Vec3::new(0.08, 0.08, 0.06), 0.36)
     } else if name.contains("Mirror") {
         ("Mirror Bracket", Vec3::new(0.14, 0.16, 0.10), 0.42)
+    } else if name.contains("Door_Glass") {
+        ("Window Seal", Vec3::new(0.03, 0.19, 0.17), 0.45)
+    } else if name.contains("FoldingTable") {
+        ("Table Hinge", Vec3::new(0.28, 0.03, 0.14), 0.55)
+    } else if name.contains("CabinLamp") {
+        ("Lamp Base", Vec3::new(0.075, 0.04, 0.075), 0.35)
     } else if name.contains("Door_FL") || name.contains("Door_FR") {
         ("Cab Door Hinges", Vec3::new(0.08, 0.65, 0.48), 0.75)
     } else if name.contains("CargoDoor") {
@@ -1444,6 +1450,25 @@ fn update_openable_highlight(
                 ltf.scale = Vec3::splat(1.22 * pulse);
                 *lvis = Visibility::Visible;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The half extents size the box of the part once it is off the van.
+    #[test]
+    fn a_pane_and_the_table_get_boxes_of_their_own_size() {
+        // Measured on the exported meshes.
+        for (name, size) in [
+            ("Part_Door_Glass_FL", Vec3::new(0.057, 0.374, 0.330)),
+            ("Part_Door_Glass_FR", Vec3::new(0.057, 0.374, 0.330)),
+            ("Part_Body_FoldingTable", Vec3::new(0.560, 0.062, 0.272)),
+        ] {
+            let boxed = part_socket_spec(name).1 * 2.0;
+            assert!(boxed.cmpge(size * 0.9).all() && boxed.cmple(size * 1.2).all(), "{name}: {boxed} for {size}");
         }
     }
 }

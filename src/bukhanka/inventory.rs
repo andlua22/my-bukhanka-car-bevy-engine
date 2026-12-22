@@ -4,7 +4,7 @@ use bevy::prelude::*;
 use std::collections::VecDeque;
 
 use super::assets::{
-    BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, JackArmPivot, JackPiston,
+    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackPiston,
     ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
@@ -297,6 +297,7 @@ impl Plugin for PhysicalInventoryPlugin {
                 (
                     place_workshop_props,
                     animate_hinges_and_jack,
+                    animate_hinge_followers,
                     handle_mechanic_interactions,
                     handle_drop_pack_backpack_keys,
                     update_carried_weight,
@@ -529,9 +530,12 @@ pub(crate) fn axle_removal_blockers(
     (steps, bolts, supported_by_jack)
 }
 
-/// The windscreen and the side windows: no bolts, held by a rubber seal that a screwdriver pries out.
+/// The windscreen, the side windows and the panes of the cab doors: no bolts, held by a rubber seal
+/// that a screwdriver pries out.
 pub(crate) fn is_sealed_glass(name: &str) -> bool {
-    name == "Part_Body_Windshield" || name.starts_with("Part_Body_SideGlass_")
+    name == "Part_Body_Windshield"
+        || name.starts_with("Part_Body_SideGlass_")
+        || name.starts_with("Part_Door_Glass_")
 }
 
 /// Actionable UX hint for structural chassis parts that cannot be detached by hand.
@@ -562,9 +566,11 @@ fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
         (Vec3::new(0.0, -0.22, -0.72), Quat::from_euler(EulerRot::XYZ, 0.12, 0.0, 0.0))
     } else if name.contains("Wiper") {
         (Vec3::new(0.18, -0.20, -0.48), Quat::from_euler(EulerRot::XYZ, 0.25, 0.35, -0.30))
-    } else if name.contains("Door") {
+    } else if name.contains("FoldingTable") {
+        (Vec3::new(0.0, -0.36, -0.92), Quat::from_euler(EulerRot::XYZ, 0.12, 0.0, 0.0))
+    } else if name.contains("Door") && !name.contains("Door_Glass") {
         (Vec3::new(0.0, -0.30, -1.02), Quat::from_euler(EulerRot::XYZ, 0.08, 0.45, 0.0))
-    } else if name.contains("Body_Windshield") || name.contains("Body_SideGlass_") {
+    } else if name.contains("Body_Windshield") || name.contains("Body_SideGlass_") || name.contains("Door_Glass") {
         (Vec3::new(0.0, -0.32, -1.05), Quat::from_euler(EulerRot::XYZ, 0.10, 0.0, 0.0))
     } else if name.contains("Body_Plate_") {
         (Vec3::new(0.10, -0.20, -0.55), Quat::from_euler(EulerRot::XYZ, 0.20, 0.0, 0.0))
@@ -878,6 +884,22 @@ fn animate_hinges_and_jack(
     }
     // Dynamic Bukhanka chassis lift under every active jack is applied physically
     // via `forces.apply_force_at_point` in `SuspensionPhysicsPlugin`!
+}
+
+/// The table leg lies down as the table folds up.
+fn animate_hinge_followers(
+    hinges: Query<&HingePart>,
+    mut followers: Query<(&HingeFollower, &ChildOf, &mut Transform), Without<HingePart>>,
+) {
+    for (follower, parent, mut tf) in &mut followers {
+        let Ok(hinge) = hinges.get(parent.parent()) else {
+            continue;
+        };
+        let rotation = follower.closed_rotation * Quat::from_rotation_x(follower.angle_rad * hinge.progress);
+        if tf.rotation != rotation {
+            tf.rotation = rotation;
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -1369,7 +1391,8 @@ fn handle_mechanic_interactions(
                         || p.name.starts_with("Part_Body_CargoDoor")
                         || p.name.starts_with("Part_Body_RearDoor")
                         || p.name == "Part_Body_EngineDoghouse"
-                        || p.name == "Part_Body_GloveboxLid");
+                        || p.name == "Part_Body_GloveboxLid"
+                        || p.name == "Part_Body_FoldingTable");
                 let all_loose = !p.required_bolts.is_empty()
                     && p.required_bolts
                         .iter()
@@ -1480,8 +1503,10 @@ fn handle_mechanic_interactions(
                             "{rem}/{tot} hinge fasteners still tight — {mm}mm wrench (glowing amber). Unbolt them all, then E to lift the panel off!"
                         ));
                         hands.push_sfx(MechanicSfx::RatchetClick);
-                        if !h.is_open {
-                            h.is_open = true;
+                        // A lid and the table have no handle: the same click shuts them again.
+                        let swings_back = matches!(h.kind, HingeKind::GloveboxLid | HingeKind::FoldingTable);
+                        if !h.is_open || swings_back {
+                            h.is_open = !h.is_open;
                             hands.push_sfx(MechanicSfx::DoorSlam);
                         }
                         return;
@@ -1976,6 +2001,7 @@ fn handle_mechanic_interactions(
                     .trim_start_matches("Part_Body_")
                     .trim_start_matches("Part_UMZ417_")
                     .trim_start_matches("Part_Drive_")
+                    .trim_start_matches("Part_")
                     .replace('_', " ");
                 if is_axle_drop {
                     let veh_rot = Quat::from_rotation_y(engine.veh_yaw)

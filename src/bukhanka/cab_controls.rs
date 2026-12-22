@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 
 use super::assets::{
-    BukhankaRegistry, BukhankaRoot, HingeKind, HingePart, VehicleHeadlightSpot,
+    BukhankaRegistry, BukhankaRoot, DetachablePart, HingeKind, HingePart, VehicleHeadlightSpot,
 };
 use super::engine_sim::EngineSimState;
 use super::fluids::VehicleFluids;
@@ -186,14 +186,33 @@ impl Plugin for CabControlsPlugin {
             Update,
             (
                 spawn_cab_and_rear_lights,
+                spawn_rear_dome_light,
                 sync_ignition_key_state,
                 animate_cab_controls_and_wipers,
+                slide_door_glass,
                 animate_pedals,
                 sync_cab_and_tail_lights,
             )
                 .chain(),
         );
     }
+}
+
+/// Crank turns that take a door window from closed to fully down.
+pub const WINDOW_CRANK_TURNS: f32 = 5.0;
+
+/// `(glass, anchor at its lowest position, whether the left crank drives it)`. `_L` cranks sit on
+/// the +X (driver) side, which is where `_FR` doors and panes are.
+pub const DOOR_WINDOWS: [(&str, &str, bool); 2] = [
+    ("Part_Door_Glass_FR", "Anchor_GlassDown_FR", true),
+    ("Part_Door_Glass_FL", "Anchor_GlassDown_FL", false),
+];
+
+/// Translation of a door pane in its door after `turns` of its crank. `rest` is the closed pose of
+/// the pane, `anchor` the `Anchor_GlassDown_*` empty in the pane's own space.
+pub fn glass_translation(rest: &Transform, anchor: Vec3, turns: f32) -> Vec3 {
+    let travel = rest.rotation * (rest.scale * anchor);
+    rest.translation + travel * (turns / WINDOW_CRANK_TURNS).clamp(0.0, 1.0)
 }
 
 /// Called by `inventory.rs` when the player clicks/presses `E` on a `CabControl`.
@@ -286,14 +305,14 @@ pub fn trigger_cab_control(
             hands.notify(format!("Fuel Tank Valve -> {}", fluids.fuel_valve.label()));
         }
         CabControlKind::WindowCrankL => {
-            cab.window_crank_l_turns = (cab.window_crank_l_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, 4.0);
+            cab.window_crank_l_turns = (cab.window_crank_l_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, WINDOW_CRANK_TURNS);
             hands.push_sfx(MechanicSfx::RatchetClick);
-            hands.notify(format!("Driver window: {:.0}% open", cab.window_crank_l_turns * 25.0));
+            hands.notify(format!("Driver window: {:.0}% open", cab.window_crank_l_turns / WINDOW_CRANK_TURNS * 100.0));
         }
         CabControlKind::WindowCrankR => {
-            cab.window_crank_r_turns = (cab.window_crank_r_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, 4.0);
+            cab.window_crank_r_turns = (cab.window_crank_r_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, WINDOW_CRANK_TURNS);
             hands.push_sfx(MechanicSfx::RatchetClick);
-            hands.notify(format!("Passenger window: {:.0}% open", cab.window_crank_r_turns * 25.0));
+            hands.notify(format!("Passenger window: {:.0}% open", cab.window_crank_r_turns / WINDOW_CRANK_TURNS * 100.0));
         }
         CabControlKind::DoghouseLatch(i) => {
             let idx = (i.saturating_sub(1) as usize).min(3);
@@ -330,14 +349,7 @@ fn spawn_cab_and_rear_lights(
         .spawn((
             Name::new("Cabin_Ceiling_PointLight"),
             CabinCeilingLight,
-            PointLight {
-                color: Color::srgb(1.0, 0.88, 0.65),
-                intensity: 0.0,
-                range: 6.0,
-                radius: 0.08,
-                shadow_maps_enabled: false,
-                ..default()
-            },
+            dome_light(),
             Transform::from_xyz(0.0, 1.965, 0.45),
         ))
         .id();
@@ -404,6 +416,70 @@ fn spawn_cab_and_rear_lights(
     }
 }
 
+/// Second dome light under the rear lamp, once the body with that lamp is loaded.
+fn spawn_rear_dome_light(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    mut done: Local<bool>,
+) {
+    if *done || !registry.vehicle_ready {
+        return;
+    }
+    let Some(root) = registry.root else {
+        return;
+    };
+    *done = true;
+    // A body exported without the lamp gets no second light.
+    let Some(&lamp) = registry.part_centers.get("Part_Elec_CabinLamp_Rear") else {
+        return;
+    };
+    commands.spawn((
+        Name::new("Cabin_Ceiling_PointLight_Rear"),
+        CabinCeilingLight,
+        dome_light(),
+        Transform::from_translation(lamp - Vec3::Y * 0.06),
+        ChildOf(root),
+    ));
+}
+
+/// Both dome lamps, dark until `sync_cab_and_tail_lights` switches them.
+fn dome_light() -> PointLight {
+    PointLight {
+        color: Color::srgb(1.0, 0.88, 0.65),
+        intensity: 0.0,
+        range: 6.0,
+        radius: 0.08,
+        shadow_maps_enabled: false,
+        ..default()
+    }
+}
+
+/// Moves each door pane down its door as its crank is wound. A pane that was pried out is left alone.
+fn slide_door_glass(
+    time: Res<Time>,
+    cab: Res<CabControlsState>,
+    registry: Res<BukhankaRegistry>,
+    mut panes_q: Query<(&DetachablePart, &mut Transform)>,
+) {
+    let t = (time.delta_secs() * 12.0).min(1.0);
+    for (glass, anchor, left) in DOOR_WINDOWS {
+        let (Some(&pane), Some(anchor)) = (registry.parts_by_name.get(glass), registry.anchors_by_name.get(anchor)) else {
+            continue;
+        };
+        let Ok((part, mut tf)) = panes_q.get_mut(pane) else {
+            continue;
+        };
+        if !part.installed {
+            continue;
+        }
+        let turns = if left { cab.window_crank_l_turns } else { cab.window_crank_r_turns };
+        let target = glass_translation(&part.mount_local_tf, anchor.local, turns);
+        if tf.translation.distance_squared(target) > 1e-10 {
+            tf.translation = tf.translation.lerp(target, t);
+        }
+    }
+}
+
 fn sync_ignition_key_state(
     mut cab: ResMut<CabControlsState>,
     mut sim: ResMut<EngineSimState>,
@@ -439,7 +515,7 @@ fn sync_ignition_key_state(
     }
 }
 
-fn animate_cab_controls_and_wipers(
+pub(crate) fn animate_cab_controls_and_wipers(
     time: Res<Time>,
     mut cab: ResMut<CabControlsState>,
     sim: Res<EngineSimState>,
@@ -586,9 +662,9 @@ fn sync_cab_and_tail_lights(
     let ignition_live = has_12v && cab.ignition_pos != IgnitionPos::Off;
     for mut l in &mut dash_q {
         l.intensity = if lights_on && ignition_live {
-            6_500.0
+            1_400.0
         } else if ignition_live {
-            2_200.0
+            300.0
         } else {
             0.0
         };
@@ -599,5 +675,79 @@ fn sync_cab_and_tail_lights(
     // Keep SpotLight synced cleanly when battery voltage sags or ignition cuts out.
     for mut s in &mut spots_q {
         s.intensity = if lights_on { 420_000.0 } else { 0.0 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_crank_turns_lower_the_glass_all_the_way() {
+        let rest = Transform::from_xyz(0.1, 0.6, -0.4);
+        let down = Vec3::new(0.02, -0.36, 0.0);
+        assert_eq!(glass_translation(&rest, down, 0.0), rest.translation);
+        assert!(glass_translation(&rest, down, 2.5).abs_diff_eq(rest.translation + down * 0.5, 1e-6));
+        assert!(glass_translation(&rest, down, WINDOW_CRANK_TURNS).abs_diff_eq(rest.translation + down, 1e-6));
+    }
+
+    #[test]
+    fn each_crank_stops_at_both_ends() {
+        let mut cab = CabControlsState::default();
+        let (mut sim, mut fluids, mut hands) = (EngineSimState::default(), VehicleFluids::default(), HandsState::default());
+        let mut wind = |cab: &mut CabControlsState, n: usize, back: bool| {
+            for _ in 0..n {
+                trigger_cab_control(CabControlKind::WindowCrankL, cab, &mut sim, &mut fluids, &mut hands, back);
+            }
+        };
+        wind(&mut cab, 1, false);
+        assert_eq!((cab.window_crank_l_turns, cab.window_crank_r_turns), (0.5, 0.0));
+        wind(&mut cab, 20, false);
+        assert_eq!(cab.window_crank_l_turns, 5.0);
+        wind(&mut cab, 20, true);
+        assert_eq!(cab.window_crank_l_turns, 0.0);
+    }
+
+    /// The pane the driver's crank moves follows the crank, and a pried one stays where it is.
+    #[test]
+    fn the_driver_crank_moves_the_driver_pane() {
+        use crate::bukhanka::assets::{VehicleAnchor, VehicleModule};
+        use bevy::time::TimeUpdateStrategy;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(100)))
+            .init_resource::<BukhankaRegistry>()
+            .init_resource::<CabControlsState>()
+            .add_systems(Update, slide_door_glass);
+        let rest = Transform::from_xyz(0.0, 0.5, -0.4);
+        let panes = DOOR_WINDOWS.map(|(glass, anchor, _)| {
+            let part = DetachablePart {
+                name: glass.to_owned(),
+                module: VehicleModule::BodyBukhanka,
+                installed: true,
+                required_bolts: Vec::new(),
+                mass_kg: 3.0,
+                mount_parent: None,
+                mount_local_tf: rest,
+            };
+            let ent = app.world_mut().spawn((part, rest)).id();
+            let down = Vec3::new(0.0, -0.36, 0.0);
+            let mut reg = app.world_mut().resource_mut::<BukhankaRegistry>();
+            reg.parts_by_name.insert(glass.to_owned(), ent);
+            reg.anchors_by_name.insert(anchor.to_owned(), VehicleAnchor { entity: ent, local: down, vehicle: down });
+            ent
+        });
+        let [driver, passenger] = panes;
+        app.world_mut().resource_mut::<CabControlsState>().window_crank_l_turns = 5.0;
+        for _ in 0..30 {
+            app.update();
+        }
+        let y = |app: &App, e: Entity| app.world().get::<Transform>(e).unwrap().translation.y;
+        assert!((y(&app, driver) - 0.14).abs() < 1e-4, "{}", y(&app, driver));
+        assert_eq!(y(&app, passenger), 0.5);
+        app.world_mut().get_mut::<DetachablePart>(driver).unwrap().installed = false;
+        app.world_mut().resource_mut::<CabControlsState>().window_crank_l_turns = 0.0;
+        app.update();
+        assert!((y(&app, driver) - 0.14).abs() < 1e-4, "a loose pane followed the crank");
     }
 }

@@ -162,6 +162,52 @@ impl Plugin for EngineSimPlugin {
     }
 }
 
+/// Half of the needle sweep: minimum at -135 deg, maximum at +135 deg from straight up.
+const GAUGE_HALF_SWEEP: f32 = 135.0 * std::f32::consts::PI / 180.0;
+/// How fast a needle follows its value.
+const GAUGE_SMOOTHING_PER_S: f32 = 6.0;
+
+/// Needle pose for a value `0..=1` of the scale. The rest pose points straight up (+Y in Bevy).
+///
+/// Sign: Bevy (x, y, z) = Blender (x, z, -y), so the dial faces -Z and the driver looks along +Z.
+/// Their right hand is then on -X. A positive turn about +Z carries the tip from +Y towards -X,
+/// which the driver sees as clockwise.
+pub fn needle_rotation(rest: Quat, value: f32) -> Quat {
+    let angle = (value.clamp(0.0, 1.0) * 2.0 - 1.0) * GAUGE_HALF_SWEEP;
+    rest * Quat::from_rotation_z(angle)
+}
+
+/// Current through the ammeter, A. Positive charges the battery.
+pub fn ammeter_amps(ignition_on: bool, cranking: bool, running: bool, has_v_belt: bool) -> f32 {
+    if cranking {
+        -25.0
+    } else if running {
+        if has_v_belt { 10.0 } else { -10.0 }
+    } else if ignition_on {
+        -5.0
+    } else {
+        0.0
+    }
+}
+
+/// Where a needle belongs on its scale, `0..=1`. `fuel` is the fill of the selected tank.
+/// With the ignition off the electric gauges drop to their minimum (the ammeter reads 0 A, its
+/// middle). The speedometer is driven by a cable and works without the key.
+pub fn gauge_value(kind: GaugeKind, sim: &EngineSimState, fuel: f32) -> f32 {
+    let on = |v: f32| if sim.ignition_on { v } else { 0.0 };
+    let value = match kind {
+        GaugeKind::Speedo => sim.veh_speed.abs() * 3.6 / 120.0,
+        GaugeKind::Temp => on((sim.coolant_temp_c - 40.0) / 80.0),
+        GaugeKind::Oil => on(sim.oil_pressure_bar / 6.0),
+        GaugeKind::Fuel => on(fuel),
+        GaugeKind::Ammeter => {
+            let amps = ammeter_amps(sim.ignition_on, sim.starter_cranking, sim.running, sim.has_v_belt);
+            (amps + 30.0) / 60.0
+        }
+    };
+    value.clamp(0.0, 1.0)
+}
+
 fn handle_driving_inputs(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -511,7 +557,7 @@ fn animate_vehicle_mechanisms(
     mut fan_q: Query<(&AnimCoolingFan, &mut Transform)>,
     mut steer_q: Query<(&AnimSteeringWheel, &mut Transform), Without<AnimCoolingFan>>,
     mut levers_q: Query<(&AnimLever, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
-    mut needles_q: Query<(&AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>)>,
+    mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>)>,
     registry: Res<BukhankaRegistry>,
     mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
 ) {
@@ -532,16 +578,18 @@ fn animate_vehicle_mechanisms(
     for (lv, mut tf) in &mut levers_q {
         let delta = match lv.kind {
             LeverKind::MainGear => match sim.gear {
-                -1 => Quat::from_euler(EulerRot::XYZ, 0.25, 0.0, -0.22),
-                1 => Quat::from_euler(EulerRot::XYZ, -0.22, 0.0, -0.18),
-                2 => Quat::from_euler(EulerRot::XYZ, 0.22, 0.0, -0.18),
-                3 => Quat::from_euler(EulerRot::XYZ, -0.22, 0.0, 0.16),
-                4 => Quat::from_euler(EulerRot::XYZ, 0.22, 0.0, 0.16),
+                // Checked against the cab geometry by scripts/blender/phase0b/check_b4.py.
+                -1 => Quat::from_euler(EulerRot::XYZ, 0.18, 0.0, -0.18),
+                1 => Quat::from_euler(EulerRot::XYZ, -0.18, 0.0, -0.10),
+                2 => Quat::from_euler(EulerRot::XYZ, 0.18, 0.0, -0.10),
+                3 => Quat::from_euler(EulerRot::XYZ, -0.18, 0.0, 0.10),
+                4 => Quat::from_euler(EulerRot::XYZ, 0.18, 0.0, 0.10),
                 _ => Quat::IDENTITY,
             },
             LeverKind::Transfer4wd => match sim.drive_mode {
                 DriveMode::TwoWd => Quat::IDENTITY,
-                _ => Quat::from_rotation_x(-0.32),
+                // Forward: backwards the knob runs into the raised engine cover.
+                _ => Quat::from_rotation_x(0.32),
             },
             LeverKind::TransferLowRange => match sim.drive_mode {
                 DriveMode::FourWdLow => Quat::from_rotation_x(0.32),
@@ -558,18 +606,12 @@ fn animate_vehicle_mechanisms(
         tf.rotation = tf.rotation.slerp(lv.rest_rotation * delta, (dt * 9.0).min(1.0));
     }
 
-    // Dashboard gauge needles!
-    let speed_kmh = sim.veh_speed.abs() * 3.6;
-    for (n, mut tf) in &mut needles_q {
-        let norm = match n.kind {
-            GaugeKind::Speedo => (speed_kmh / 120.0).clamp(0.0, 1.0),
-            GaugeKind::Temp => ((sim.coolant_temp_c - 40.0) / 80.0).clamp(0.0, 1.0),
-            GaugeKind::Oil => (sim.oil_pressure_bar / 6.0).clamp(0.0, 1.0),
-            GaugeKind::Ammeter => ((sim.battery_volts - 11.5) / 3.0).clamp(0.0, 1.0),
-            GaugeKind::Fuel => (fluids.active_fuel_liters() / fluids.fuel_tank_max).clamp(0.0, 1.0),
-        };
-        let sweep = -1.9 + norm * 3.8;
-        tf.rotation = n.rest_rotation * Quat::from_rotation_z(-sweep);
+    // Dashboard gauge needles.
+    let fuel = fluids.active_fuel_liters() / fluids.fuel_tank_max;
+    for (mut n, mut tf) in &mut needles_q {
+        let target = gauge_value(n.kind, &sim, fuel);
+        n.shown += (target - n.shown) * (dt * GAUGE_SMOOTHING_PER_S).min(1.0);
+        tf.rotation = needle_rotation(n.rest_rotation, n.shown);
     }
 
     // RPM-driven lumpy idle / misfire engine shake on block & doghouse cover!
@@ -588,5 +630,60 @@ fn animate_vehicle_mechanisms(
         && let Ok(mut tf) = vib_q.get_mut(blk)
     {
         tf.rotation = shake_rot;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The driver looks along +Z with -X on their right.
+    #[test]
+    fn needles_turn_clockwise_for_the_driver() {
+        let tip = |v: f32| needle_rotation(Quat::IDENTITY, v) * Vec3::Y;
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        // Minimum bottom left, middle straight up, maximum bottom right.
+        assert!(tip(0.0).abs_diff_eq(Vec3::new(d, -d, 0.0), 1e-5), "{}", tip(0.0));
+        assert!(tip(0.5).abs_diff_eq(Vec3::Y, 1e-5), "{}", tip(0.5));
+        assert!(tip(1.0).abs_diff_eq(Vec3::new(-d, -d, 0.0), 1e-5), "{}", tip(1.0));
+        // A quarter of the scale is still on the left, above the minimum.
+        assert!(tip(0.25).x > 0.0 && tip(0.25).y > tip(0.0).y, "{}", tip(0.25));
+        assert_eq!(tip(-3.0), tip(0.0));
+        assert_eq!(tip(7.0), tip(1.0));
+    }
+
+    #[test]
+    fn needle_turns_on_top_of_its_rest_pose() {
+        let rest = Quat::from_rotation_x(0.3);
+        assert!(needle_rotation(rest, 0.5).abs_diff_eq(rest, 1e-6));
+    }
+
+    #[test]
+    fn ammeter_follows_the_engine_state() {
+        assert_eq!(ammeter_amps(false, false, false, true), 0.0);
+        assert_eq!(ammeter_amps(true, false, false, true), -5.0);
+        assert_eq!(ammeter_amps(true, true, false, true), -25.0);
+        assert_eq!(ammeter_amps(true, false, true, true), 10.0);
+        assert_eq!(ammeter_amps(true, false, true, false), -10.0);
+    }
+
+    #[test]
+    fn gauges_rest_at_minimum_without_ignition() {
+        let mut sim = EngineSimState {
+            coolant_temp_c: 90.0,
+            oil_pressure_bar: 3.0,
+            veh_speed: 60.0 / 3.6,
+            ..default()
+        };
+        for kind in [GaugeKind::Temp, GaugeKind::Oil, GaugeKind::Fuel] {
+            assert_eq!(gauge_value(kind, &sim, 0.75), 0.0, "{kind:?}");
+        }
+        assert_eq!(gauge_value(GaugeKind::Ammeter, &sim, 0.75), 0.5);
+        assert!((gauge_value(GaugeKind::Speedo, &sim, 0.75) - 0.5).abs() < 1e-6);
+        sim.ignition_on = true;
+        assert!((gauge_value(GaugeKind::Temp, &sim, 0.75) - 0.625).abs() < 1e-6);
+        assert!((gauge_value(GaugeKind::Oil, &sim, 0.75) - 0.5).abs() < 1e-6);
+        assert!((gauge_value(GaugeKind::Fuel, &sim, 0.75) - 0.75).abs() < 1e-6);
+        assert!((gauge_value(GaugeKind::Ammeter, &sim, 0.75) - 25.0 / 60.0).abs() < 1e-6);
     }
 }
