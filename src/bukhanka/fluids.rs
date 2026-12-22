@@ -492,8 +492,8 @@ fn spawn_vehicle_service_points(
         (ServicePointKind::OilDrainPlug, "Oil Pan Drain Plug", Vec3::new(0.0, 0.42, 0.96), 0.14),
         (ServicePointKind::OilDipstick, "Oil Dipstick", Vec3::new(-0.24, 1.06, 0.88), 0.12),
         (ServicePointKind::RadiatorCap, "Radiator Cap", Vec3::new(0.0, 1.24, 1.72), 0.13),
-        (ServicePointKind::FuelFillerLeft, "Left Fuel Tank Neck", Vec3::new(-0.92, 0.72, -0.35), 0.15),
-        (ServicePointKind::FuelFillerRight, "Right Fuel Tank Neck", Vec3::new(0.92, 0.72, -0.35), 0.15),
+        (ServicePointKind::FuelFillerLeft, "Left Fuel Tank Neck", super::body_layout::FUEL_FILLER_LEFT, 0.15),
+        (ServicePointKind::FuelFillerRight, "Right Fuel Tank Neck", super::body_layout::FUEL_FILLER_RIGHT, 0.15),
         (ServicePointKind::FuelSelectorValve, "Fuel Tank Valve (L/R/OFF)", Vec3::new(0.38, 0.88, 0.88), 0.13),
     ];
 

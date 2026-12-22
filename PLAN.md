@@ -385,7 +385,7 @@ Repoint images to `references/uaz_bp_*.png`. Trust printed labels over pixels fo
 **0A.6 Lamps, bumpers, plates**
 - Headlights to x ±0.57, turn signals to x ±0.63, same z, y following the new nose skin, with sockets, `Part_UMZ417_HeadlightBulb_L/R` and `Conn_Headlight_*`. Parabolic chrome bowl, clear lens (alpha 0.16), visible bulb. Add `Anchor_Headlight_L/R`.
 - Front bumper: one closed sweep, x ±0.95, z 0.598–0.712, front face y −2.145.
-- Delete `Part_Frame_Bumper_Front/Rear` with sockets, bolts and colliders. Rear bumper z 0.534–0.644, face y **2.295** (blueprint label: 1147 mm behind the rear axle; use the label, not the pixels).
+- Delete `Part_Frame_Bumper_Front/Rear` with sockets, bolts and colliders. Rear bumper z 0.534–0.644, face y **2.150** (top view; corrected in 0A: the 1147 mm label is the tow hitch tip, not the bumper).
 - `Part_Body_Plate_Front` 0.52 × 0.112 on the bumper and `Part_Body_Plate_Rear`: fictional text, not the photo's.
 
 **0A.7 Windows and trim**
@@ -1011,3 +1011,7 @@ Run the half-stripped-engine save/quit/continue scenario in the game and report 
 ## 10. Execution log
 | Date | Task | Result | Deviations from plan |
 |---|---|---|---|
+| 2026-12-22 | 0A.1–0A.9 | Done. `phase0a/accept.py` all PASS on the saved .blend; 04 = 58,756 tris; 12 lib, 11 contract and 28 older tests pass; five doors, handles, wipers checked in the game. Renders: `docs/qa/0A/` | Phase R skipped, so the code is in `src/bukhanka`. Headless Blender scripts (`scripts/blender/phase0a/build.py`) instead of BlenderMCP. Exact surface normals instead of Weighted Normal |
+| 2026-12-22 | 0A extra | `Part_Body_RadiatorShroud` split off (from 0B.5); mirrors and window cranks are children of the cab doors (from 0B.6); module 03 re-exported (levers and linkage moved); steering wheel .461 → .425 m; doorway colliders on `SimLayer::Doorway`; glass needs the screwdriver; a failed GLB is named on the loading screen | Side glass is L1–L4 and R1–R3. Hinge centres: cab z .707/1.185, cargo .760/1.228, rear .9615/1.734 |
+| 2026-12-22 | 0A blueprint check | Main edges within .03 m | Over .03: nose just under the windscreen (.04), upper rear hinge stand-off (.086, vertical pin), rear quarter window in rear view (.063) and cab door seam in front view (.045) where blueprint views disagree, mirror arm foot (.08), headlight dish floor (.04), rear handles (.031), front bumper half-width (.07, kept from plan and photo) |
+| 2026-12-22 | Open after 0A | For 0B/0C | Rear leaves clip above z 1.49 if both open in exact step (.25–19 % of travel); -X mirror 37 % visible to the driver; 8 seat bolts show under the front tubs; SteerCol_Dash and tank strap bolts not seated; dash overlaps the radiator; tanks overlap the ladder; rear shocks overlap the rear tyres; 01 at 113,158 tris; exhaust smoke starts at Blender (-.62, 2.22), the tailpipe ends at (-.76, 1.80) |

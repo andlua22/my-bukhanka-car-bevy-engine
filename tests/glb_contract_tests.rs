@@ -1,0 +1,510 @@
+//! Contract between the Blender export and the game code.
+//!
+//! Reads every GLB the game loads (JSON chunk and accessor bounds only, no GPU and no window) and
+//! checks the rules of PLAN.md section 4 that the loader in `src/bukhanka/assets.rs` relies on.
+//! Positions are in Bevy axes: Bevy (x, y, z) = Blender (x, z, -y).
+
+use bevy::math::{Mat4, Quat, Vec3};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// `(node name, file, file)`: names that two GLBs may share, each with its reason. Keep it empty
+/// unless a duplicate is intended; the loader's registry keeps only the last one it sees.
+///
+/// The `Conn_*` empties in 01-03 (`Conn_FuelSender_L`, `Conn_Alternator_BPlus`, ...) and the plugs
+/// in 05 (`Conn_FuelSender_L_Plug`, `Conn_Alternator`, ...) are different names, so none is listed.
+const ALLOWED_DUPLICATES: &[(&str, &str, &str)] = &[];
+
+const BODY: &str = "04_body_bukhanka.glb";
+const BODY_TRIANGLE_BUDGET: u64 = 60_000;
+
+struct Glb {
+    file: String,
+    json: Value,
+    nodes: Vec<Node>,
+}
+
+struct Node {
+    name: String,
+    parent: Option<usize>,
+    mesh: Option<usize>,
+    local: Mat4,
+    world: Mat4,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl Bounds {
+    const EMPTY: Self = Self { lo: Vec3::MAX, hi: Vec3::MIN };
+
+    fn distance(&self, p: Vec3) -> f32 {
+        p.distance(p.clamp(self.lo, self.hi))
+    }
+}
+
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// JSON chunk of a binary glTF 2.0 file.
+fn glb_json(bytes: &[u8]) -> Result<Value, String> {
+    let word = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| format!("file ends before byte {}", at + 4))
+    };
+    if bytes.get(..4) != Some(b"glTF") || word(4)? != 2 {
+        return Err("not a binary glTF 2 file".into());
+    }
+    if word(8)? as usize != bytes.len() {
+        return Err(format!("header says {} bytes, file has {}", word(8)?, bytes.len()));
+    }
+    if word(16)? != 0x4E4F_534A {
+        return Err("the first chunk is not JSON".into());
+    }
+    let json = bytes
+        .get(20..20 + word(12)? as usize)
+        .ok_or("the JSON chunk is cut off")?;
+    serde_json::from_slice(json).map_err(|e| e.to_string())
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn floats<const N: usize>(v: &Value, default: [f32; N]) -> [f32; N] {
+    match v.as_array() {
+        Some(a) => {
+            assert_eq!(a.len(), N, "expected {N} numbers in {v}");
+            std::array::from_fn(|i| a[i].as_f64().unwrap() as f32)
+        }
+        None => default,
+    }
+}
+
+fn local_matrix(node: &Value) -> Mat4 {
+    if node["matrix"].is_array() {
+        return Mat4::from_cols_array(&floats(&node["matrix"], [0.0; 16]));
+    }
+    Mat4::from_scale_rotation_translation(
+        Vec3::from(floats(&node["scale"], [1.0; 3])),
+        Quat::from_array(floats(&node["rotation"], [0.0, 0.0, 0.0, 1.0])),
+        Vec3::from(floats(&node["translation"], [0.0; 3])),
+    )
+}
+
+impl Glb {
+    fn read(path: &Path) -> Self {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let json = glb_json(&bytes).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let mut nodes: Vec<Node> = list(&json, "nodes")
+            .iter()
+            .map(|n| Node {
+                name: n["name"].as_str().unwrap_or_default().to_owned(),
+                parent: None,
+                mesh: n["mesh"].as_u64().map(|m| m as usize),
+                local: local_matrix(n),
+                world: Mat4::IDENTITY,
+            })
+            .collect();
+        for (i, n) in list(&json, "nodes").iter().enumerate() {
+            for child in list(n, "children") {
+                nodes[child.as_u64().unwrap() as usize].parent = Some(i);
+            }
+        }
+        for i in 0..nodes.len() {
+            let (mut world, mut up) = (nodes[i].local, nodes[i].parent);
+            while let Some(p) = up {
+                world = nodes[p].local * world;
+                up = nodes[p].parent;
+            }
+            nodes[i].world = world;
+        }
+        Self { file, json, nodes }
+    }
+
+    fn node(&self, name: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.name == name)
+    }
+
+    fn primitives(&self, mesh: usize) -> &[Value] {
+        list(&self.json["meshes"][mesh], "primitives")
+    }
+
+    /// Bounds of a node's own mesh after `m`, from the corners of the POSITION accessor bounds.
+    fn mesh_bounds(&self, node: &Node, m: Mat4) -> Option<Bounds> {
+        let mut out = Bounds::EMPTY;
+        for prim in self.primitives(node.mesh?) {
+            let acc = &self.json["accessors"][prim["attributes"]["POSITION"].as_u64()? as usize];
+            let lo = Vec3::from(floats(&acc["min"], [f32::NAN; 3]));
+            let hi = Vec3::from(floats(&acc["max"], [f32::NAN; 3]));
+            assert!(lo.is_finite() && hi.is_finite(), "{}: {} has no POSITION bounds", self.file, node.name);
+            for c in 0..8 {
+                let pick = |bit: usize, a: f32, b: f32| if c >> bit & 1 == 0 { a } else { b };
+                let p = m.transform_point3(Vec3::new(pick(0, lo.x, hi.x), pick(1, lo.y, hi.y), pick(2, lo.z, hi.z)));
+                out.lo = out.lo.min(p);
+                out.hi = out.hi.max(p);
+            }
+        }
+        (out.lo.x <= out.hi.x).then_some(out)
+    }
+
+    fn triangles(&self, mesh: usize) -> u64 {
+        self.primitives(mesh)
+            .iter()
+            .map(|p| {
+                assert_eq!(p["mode"].as_u64().unwrap_or(4), 4, "{}: only triangle lists are expected", self.file);
+                let acc = p["indices"].as_u64().or(p["attributes"]["POSITION"].as_u64()).unwrap();
+                self.json["accessors"][acc as usize]["count"].as_u64().unwrap() / 3
+            })
+            .sum()
+    }
+}
+
+fn game_sources() -> Vec<(PathBuf, String)> {
+    let mut out: Vec<_> = std::fs::read_dir(repo().join("src/bukhanka"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            (p, text)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// `(line, text)` of every string literal in Rust source, with comments left out.
+fn string_literals(src: &str) -> Vec<(usize, String)> {
+    let c: Vec<char> = src.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let (mut i, mut line, mut out) = (0, 1, Vec::new());
+    while i < c.len() {
+        match c[i] {
+            '/' if at(i + 1) == '/' => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if at(i + 1) == '*' => {
+                let mut depth = 0;
+                while i < c.len() {
+                    if c[i] == '/' && at(i + 1) == '*' {
+                        depth += 1;
+                        i += 1;
+                    } else if c[i] == '*' && at(i + 1) == '/' {
+                        depth -= 1;
+                        i += 1;
+                    } else if c[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // A char literal such as '"' or '\'', not a lifetime.
+            '\'' if at(i + 1) == '\\' || at(i + 2) == '\'' => {
+                i += if at(i + 1) == '\\' { 3 } else { 2 };
+                while i < c.len() && c[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                let mut hashes = 0;
+                while hashes < i && c[i - 1 - hashes] == '#' {
+                    hashes += 1;
+                }
+                let raw = i > hashes && c[i - 1 - hashes] == 'r';
+                let (start, mut text) = (line, String::new());
+                i += 1;
+                while i < c.len() {
+                    if c[i] == '"' && (!raw || (1..=hashes).all(|k| at(i + k) == '#')) {
+                        break;
+                    }
+                    if c[i] == '\\' && !raw {
+                        i += 1;
+                    }
+                    if at(i) == '\n' {
+                        line += 1;
+                    }
+                    text.push(at(i));
+                    i += 1;
+                }
+                out.push((start, text));
+            }
+            '\n' => line += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Every GLB named in the game code, sorted by file name.
+fn glbs() -> &'static [Glb] {
+    static ALL: OnceLock<Vec<Glb>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let files: BTreeSet<String> = game_sources()
+            .iter()
+            .flat_map(|(_, text)| string_literals(text))
+            .filter_map(|(_, s)| Some(s.strip_prefix("models/")?.split_once(".glb")?.0.to_owned() + ".glb"))
+            .collect();
+        files.iter().map(|f| Glb::read(&repo().join("assets/models").join(f))).collect()
+    })
+}
+
+fn body() -> &'static Glb {
+    glbs().iter().find(|g| g.file == BODY).unwrap()
+}
+
+/// Fails with every violation at once, one per line.
+fn check(rule: &str, bad: Vec<String>) {
+    assert!(bad.is_empty(), "{rule}: {} violation(s)\n  {}", bad.len(), bad.join("\n  "));
+}
+
+#[test]
+fn every_loaded_glb_parses() {
+    let files: Vec<_> = glbs().iter().map(|g| g.file.as_str()).collect();
+    println!("{} GLBs: {files:?}", files.len());
+    for (_, path) in my_golf_4_car::bukhanka::assets::BUKHANKA_GLBS {
+        let file = path.trim_start_matches("models/").trim_end_matches("#Scene0");
+        assert!(files.contains(&file), "{file} was not picked up from the sources");
+    }
+    for g in glbs() {
+        let meshes = g.nodes.iter().filter(|n| n.mesh.is_some()).count();
+        println!("{:36} {:4} nodes, {meshes:4} with a mesh", g.file, g.nodes.len());
+        assert!(meshes > 0, "{}: no meshes", g.file);
+        assert!(g.nodes.iter().all(|n| !n.name.is_empty()), "{}: a node has no name", g.file);
+        for n in g.nodes.iter().filter(|n| n.mesh.is_some()) {
+            assert!(g.mesh_bounds(n, n.world).is_some(), "{}: {} has an empty mesh", g.file, n.name);
+        }
+    }
+    assert!(glb_json(b"glTF\x02\0\0\0").is_err() && glb_json(b"").is_err());
+}
+
+#[test]
+fn string_scanner_reads_rust_literals() {
+    let src = "// \"Part_No\"\nlet a = \"Part_\\\"A\"; /* \"x\" /* \"y\" */ */ let q = '\"';\nf(r#\"raw \"b\" \"#, 'a', &'static_x \"last\");";
+    let got: Vec<_> = string_literals(src);
+    let want = [(2, "Part_\"A"), (3, "raw \"b\" "), (3, "last")];
+    assert_eq!(got.iter().map(|(l, s)| (*l, s.as_str())).collect::<Vec<_>>(), want);
+}
+
+#[test]
+fn colliders_have_identity_transforms() {
+    let mut bad = Vec::new();
+    for g in glbs() {
+        for n in g.nodes.iter().filter(|n| n.name.starts_with("Col_")) {
+            if !n.local.abs_diff_eq(Mat4::IDENTITY, 1e-4) {
+                let (s, r, t) = n.local.to_scale_rotation_translation();
+                bad.push(format!("{}: {} offset {t} rotation {r} scale {s}", g.file, n.name));
+            }
+        }
+    }
+    check("Col_* nodes need an identity transform", bad);
+}
+
+#[test]
+fn no_cameras_or_lights() {
+    let mut bad = Vec::new();
+    for g in glbs() {
+        if !list(&g.json, "cameras").is_empty() {
+            bad.push(format!("{}: cameras", g.file));
+        }
+        for key in ["extensionsUsed", "extensionsRequired"] {
+            if list(&g.json, key).iter().any(|e| e == "KHR_lights_punctual") {
+                bad.push(format!("{}: {key} lists KHR_lights_punctual", g.file));
+            }
+        }
+        for n in list(&g.json, "nodes") {
+            if n["camera"].is_u64() || n["extensions"]["KHR_lights_punctual"].is_object() {
+                bad.push(format!("{}: {}", g.file, n["name"]));
+            }
+        }
+    }
+    check("cameras and lights stay in Blender", bad);
+}
+
+#[test]
+fn node_names_are_unique() {
+    let mut files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for g in glbs() {
+        for n in &g.nodes {
+            files.entry(&n.name).or_default().push(&g.file);
+        }
+    }
+    let allowed = |name: &str, f: &[&str]| {
+        ALLOWED_DUPLICATES
+            .iter()
+            .any(|&(n, a, b)| n == name && (f == [a, b] || f == [b, a]))
+    };
+    let bad = files
+        .iter()
+        .filter(|(name, f)| f.len() > 1 && !allowed(name, f))
+        .map(|(name, f)| format!("{name}: {}", f.join(", ")))
+        .collect();
+    check("node names are unique across the GLBs", bad);
+    for (name, ..) in ALLOWED_DUPLICATES {
+        assert!(files.get(name).is_some_and(|f| f.len() > 1), "{name} is no longer a duplicate, drop it");
+    }
+}
+
+/// The loader tells a primitive from a real child node by this prefix. Fasteners are the exception:
+/// all bolts of a size share one mesh, named after its prototype in `fasteners.glb`.
+#[test]
+fn mesh_names_start_with_the_node_name() {
+    let library = glbs().iter().find(|g| g.file == "fasteners.glb").unwrap();
+    let is_fastener = |n: &str| ["Bolt_", "Lug_Nut_", "U_Bolt_", "Hose_Clamp"].iter().any(|p| n.starts_with(p));
+    let (mut bad, mut shared) = (Vec::new(), 0);
+    for g in glbs() {
+        for n in &g.nodes {
+            let Some(m) = n.mesh else { continue };
+            let mesh = g.json["meshes"][m]["name"].as_str().unwrap_or_default();
+            if mesh.starts_with(&n.name) {
+                continue;
+            }
+            if is_fastener(&n.name) && library.node(mesh).is_some() {
+                shared += 1;
+            } else {
+                bad.push(format!("{}: node {} has mesh {mesh:?}", g.file, n.name));
+            }
+        }
+    }
+    println!("{shared} fasteners share a prototype mesh");
+    check("mesh names start with the node name", bad);
+}
+
+#[test]
+fn anchors_sit_on_their_doors_and_lamps() {
+    const ANCHOR_REACH_M: f32 = 0.25;
+    // (anchor, part it belongs to, sign of X). `_FL`, `CargoR`, `RearL` are on -X, `Headlight_L` on +X.
+    let wanted = [
+        ("Anchor_DoorHandle_FL", "Part_Body_Door_FL", -1.0),
+        ("Anchor_DoorHandle_FR", "Part_Body_Door_FR", 1.0),
+        ("Anchor_DoorHandle_CargoR", "Part_Body_CargoDoor_R", -1.0),
+        ("Anchor_DoorHandle_RearL", "Part_Body_RearDoor_L", -1.0),
+        ("Anchor_DoorHandle_RearR", "Part_Body_RearDoor_R", 1.0),
+        ("Anchor_Headlight_L", "Part_Body_Headlight_L", 1.0),
+        ("Anchor_Headlight_R", "Part_Body_Headlight_R", -1.0),
+    ];
+    let g = body();
+    let mut bad = Vec::new();
+    for (anchor, part, side) in wanted {
+        let part_node = g.node(part).unwrap_or_else(|| panic!("{part} is missing"));
+        let bounds = g.mesh_bounds(part_node, part_node.world).unwrap();
+        let Some(a) = g.node(anchor) else {
+            bad.push(format!("{anchor} is missing"));
+            continue;
+        };
+        let at = a.world.w_axis.truncate();
+        println!("{anchor:26} at {at}, {:.3} m from {part}", bounds.distance(at));
+        if bounds.distance(at) > ANCHOR_REACH_M {
+            bad.push(format!("{anchor} at {at} is {:.3} m from {part} {bounds:?}", bounds.distance(at)));
+        }
+        if at.x * side <= 0.0 {
+            bad.push(format!("{anchor} is on the wrong side: x = {:.3}", at.x));
+        }
+        // A handle must swing with its door.
+        if part.contains("Door") && a.parent.map(|p| g.nodes[p].name.as_str()) != Some(part) {
+            bad.push(format!("{anchor} is not parented to {part}"));
+        }
+    }
+    check("anchors", bad);
+}
+
+#[test]
+fn names_in_the_code_exist_in_the_glbs() {
+    let nodes: BTreeSet<&str> = glbs().iter().flat_map(|g| &g.nodes).map(|n| n.name.as_str()).collect();
+    let known = |s: &str| nodes.range(s..).next().is_some_and(|n| n.starts_with(s));
+    let (mut bad, mut seen) = (Vec::new(), 0);
+    for (path, text) in game_sources() {
+        for (line, literal) in string_literals(&text) {
+            for word in literal.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if ["Part_", "Tool_", "Conn_"].iter().any(|p| word.starts_with(p)) {
+                    seen += 1;
+                    if !known(word) {
+                        bad.push(format!("{}:{line}: {word}", path.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+    }
+    println!("{seen} Part_/Tool_/Conn_ names in src/bukhanka");
+    assert!(seen > 200, "the scanner found only {seen} names");
+    check("Part_/Tool_/Conn_ strings name a node or a prefix of one", bad);
+}
+
+#[test]
+fn body_stays_in_its_triangle_budget() {
+    let g = body();
+    let mut per_part: Vec<(u64, &str)> = g
+        .nodes
+        .iter()
+        .filter(|n| !n.name.starts_with("Col_"))
+        .filter_map(|n| Some((g.triangles(n.mesh?), n.name.as_str())))
+        .collect();
+    per_part.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u64 = per_part.iter().map(|p| p.0).sum();
+    println!("module 04: {total} triangles, largest {:?}", &per_part[..8.min(per_part.len())]);
+    assert!(total <= BODY_TRIANGLE_BUDGET, "module 04 has {total} triangles, budget {BODY_TRIANGLE_BUDGET}");
+}
+
+/// A door turns about its origin, so the origin must be on the hinge edge of its mesh.
+#[test]
+fn door_origins_are_on_the_hinge_edge() {
+    const EDGE_M: f32 = 0.05;
+    let g = body();
+    let mut bad = Vec::new();
+    // (door, local axis from the hinge across the leaf)
+    for (door, across) in [
+        ("Part_Body_Door_FL", Vec3::NEG_Z),
+        ("Part_Body_Door_FR", Vec3::NEG_Z),
+        ("Part_Body_CargoDoor_R", Vec3::NEG_Z),
+        ("Part_Body_RearDoor_L", Vec3::X),
+        ("Part_Body_RearDoor_R", Vec3::NEG_X),
+    ] {
+        let n = g.node(door).unwrap_or_else(|| panic!("{door} is missing"));
+        let b = g.mesh_bounds(n, Mat4::IDENTITY).unwrap();
+        let (p, q) = (b.lo.dot(across), b.hi.dot(across));
+        let (near, far) = (p.min(q), p.max(q));
+        // Thickness axis: the pin may stand proud of the skin, but not float away from it.
+        let thick = if across.z != 0.0 { Vec3::X } else { Vec3::Z };
+        let off = Bounds { lo: b.lo * thick, hi: b.hi * thick }.distance(Vec3::ZERO);
+        println!("{door:24} leaf {near:.3}..{far:.3} m from the hinge, {off:.3} m off the skin");
+        if near.abs() > EDGE_M || far < 0.4 || off > EDGE_M {
+            bad.push(format!("{door}: leaf spans {near:.3}..{far:.3} from its origin, {off:.3} off its skin"));
+        }
+    }
+    check("door origins", bad);
+}
+
+/// Names that Phase 0A adds and removes.
+#[test]
+fn phase_0a_parts_are_exported() {
+    let names: BTreeSet<&str> = glbs().iter().flat_map(|g| &g.nodes).map(|n| n.name.as_str()).collect();
+    let mut bad = Vec::new();
+    let new = "Part_Body_Windshield Part_Body_SideGlass_L1 Part_Body_SideGlass_L2 Part_Body_SideGlass_L3 \
+        Part_Body_SideGlass_L4 Part_Body_SideGlass_R1 Part_Body_SideGlass_R2 Part_Body_SideGlass_R3 \
+        Part_Body_Plate_Front Part_Body_Plate_Rear Socket_Bolt_M6_PlateFront_01 Socket_Bolt_M6_PlateFront_02 \
+        Socket_Bolt_M6_PlateRear_01 Socket_Bolt_M6_PlateRear_02";
+    bad.extend(new.split_whitespace().filter(|n| !names.contains(n)).map(|n| format!("{n} is missing")));
+    for old in ["Part_Body_Windshield_L", "Part_Body_Windshield_R", "Part_Frame_Bumper_Front", "Part_Frame_Bumper_Rear"] {
+        if names.contains(old) {
+            bad.push(format!("{old} should be gone"));
+        }
+    }
+    check("Phase 0A part list", bad);
+}

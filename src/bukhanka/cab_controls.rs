@@ -338,7 +338,7 @@ fn spawn_cab_and_rear_lights(
                 shadow_maps_enabled: false,
                 ..default()
             },
-            Transform::from_xyz(0.0, 1.98, 0.45),
+            Transform::from_xyz(0.0, 1.965, 0.45),
         ))
         .id();
     commands.entity(root_ent).add_child(dome);
@@ -380,8 +380,11 @@ fn spawn_cab_and_rear_lights(
         .id();
     commands.entity(root_ent).add_child(dash_glow);
 
-    // Two rear red taillight glow points mounted at rear barn door flanks (Bevy Z = -2.18).
-    for (nm, tx) in [("Taillight_Point_L", 0.80_f32), ("Taillight_Point_R", -0.80_f32)] {
+    // Two rear red taillight glow points mounted at the rear corners.
+    for (nm, at) in ["Taillight_Point_Driver", "Taillight_Point_Passenger"]
+        .into_iter()
+        .zip(super::body_layout::TAIL_LAMPS)
+    {
         let tl = commands
             .spawn((
                 Name::new(nm),
@@ -394,7 +397,7 @@ fn spawn_cab_and_rear_lights(
                     shadow_maps_enabled: false,
                     ..default()
                 },
-                Transform::from_xyz(tx, 1.02, -2.18),
+                Transform::from_translation(at),
             ))
             .id();
         commands.entity(root_ent).add_child(tl);
@@ -457,7 +460,7 @@ fn animate_cab_controls_and_wipers(
         }
     }
 
-    // Animate wipers smoothly across the split windshield plane!
+    // Animate wipers smoothly across the windscreen plane!
     let sweep_speed = match cab.wiper_mode {
         WiperMode::Off => 0.0,
         WiperMode::Slow => 2.1,
@@ -465,7 +468,7 @@ fn animate_cab_controls_and_wipers(
     };
     if powered && sweep_speed > 0.0 {
         cab.wiper_phase += dt * sweep_speed;
-        // Smooth sine arc from parked down-left to sweeping up across split windshield.
+        // Smooth sine arc from parked down-left to sweeping across the windscreen.
         cab.wiper_angle = (0.5 - 0.5 * cab.wiper_phase.cos()) * 0.95;
     } else {
         // Park smoothly back to rest position when switched off or power cut.
@@ -475,11 +478,10 @@ fn animate_cab_controls_and_wipers(
         }
     }
 
-    // Exact windshield outward normal mapped from Blender `(0, -0.928, 0.372)` -> Bevy `(0, 0.372, 0.928)`.
-    let ws_normal = Vec3::new(0.0, 0.372, 0.928).normalize();
+    // The spindle axes are in vehicle space, so they go on the left of the rest rotation.
     for (w, mut tf) in &mut wiper_q {
-        let sign = if w.is_left { 1.0 } else { -1.0 };
-        tf.rotation = w.rest_rotation * Quat::from_axis_angle(ws_normal, sign * cab.wiper_angle);
+        let (axis, sign) = (super::body_layout::wiper_axis(w.is_left), super::body_layout::wiper_sign(w.is_left));
+        tf.rotation = Quat::from_axis_angle(axis, sign * cab.wiper_angle) * w.rest_rotation;
     }
 
     // Animate every interactive cab switch, key, choke, valve lever, window crank & latch clip!

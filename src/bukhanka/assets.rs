@@ -1,9 +1,13 @@
 use avian3d::prelude::*;
+use bevy::asset::LoadState;
+use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use super::atmos_weather::RainReactiveSurface;
+use super::body_layout;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
 use super::gearbox_sim::PartCondition;
 
@@ -234,7 +238,22 @@ pub struct JackArmPivot {
 
 /// Headlight emitter tag populated for working `L` key headlights.
 #[derive(Component)]
-pub struct VehicleHeadlightSpot;
+pub struct VehicleHeadlightSpot {
+    /// `Anchor_*` empty at the lens.
+    pub anchor: &'static str,
+    /// Design position of the lens (vehicle space) for a body without anchors.
+    pub fallback: Vec3,
+}
+
+/// `Anchor_*` empty exported with the body: a point the game code reads instead of a hard-coded offset.
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleAnchor {
+    pub entity: Entity,
+    /// Translation relative to the node it is parented to (its door or lamp).
+    pub local: Vec3,
+    /// Translation in vehicle space with every door closed, as exported.
+    pub vehicle: Vec3,
+}
 
 /// Shared fastener mesh handles extracted from `fasteners.glb`.
 #[derive(Resource, Default)]
@@ -263,8 +282,15 @@ pub struct BukhankaRegistry {
     pub parts_by_name: HashMap<String, Entity>,
     pub sockets_by_name: HashMap<String, Entity>,
     pub connectors_by_name: HashMap<String, Entity>,
+    pub anchors_by_name: HashMap<String, VehicleAnchor>,
+    /// Mesh bounds centre of every `Part_*` in vehicle space, as exported.
+    pub part_centers: HashMap<String, Vec3>,
+    /// Vehicle modules (01..05) parsed so far.
+    pub vehicle_modules_parsed: usize,
     pub vehicle_ready: bool,
     pub tools_ready: bool,
+    /// GLB files that could not be loaded. `vehicle_ready` stays false if one of them is part of the van.
+    pub failed_files: Vec<&'static str>,
     pub oil_pan_world_hint: Option<Entity>,
     pub radiator_entity: Option<Entity>,
     pub fuel_tank_l: Option<Entity>,
@@ -273,7 +299,27 @@ pub struct BukhankaRegistry {
     pub doghouse: Option<Entity>,
     pub tailpipe: Option<Entity>,
     pub battery: Option<Entity>,
+    /// Anchor names already reported as missing.
+    missing_anchors: Mutex<HashSet<String>>,
 }
+
+impl BukhankaRegistry {
+    /// Vehicle-space position of an `Anchor_*` empty, or `fallback` when the body was exported
+    /// without it. A missing anchor is logged once.
+    pub fn anchor_or(&self, name: &str, fallback: Vec3) -> Vec3 {
+        if let Some(anchor) = self.anchors_by_name.get(name) {
+            return anchor.vehicle;
+        }
+        let mut missing = self.missing_anchors.lock().unwrap_or_else(|e| e.into_inner());
+        if missing.insert(name.to_owned()) {
+            warn!("{name} is not in the loaded GLBs, using the design position {fallback}");
+        }
+        fallback
+    }
+}
+
+/// Frame, engine, drivetrain, body and wiring: the modules that make up the vehicle.
+const VEHICLE_MODULE_COUNT: usize = 5;
 
 /// Plugin that loads all 7 `.glb` files (`00`..`06`) and parses Blender node names into Bevy ECS.
 pub struct BukhankaAssetPlugin;
@@ -284,8 +330,40 @@ impl Plugin for BukhankaAssetPlugin {
             .init_resource::<BukhankaRegistry>()
             .init_resource::<WorkshopSpawnQueue>()
             .add_systems(Startup, spawn_bukhanka_modules)
-            .add_systems(Update, make_vehicle_skins_double_sided)
+            .add_systems(
+                Update,
+                (
+                    report_failed_modules,
+                    make_vehicle_skins_double_sided,
+                    place_headlight_spots,
+                    body_layout::sync_doorway_colliders,
+                ),
+            )
             .add_observer(on_module_scene_ready);
+    }
+}
+
+/// Logs each GLB that fails to load, once, and keeps its name for the loading screen.
+fn report_failed_modules(
+    asset_server: Res<AssetServer>,
+    roots_q: Query<(&ModuleSceneRoot, &WorldAssetRoot)>,
+    mut registry: ResMut<BukhankaRegistry>,
+) {
+    for (root, scene) in &roots_q {
+        if root.parsed {
+            continue;
+        }
+        let LoadState::Failed(err) = asset_server.load_state(&scene.0) else {
+            continue;
+        };
+        let Some((_, path)) = BUKHANKA_GLBS.iter().find(|(module, _)| *module == root.module) else {
+            continue;
+        };
+        let file = path.split('#').next().unwrap_or(path);
+        if !registry.failed_files.contains(&file) {
+            error!("Could not load {file} ({:?}): {err}", root.module);
+            registry.failed_files.push(file);
+        }
     }
 }
 
@@ -362,21 +440,6 @@ fn spawn_bukhanka_modules(
     // Bukhanka centered directly over the inspection pit, facing +Z toward the open double gates.
     // TRUE 100% Dynamic RigidBody with a HOLLOW cab & cargo collider so the player can physically
     // walk/climb straight inside through open front doors, side cargo door, or rear barn doors!
-    let chassis_compound = Collider::compound(vec![
-        // Floor pan (top surface y = 0.73 m, flush with seats, mats, doghouse & shift levers).
-        (Vec3::new(0.0, 0.64, 0.0), Quat::IDENTITY, Collider::cuboid(1.78, 0.18, 4.10)),
-        // Front nose bulkhead (clears dashboard at z = 1.86 m).
-        (Vec3::new(0.0, 1.25, 1.98), Quat::IDENTITY, Collider::cuboid(1.76, 1.04, 0.24)),
-        // Driver-side (+X) rear wall strictly behind front door opening (z = -2.04 .. +0.62).
-        (Vec3::new(0.91, 1.32, -0.71), Quat::IDENTITY, Collider::cuboid(0.10, 1.18, 2.66)),
-        // Passenger-side (-X) rear wall strictly behind front + side cargo doors (z = -2.04 .. -0.06).
-        (Vec3::new(-0.91, 1.32, -1.05), Quat::IDENTITY, Collider::cuboid(0.10, 1.18, 1.98)),
-        // Subtle doorway step-well ledges (y = 0.36 m) for smooth step-in / jump into cab & cargo bay.
-        (Vec3::new(0.90, 0.36, 1.16), Quat::IDENTITY, Collider::cuboid(0.22, 0.08, 0.90)),
-        (Vec3::new(-0.90, 0.36, 1.16), Quat::IDENTITY, Collider::cuboid(0.22, 0.08, 0.90)),
-        (Vec3::new(-0.90, 0.36, 0.28), Quat::IDENTITY, Collider::cuboid(0.22, 0.08, 0.58)),
-        (Vec3::new(0.0, 0.36, -2.06), Quat::IDENTITY, Collider::cuboid(1.30, 0.08, 0.20)),
-    ]);
     let root = commands
         .spawn((
             Name::new("UAZ452_Bukhanka_Root"),
@@ -384,7 +447,7 @@ fn spawn_bukhanka_modules(
             Transform::from_xyz(0.0, 0.02, 0.0),
             Visibility::Visible,
             RigidBody::Dynamic,
-            chassis_compound,
+            body_layout::chassis_collider(),
             CollisionLayers::new(
                 super::inventory::SimLayer::Vehicle,
                 [super::inventory::SimLayer::World, super::inventory::SimLayer::Player],
@@ -398,6 +461,9 @@ fn spawn_bukhanka_modules(
         ))
         .id();
     registry.root = Some(root);
+    for collider in body_layout::doorway_colliders() {
+        commands.spawn((collider, ChildOf(root)));
+    }
 
     for (module, path) in BUKHANKA_GLBS {
         let scene_handle: Handle<WorldAsset> = asset_server.load(*path);
@@ -426,12 +492,15 @@ fn spawn_bukhanka_modules(
         }
     }
 
-    // Two working headlights mounted on the front face of the Bukhanka (+Z = +2.18 m).
-    for (name, hx) in [("Headlight_Spot_L", -0.68_f32), ("Headlight_Spot_R", 0.68_f32)] {
+    // Two working headlights. `place_headlight_spots` moves them onto the lamp anchors after loading.
+    for (name, anchor, fallback) in [
+        ("Headlight_Spot_L", "Anchor_Headlight_L", body_layout::HEADLIGHT_L),
+        ("Headlight_Spot_R", "Anchor_Headlight_R", body_layout::HEADLIGHT_R),
+    ] {
         let lamp = commands
             .spawn((
                 Name::new(name),
-                VehicleHeadlightSpot,
+                VehicleHeadlightSpot { anchor, fallback },
                 SpotLight {
                     color: Color::srgb(1.0, 0.90, 0.70),
                     intensity: 0.0,
@@ -442,14 +511,35 @@ fn spawn_bukhanka_modules(
                     shadow_maps_enabled: false,
                     ..default()
                 },
-                Transform::from_xyz(hx, 0.98, 2.22).looking_at(Vec3::new(hx * 0.9, 0.35, 16.0), Vec3::Y),
+                headlight_pose(fallback),
             ))
             .id();
         commands.entity(root).add_child(lamp);
     }
 }
 
-fn on_module_scene_ready(
+/// Beam origin just ahead of the lens, dipped to hit the road 14 m ahead.
+fn headlight_pose(lens: Vec3) -> Transform {
+    Transform::from_translation(lens + Vec3::Z * 0.06)
+        .looking_at(Vec3::new(lens.x * 0.9, 0.35, 16.0), Vec3::Y)
+}
+
+/// Moves the headlight beams onto the exported lamp anchors. Runs once, after the GLB parse.
+fn place_headlight_spots(
+    registry: Res<BukhankaRegistry>,
+    mut spots_q: Query<(&VehicleHeadlightSpot, &mut Transform)>,
+    mut done: Local<bool>,
+) {
+    if *done || !registry.vehicle_ready {
+        return;
+    }
+    *done = true;
+    for (spot, mut tf) in &mut spots_q {
+        *tf = headlight_pose(registry.anchor_or(spot.anchor, spot.fallback));
+    }
+}
+
+pub(crate) fn on_module_scene_ready(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
     mut modules: Query<&mut ModuleSceneRoot>,
@@ -458,6 +548,7 @@ fn on_module_scene_ready(
     parents_q: Query<&ChildOf>,
     transforms_q: Query<&Transform>,
     mesh_q: Query<(&Mesh3d, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    aabb_q: Query<&Aabb>,
     meshes: Res<Assets<Mesh>>,
     std_mats: Res<Assets<StandardMaterial>>,
     mut fasteners: ResMut<FastenerLibrary>,
@@ -661,13 +752,17 @@ fn on_module_scene_ready(
                 mount_local_tf: local_tf,
             });
             registry.parts_by_name.insert(n.to_owned(), ent);
+            if let Some(center) = part_bounds_center(ent, n, &children_q, &names_q, &aabb_q) {
+                let part_tf = vehicle_transform(ent, root_entity, &parents_q, &transforms_q);
+                registry.part_centers.insert(n.to_owned(), part_tf.transform_point(center));
+            }
             registry.parts_count += 1;
 
             match n {
                 "Part_UMZ417_OilPan" => registry.oil_pan_world_hint = Some(ent),
                 "Part_UMZ417_Radiator" => registry.radiator_entity = Some(ent),
-                "Part_Frame_FuelTank_L" => registry.fuel_tank_l = Some(ent),
-                "Part_Frame_FuelTank_R" => registry.fuel_tank_r = Some(ent),
+                "Part_Fuel_Tank_Left" => registry.fuel_tank_l = Some(ent),
+                "Part_Fuel_Tank_Right" => registry.fuel_tank_r = Some(ent),
                 "Part_UMZ417_Block" => registry.engine_block = Some(ent),
                 "Part_Body_EngineDoghouse" => registry.doghouse = Some(ent),
                 "Part_Drive_Tailpipe" => registry.tailpipe = Some(ent),
@@ -704,6 +799,12 @@ fn on_module_scene_ready(
                     CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
                     Collider::sphere(0.14),
                 ));
+            } else if n.starts_with("Part_Body_Plate_") {
+                commands.entity(ent).insert((
+                    Sensor,
+                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
+                    Collider::cuboid(0.52, 0.112, 0.03),
+                ));
             } else if n == "Part_Body_GrabHandle" {
                 commands.entity(ent).insert((
                     Sensor,
@@ -735,6 +836,20 @@ fn on_module_scene_ready(
                     Collider::cuboid(0.48, 0.16, 0.06),
                 ));
             }
+            // The windscreen is bowed: its own triangles leave the space behind the glass free, a hull would not.
+            let has_proxy = children_q.get(ent).is_ok_and(|chs| {
+                chs.iter().any(|c| names_q.get(c).is_ok_and(|cn| cn.as_str().starts_with("Col_")))
+            });
+            if n == "Part_Body_Windshield"
+                && !has_proxy
+                && let Some(collider) = build_mesh_collider(ent, n, &children_q, &names_q, &mesh_q, &meshes)
+            {
+                commands.entity(ent).insert((
+                    Sensor,
+                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
+                    collider,
+                ));
+            }
             if let Some(cond_label) = consumable_condition_label(n) {
                 commands.entity(ent).insert(PartCondition {
                     label: cond_label,
@@ -754,6 +869,15 @@ fn on_module_scene_ready(
             ));
             registry.connectors_by_name.insert(n.to_owned(), ent);
             registry.connectors_count += 1;
+        } else if n.starts_with("Anchor_") {
+            registry.anchors_by_name.insert(
+                n.to_owned(),
+                VehicleAnchor {
+                    entity: ent,
+                    local: transforms_q.get(ent).map_or(Vec3::ZERO, |t| t.translation),
+                    vehicle: vehicle_transform(ent, root_entity, &parents_q, &transforms_q).translation,
+                },
+            );
         } else if n.starts_with("Harness_") {
             commands.entity(ent).insert(WireHarness {
                 name: n.to_owned(),
@@ -818,19 +942,85 @@ fn on_module_scene_ready(
         });
     }
 
-    if registry.modules_loaded >= 6 {
+    // Count vehicle modules only: tools and jacks load in any order and say nothing about the body.
+    registry.vehicle_modules_parsed += 1;
+    if registry.vehicle_modules_parsed >= VEHICLE_MODULE_COUNT {
         registry.vehicle_ready = true;
     }
 
     info!(
-        "Parsed {:?}: parts={} sockets={} colliders={} conns={} harnesses={}",
+        "Parsed {:?}: parts={} sockets={} colliders={} conns={} harnesses={} anchors={}",
         module,
         registry.parts_count,
         registry.sockets_count,
         registry.colliders_count,
         registry.connectors_count,
         registry.harnesses_count,
+        registry.anchors_by_name.len(),
     );
+}
+
+/// Transform of a loaded node in vehicle space. Module scene roots sit at the vehicle origin.
+fn vehicle_transform(
+    ent: Entity,
+    module_root: Entity,
+    parents_q: &Query<&ChildOf>,
+    transforms_q: &Query<&Transform>,
+) -> Transform {
+    let mut tf = Transform::IDENTITY;
+    let mut cur = ent;
+    while cur != module_root {
+        tf = transforms_q.get(cur).copied().unwrap_or_default() * tf;
+        match parents_q.get(cur) {
+            Ok(p) => cur = p.parent(),
+            Err(_) => break,
+        }
+    }
+    tf
+}
+
+/// Centre of a part's own mesh bounds in its local space. Nested parts, bolts and colliders are not
+/// counted: only the primitives, which the glTF loader names `<part>.<material>`.
+fn part_bounds_center(
+    ent: Entity,
+    name: &str,
+    children_q: &Query<&Children>,
+    names_q: &Query<&Name>,
+    aabb_q: &Query<&Aabb>,
+) -> Option<Vec3> {
+    let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+    for child in children_q.get(ent).ok()?.iter() {
+        if names_q.get(child).is_ok_and(|n| n.as_str().starts_with(name))
+            && let Ok(aabb) = aabb_q.get(child)
+        {
+            lo = lo.min(aabb.min().into());
+            hi = hi.max(aabb.max().into());
+        }
+    }
+    (lo.x <= hi.x).then(|| (lo + hi) * 0.5)
+}
+
+/// Triangle collider from all primitives of a part, which the glTF loader names `<part>.<material>`.
+fn build_mesh_collider(
+    ent: Entity,
+    name: &str,
+    children_q: &Query<&Children>,
+    names_q: &Query<&Name>,
+    mesh_q: &Query<(&Mesh3d, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    meshes: &Assets<Mesh>,
+) -> Option<Collider> {
+    let mut points: Vec<Vec3> = Vec::new();
+    for child in children_q.get(ent).ok()?.iter() {
+        if names_q.get(child).is_ok_and(|n| n.as_str().starts_with(name))
+            && let Ok((mesh_h, _)) = mesh_q.get(child)
+            && let Some(mesh) = meshes.get(&mesh_h.0)
+            && let Ok(triangles) = mesh.triangles()
+        {
+            points.extend(triangles.flat_map(|t| t.vertices));
+        }
+    }
+    let indices = (0..points.len() as u32 / 3).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+    Collider::try_trimesh(points, indices).ok()
 }
 
 pub fn build_convex_collider(
@@ -943,14 +1133,23 @@ fn estimate_part_mass_kg(name: &str) -> f32 {
         17.5
     } else if name.contains("CylinderHead") {
         14.0
+    } else if name.contains("RadiatorShroud") {
+        3.0
     } else if name.contains("Radiator") && !name.contains("Hose") {
         12.5
     } else if name.contains("Door") {
         22.0
+    } else if name.contains("Body_Windshield") {
+        // 1.6 x 0.45 m of 5 mm laminated glass plus the rubber seal.
+        11.0
+    } else if name.contains("Body_SideGlass_") {
+        2.6
+    } else if name.contains("Body_Plate_") {
+        0.25
     } else if name.contains("Seat_") {
         16.0
     } else if name.contains("EngineDoghouse") {
-        9.5
+        7.5
     } else if name.contains("SparkPlug") {
         0.12
     } else if name.contains("V_Belt") {
@@ -972,7 +1171,7 @@ fn tag_animated_or_hinged(
 ) -> bool {
     let local_rot = local_tf.rotation;
     match name {
-        "Part_Needle_Speed" | "Part_Needle_Speedo" => {
+        "Part_Needle_Speed" => {
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Speedo,
                 rest_rotation: local_rot,
@@ -993,7 +1192,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Needle_Amp" | "Part_Needle_Ammeter" => {
+        "Part_Needle_Amp" => {
             commands.entity(ent).insert(AnimGaugeNeedle {
                 kind: GaugeKind::Ammeter,
                 rest_rotation: local_rot,
@@ -1007,7 +1206,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Wheel_Rim_FL" | "Part_Wheel_FL" => {
+        "Part_Wheel_Rim_FL" => {
             commands.entity(ent).insert(AnimWheel {
                 corner: WheelCorner::FrontLeft,
                 rest_rotation: local_rot,
@@ -1015,7 +1214,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Wheel_Rim_FR" | "Part_Wheel_FR" => {
+        "Part_Wheel_Rim_FR" => {
             commands.entity(ent).insert(AnimWheel {
                 corner: WheelCorner::FrontRight,
                 rest_rotation: local_rot,
@@ -1023,7 +1222,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Wheel_Rim_RL" | "Part_Wheel_RL" => {
+        "Part_Wheel_Rim_RL" => {
             commands.entity(ent).insert(AnimWheel {
                 corner: WheelCorner::RearLeft,
                 rest_rotation: local_rot,
@@ -1031,7 +1230,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Wheel_Rim_RR" | "Part_Wheel_RR" => {
+        "Part_Wheel_Rim_RR" => {
             commands.entity(ent).insert(AnimWheel {
                 corner: WheelCorner::RearRight,
                 rest_rotation: local_rot,
@@ -1086,7 +1285,7 @@ fn tag_animated_or_hinged(
             });
             true
         }
-        "Part_Lever_Handbrake" | "Part_Body_HandbrakeLever" => {
+        "Part_Lever_Handbrake" => {
             commands.entity(ent).insert(AnimLever {
                 kind: LeverKind::Handbrake,
                 rest_rotation: local_rot,
@@ -1257,5 +1456,163 @@ fn consumable_condition_label(name: &str) -> Option<&'static str> {
         "Part_Drive_Synchro_1_2" => Some("1-2 Synchronizer"),
         "Part_Drive_Synchro_3_4" => Some("3-4 Synchronizer"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bukhanka::body_layout::blender;
+    use crate::bukhanka::socket_behaviour::{DoorHandleTarget, spawn_door_handle_zones};
+
+    const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+
+    /// The loader plugin with real assets and no window, renderer or physics step.
+    fn loader_app(assets: &str) -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: assets.to_owned(),
+                ..default()
+            },
+            TransformPlugin,
+            bevy::mesh::MeshPlugin,
+            bevy::image::ImagePlugin::default(),
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::gltf::GltfPlugin::default(),
+        ))
+        .init_asset::<StandardMaterial>()
+        .add_plugins(BukhankaAssetPlugin)
+        .add_systems(Update, spawn_door_handle_zones);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    /// Loads the exported GLBs for real and checks what the game reads from them.
+    #[test]
+    fn exported_glbs_fill_the_registry() {
+        let mut app = loader_app(ASSETS);
+        let started = std::time::Instant::now();
+        while app.world().resource::<BukhankaRegistry>().modules_loaded < BUKHANKA_GLBS.len() {
+            app.update();
+            std::thread::yield_now();
+            let loaded = app.world().resource::<BukhankaRegistry>().modules_loaded;
+            assert!(started.elapsed().as_secs() < 60, "only {loaded} modules loaded");
+        }
+        app.update();
+        app.update();
+        let handles = app.world_mut().query::<&DoorHandleTarget>().iter(app.world()).count();
+        let mut spots = app.world_mut().query::<(&VehicleHeadlightSpot, &Transform)>();
+        let spots: Vec<_> = spots.iter(app.world()).map(|(s, t)| (s.anchor, t.translation)).collect();
+        let reg = app.world().resource::<BukhankaRegistry>();
+        println!("{} parts, {} sockets, {} anchors, headlights {spots:?}", reg.parts_count, reg.sockets_count, reg.anchors_by_name.len());
+        for part in ["Door_FL", "Door_FR", "CargoDoor_R", "RearDoor_L", "RearDoor_R", "Bumper_Front", "Bumper_Rear"] {
+            println!("Part_Body_{part}: centre {}", reg.part_centers[&format!("Part_Body_{part}")]);
+        }
+        assert!(reg.vehicle_ready && reg.tools_ready);
+        assert_eq!(reg.vehicle_modules_parsed, VEHICLE_MODULE_COUNT);
+        assert_eq!(handles, 5);
+        assert!(reg.fuel_tank_l.is_some() && reg.fuel_tank_r.is_some());
+        assert!(reg.part_centers["Part_Body_Door_FL"].x < -0.5);
+        assert!(reg.part_centers["Part_Body_Bumper_Rear"].z < -1.8);
+        let screen = reg.parts_by_name["Part_Body_Windshield"];
+        let mut proxies = app.world_mut().query::<(&ChildOf, &ParsedColliderProxy, &Collider)>();
+        assert!(
+            app.world().get::<Collider>(screen).is_some()
+                || proxies.iter(app.world()).any(|(c, ..)| c.parent() == screen),
+            "the crosshair cannot find the windscreen"
+        );
+        for (anchor, at) in spots {
+            let side = if anchor.ends_with("_L") { 1.0 } else { -1.0 };
+            assert!(at.x * side > 0.4 && at.z > 1.9, "{anchor} beam starts at {at}");
+        }
+    }
+
+    /// One vehicle file missing and one that is not a GLB: both are named and the van is not ready.
+    #[test]
+    fn a_vehicle_file_that_fails_is_reported() {
+        let dir = std::env::temp_dir().join(format!("bukhanka_bad_assets_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        for (_, path) in BUKHANKA_GLBS {
+            let file = path.split('#').next().unwrap();
+            if file.contains("05_wiring") {
+                std::fs::write(dir.join(file), b"not a model").unwrap();
+            } else if !file.contains("04_body") {
+                std::fs::copy(format!("{ASSETS}/{file}"), dir.join(file)).unwrap();
+            }
+        }
+        let mut app = loader_app(dir.to_str().unwrap());
+        let started = std::time::Instant::now();
+        loop {
+            app.update();
+            std::thread::yield_now();
+            let reg = app.world().resource::<BukhankaRegistry>();
+            if reg.modules_loaded + reg.failed_files.len() == BUKHANKA_GLBS.len() || started.elapsed().as_secs() > 60 {
+                break;
+            }
+        }
+        for _ in 0..5 {
+            app.update();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let reg = app.world().resource::<BukhankaRegistry>();
+        let mut failed = reg.failed_files.clone();
+        failed.sort_unstable();
+        assert_eq!(failed, ["models/04_body_bukhanka.glb", "models/05_wiring_electrical.glb"]);
+        assert!(!reg.vehicle_ready);
+        let text = crate::bukhanka::ui::loading_status(reg, 50.0);
+        assert!(failed.iter().all(|f| text.contains(f)), "{text}");
+    }
+
+    #[test]
+    fn anchors_are_read_in_vehicle_space() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            TransformPlugin,
+            bevy::mesh::MeshPlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+        ))
+        .init_asset::<StandardMaterial>()
+        .init_resource::<FastenerLibrary>()
+        .init_resource::<BukhankaRegistry>()
+        .init_resource::<WorkshopSpawnQueue>()
+        .add_observer(on_module_scene_ready);
+        app.finish();
+        app.cleanup();
+        let hinge = Transform::from_translation(blender(-0.96, -1.80, 0.73));
+        let handle = blender(-0.985, -0.97, 1.203);
+        let local = handle - hinge.translation;
+        // The body as the glTF loader delivers it: scene root, door node, anchor under the door.
+        let mut scene = World::new();
+        let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
+        let door = scene
+            .spawn((Name::new("Part_Body_Door_FL"), hinge, Visibility::default(), ChildOf(top)))
+            .id();
+        let at = Transform::from_translation(local);
+        scene.spawn((Name::new("Anchor_DoorHandle_FL"), at, Visibility::default(), ChildOf(door)));
+        let scene = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
+        app.world_mut().spawn((
+            Name::new("Module_BodyBukhanka"),
+            ModuleSceneRoot { module: VehicleModule::BodyBukhanka, parsed: false },
+            WorldAssetRoot(scene),
+            Transform::IDENTITY,
+        ));
+        for _ in 0..4 {
+            app.update();
+        }
+        let reg = app.world().resource::<BukhankaRegistry>();
+        let got = reg.anchors_by_name["Anchor_DoorHandle_FL"];
+        assert_eq!(app.world().get::<Name>(got.entity).unwrap().as_str(), "Anchor_DoorHandle_FL");
+        assert!(got.local.abs_diff_eq(local, 1e-5) && got.vehicle.abs_diff_eq(handle, 1e-5), "{got:?}");
+        assert_eq!(reg.anchor_or("Anchor_DoorHandle_FL", Vec3::ONE), got.vehicle);
+        // A missing anchor gives the fallback and is reported once.
+        assert_eq!(reg.anchor_or("Anchor_DoorHandle_FR", Vec3::ONE), Vec3::ONE);
+        assert_eq!(reg.anchor_or("Anchor_DoorHandle_FR", Vec3::ONE), Vec3::ONE);
+        assert_eq!(reg.missing_anchors.lock().unwrap().len(), 1);
+        assert!(!reg.vehicle_ready, "one module is not the whole vehicle");
     }
 }

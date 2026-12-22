@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use super::assets::{
     BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, JackArmPivot, JackPiston,
-    WheelCorner, WiringConnector, WorkshopSpawnQueue,
+    ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
@@ -23,6 +23,8 @@ pub enum SimLayer {
     Player,
     Item,
     Vehicle,
+    /// Steps and closed leaves in the van's doorways, for the player only (see `body_layout`).
+    Doorway,
 }
 
 /// Real-world physical size classification controlling one-hand carry, two-hand carry & backpack fit.
@@ -527,6 +529,11 @@ pub(crate) fn axle_removal_blockers(
     (steps, bolts, supported_by_jack)
 }
 
+/// The windscreen and the side windows: no bolts, held by a rubber seal that a screwdriver pries out.
+pub(crate) fn is_sealed_glass(name: &str) -> bool {
+    name == "Part_Body_Windshield" || name.starts_with("Part_Body_SideGlass_")
+}
+
 /// Actionable UX hint for structural chassis parts that cannot be detached by hand.
 pub(crate) fn structural_part_hint(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
@@ -557,6 +564,10 @@ fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
         (Vec3::new(0.18, -0.20, -0.48), Quat::from_euler(EulerRot::XYZ, 0.25, 0.35, -0.30))
     } else if name.contains("Door") {
         (Vec3::new(0.0, -0.30, -1.02), Quat::from_euler(EulerRot::XYZ, 0.08, 0.45, 0.0))
+    } else if name.contains("Body_Windshield") || name.contains("Body_SideGlass_") {
+        (Vec3::new(0.0, -0.32, -1.05), Quat::from_euler(EulerRot::XYZ, 0.10, 0.0, 0.0))
+    } else if name.contains("Body_Plate_") {
+        (Vec3::new(0.10, -0.20, -0.55), Quat::from_euler(EulerRot::XYZ, 0.20, 0.0, 0.0))
     } else if name.contains("EngineDoghouse") {
         (Vec3::new(0.0, -0.30, -0.88), Quat::from_euler(EulerRot::XYZ, 0.10, 0.0, 0.0))
     } else if name.contains("Wheel_") {
@@ -886,6 +897,7 @@ struct MechQueries<'w, 's> {
     tires_q: Query<'w, 's, &'static mut super::tire_physics::TireState>,
     ctrls_q: Query<'w, 's, &'static CabControl>,
     asm_q: Query<'w, 's, &'static PartAssemblySocket>,
+    proxies_q: Query<'w, 's, &'static ChildOf, With<ParsedColliderProxy>>,
 }
 
 fn sync_bolt_mesh_transform(
@@ -1284,7 +1296,10 @@ fn handle_mechanic_interactions(
     match target.kind {
         InteractKind::Item => {
             // Toggle Toolbox lid / Backpack flap if clicking directly while empty-handed or holding non-storable.
-            if let Ok(mut hinge) = mq.hinges_q.get_mut(t_ent) {
+            // A door that lies on the floor is not a lid: it is picked up below.
+            if mq.parts_q.get(t_ent).is_err()
+                && let Ok(mut hinge) = mq.hinges_q.get_mut(t_ent)
+            {
                 hinge.is_open = !hinge.is_open;
                 hands.push_sfx(MechanicSfx::BackpackZip);
                 return;
@@ -1380,6 +1395,10 @@ fn handle_mechanic_interactions(
                 }
                 if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
                     p.installed = false;
+                }
+                // The opening stays open and a swing under way stops: the hands move the panel now.
+                if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
+                    (h.is_open, h.progress) = (true, 1.0);
                 }
                 for b_ent in req_bolts {
                     commands.entity(b_ent).insert((
@@ -1533,6 +1552,7 @@ fn handle_mechanic_interactions(
             let mount_tf = asm.mount_local_tf;
             let mount_parent = asm.mount_parent;
             let part_label = asm.part_name.replace('_', " ");
+            let sealed_glass = is_sealed_glass(&asm.part_name);
             let mut cur_child_bolts: Vec<Entity> = Vec::new();
             if let Ok(req_bolts) = mq.parts_q.get(part_ent).map(|p| p.required_bolts.clone()) {
                 cur_child_bolts = req_bolts;
@@ -1541,8 +1561,6 @@ fn handle_mechanic_interactions(
                 PhysicalItem,
                 RigidBody,
                 SleepingDisabled,
-                Position,
-                Rotation,
                 LinearVelocity,
                 AngularVelocity,
                 Mass,
@@ -1557,8 +1575,18 @@ fn handle_mechanic_interactions(
                 Sensor,
                 CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
             ));
+            // Parts with a `Col_*` proxy are picked by it. The box they had as a loose item sits on the
+            // part's origin, for a door on its hinge, and would cover the lamps beside it. The others keep
+            // their box, and with it `Position` and `Rotation`: without them no ray would find it.
+            if mq.proxies_q.iter().any(|c| c.parent() == part_ent) {
+                commands.entity(part_ent).remove::<(Collider, Sensor, CollisionLayers, Position, Rotation)>();
+            }
             if let Some(parent) = mount_parent {
                 commands.entity(parent).add_child(part_ent);
+            }
+            // `mount_tf` is the closed pose of a door or lid.
+            if let Ok(mut h) = mq.hinges_q.get_mut(part_ent) {
+                (h.is_open, h.progress) = (false, 0.0);
             }
             // Restore bolt sockets on the reinstalled part (finger-loose 0.0 so player tightens them!)
             // Keep internal differential cover/pinion bolts intact on live axles.
@@ -1582,7 +1610,8 @@ fn handle_mechanic_interactions(
             commands.entity(t_ent).despawn();
             hands.main_hand = None;
             hands.push_sfx(MechanicSfx::MetalDrop);
-            hands.notify(format!("Installed {}! Tighten its bolts.", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
+            let next = if sealed_glass { "Its rubber seal holds it." } else { "Tighten its bolts." };
+            hands.notify(format!("Installed {}! {next}", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
         }
         InteractKind::DriverSeat => {
             // Shift+E/Click on an unbolted driver seat pulls it out into hands; normal E/Click sits to drive!
@@ -1778,6 +1807,11 @@ fn handle_mechanic_interactions(
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
+            if is_sealed_glass(&name) && installed && held_kind != Some(WorkshopKind::Screwdriver) {
+                hands.notify("Held by its rubber seal — take the Flat Screwdriver in hand to pry it out!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
             // Repair / patch & pump a wheel tire directly with the physical Foot Pump!
             if (name.starts_with("Part_Wheel_Rim_") || name.starts_with("Part_Wheel_Tire_"))
                 && held_kind == Some(WorkshopKind::FootPump)
@@ -1863,8 +1897,9 @@ fn handle_mechanic_interactions(
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
-                let tool_unscrew_drop = (name.contains("SparkPlug")
-                    && held_kind == Some(WorkshopKind::SparkPlugWrench))
+                let pried_glass = is_sealed_glass(&name);
+                let tool_unscrew_drop = pried_glass
+                    || (name.contains("SparkPlug") && held_kind == Some(WorkshopKind::SparkPlugWrench))
                     || (name == "Part_UMZ417_OilFilter_Cartridge"
                         && held_kind == Some(WorkshopKind::OilFilterWrench));
                 if hands.main_hand.is_some() && !tool_unscrew_drop && !is_axle_drop {
@@ -1958,11 +1993,13 @@ fn handle_mechanic_interactions(
                     hands.push_sfx(MechanicSfx::DoorSlam);
                     hands.notify(format!("Unmounted {clean_nm} ({mass_kg:.0} kg) — dropped onto floor! Green socket reinstalls."));
                 } else if tool_unscrew_drop {
+                    // A pane lands at the player's feet, not inside the van it came out of.
+                    let ahead = if pried_glass { 0.30 } else { 0.72 };
                     let drop_tf = cam_q
                         .single()
                         .map(|g| {
                             let ctf = g.compute_transform();
-                            Transform::from_translation(ctf.transform_point(Vec3::new(0.18, -0.22, -0.72)))
+                            Transform::from_translation(ctf.transform_point(Vec3::new(0.18, -0.22, -ahead)))
                                 .with_rotation(ctf.rotation)
                         })
                         .unwrap_or(init_tf);
@@ -1975,7 +2012,11 @@ fn handle_mechanic_interactions(
                     ));
                     hands.use_anim_timer = 0.35;
                     hands.push_sfx(MechanicSfx::RatchetClick);
-                    hands.notify(format!("Unscrewed {clean_nm} — dropped in front of you (wrench kept in hand)!"));
+                    hands.notify(if pried_glass {
+                        format!("Pried {clean_nm} out of its seal — it is at your feet (screwdriver kept in hand)!")
+                    } else {
+                        format!("Unscrewed {clean_nm} — dropped in front of you (wrench kept in hand)!")
+                    });
                 } else {
                     hands.main_hand = Some(t_ent);
                     hands.push_sfx(MechanicSfx::MetalDrop);

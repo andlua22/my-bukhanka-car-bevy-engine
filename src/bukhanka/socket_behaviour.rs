@@ -388,7 +388,7 @@ fn setup_socket_assets(
 /// Estimates clean ghost box half-extents + snap metadata for any detachable UAZ-452 part.
 pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
     if name.contains("Bumper") {
-        ("Bumper Mount", Vec3::new(0.92, 0.08, 0.14), 0.75)
+        ("Bumper Mount", Vec3::new(0.95, 0.06, 0.12), 0.75)
     } else if name.contains("FrontGrille") {
         ("Grille Frame", Vec3::new(0.38, 0.26, 0.06), 0.55)
     } else if name.contains("Wiper") {
@@ -400,9 +400,17 @@ pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
     } else if name.contains("Mirror") {
         ("Mirror Bracket", Vec3::new(0.14, 0.16, 0.10), 0.42)
     } else if name.contains("Door_FL") || name.contains("Door_FR") {
-        ("Cab Door Hinges", Vec3::new(0.08, 0.55, 0.46), 0.75)
-    } else if name.contains("CargoDoor") || name.contains("RearDoor") {
-        ("Door Hinges", Vec3::new(0.08, 0.62, 0.44), 0.75)
+        ("Cab Door Hinges", Vec3::new(0.08, 0.65, 0.48), 0.75)
+    } else if name.contains("CargoDoor") {
+        ("Door Hinges", Vec3::new(0.08, 0.68, 0.47), 0.75)
+    } else if name.contains("RearDoor") {
+        ("Door Hinges", Vec3::new(0.36, 0.55, 0.08), 0.75)
+    } else if name.contains("Body_Windshield") {
+        ("Windscreen Seal", Vec3::new(0.80, 0.22, 0.12), 0.65)
+    } else if name.contains("Body_SideGlass_") {
+        ("Window Seal", Vec3::new(0.03, 0.21, 0.40), 0.50)
+    } else if name.contains("Body_Plate_") {
+        ("Number Plate Bracket", Vec3::new(0.26, 0.056, 0.02), 0.45)
     } else if name.contains("EngineDoghouse") {
         ("Engine Cover Bay", Vec3::new(0.36, 0.34, 0.44), 0.68)
     } else if name.contains("Axle_") {
@@ -427,6 +435,8 @@ pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
         ("Pulley Belt Path", Vec3::new(0.18, 0.22, 0.04), 0.42)
     } else if name.contains("Battery") {
         ("Battery Tray", Vec3::new(0.14, 0.12, 0.18), 0.45)
+    } else if name.contains("RadiatorShroud") {
+        ("Shroud Mount", Vec3::new(0.42, 0.22, 0.26), 0.50)
     } else if name.contains("Radiator") && !name.contains("Hose") {
         ("Core Support", Vec3::new(0.32, 0.30, 0.09), 0.55)
     } else if name.contains("Carburetor") {
@@ -443,10 +453,10 @@ pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
 }
 
 /// Spawns real clickable Door Handle zones on all 5 Bukhanka doors (classic My Summer Car feel!).
-fn spawn_door_handle_zones(
+pub(crate) fn spawn_door_handle_zones(
     mut commands: Commands,
     registry: Res<BukhankaRegistry>,
-    hinges_q: Query<&HingePart>,
+    doors_q: Query<&DetachablePart, With<HingePart>>,
     mut done: Local<bool>,
 ) {
     if *done || !registry.vehicle_ready {
@@ -454,21 +464,29 @@ fn spawn_door_handle_zones(
     }
     *done = true;
 
-    // Exact outer chrome handle offsets relative to each door's hinge pivot in Bevy coords (+Z front, +Y up).
-    let defs: &[(&str, HingeKind, Vec3)] = &[
-        ("Part_Body_Door_FL", HingeKind::DoorFL, Vec3::new(-0.04, 0.07, -0.84)),
-        ("Part_Body_Door_FR", HingeKind::DoorFR, Vec3::new(0.04, 0.07, -0.84)),
-        ("Part_Body_CargoDoor_R", HingeKind::CargoDoorR, Vec3::new(-0.04, 0.05, -0.52)),
-        ("Part_Body_RearDoor_L", HingeKind::RearDoorL, Vec3::new(0.62, -0.05, -0.08)),
-        ("Part_Body_RearDoor_R", HingeKind::RearDoorR, Vec3::new(-0.62, -0.05, -0.08)),
+    // Handle anchors with their design positions (vehicle space). The rear pair sits 16 cm apart,
+    // so its zones are smaller to keep the two leaves separate targets.
+    use super::body_layout as layout;
+    let defs: &[(&str, &str, HingeKind, Vec3, f32)] = &[
+        ("Part_Body_Door_FL", "Anchor_DoorHandle_FL", HingeKind::DoorFL, layout::HANDLE_FL, 0.115),
+        ("Part_Body_Door_FR", "Anchor_DoorHandle_FR", HingeKind::DoorFR, layout::HANDLE_FR, 0.115),
+        ("Part_Body_CargoDoor_R", "Anchor_DoorHandle_CargoR", HingeKind::CargoDoorR, layout::HANDLE_CARGO_R, 0.115),
+        ("Part_Body_RearDoor_L", "Anchor_DoorHandle_RearL", HingeKind::RearDoorL, layout::HANDLE_REAR_L, 0.078),
+        ("Part_Body_RearDoor_R", "Anchor_DoorHandle_RearR", HingeKind::RearDoorR, layout::HANDLE_REAR_R, 0.078),
     ];
-    for &(door_name, kind, offset) in defs {
+    for &(door_name, anchor, kind, fallback, radius) in defs {
         let Some(&door_ent) = registry.parts_by_name.get(door_name) else {
             continue;
         };
-        if hinges_q.get(door_ent).is_err() {
+        let Ok(door) = doors_q.get(door_ent) else {
             continue;
-        }
+        };
+        // Doors are top-level nodes, so the closed mount transform is already in vehicle space.
+        let at = door
+            .mount_local_tf
+            .compute_affine()
+            .inverse()
+            .transform_point3(registry.anchor_or(anchor, fallback));
         let handle = commands
             .spawn((
                 Name::new(format!("DoorHandle_{door_name}")),
@@ -476,10 +494,10 @@ fn spawn_door_handle_zones(
                     door_entity: door_ent,
                     kind,
                 },
-                Transform::from_translation(offset),
+                Transform::from_translation(at),
                 Sensor,
                 CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
-                Collider::sphere(0.115),
+                Collider::sphere(radius),
             ))
             .id();
         commands.entity(door_ent).add_child(handle);
@@ -841,6 +859,7 @@ fn update_surface_place_preview(
     };
     let held = hands.main_hand.and_then(|e| items_q.get(e).ok().map(|p| (e, p)));
     let Some((held_ent, item)) = held else {
+        src.entity = None;
         preview.active = false;
         *gvis = Visibility::Hidden;
         return;
@@ -1331,6 +1350,8 @@ fn update_openable_highlight(
     };
 
     let Some(source_ent) = want_open_ent else {
+        // Copied again on the next hover: a mirror may be off the door by then.
+        src.entity = None;
         *ovis = Visibility::Hidden;
         return;
     };

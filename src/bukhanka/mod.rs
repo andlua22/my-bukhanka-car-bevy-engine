@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod atmos_weather;
+pub mod body_layout;
 pub mod cab_controls;
 pub mod drivetrain;
 pub mod effects;

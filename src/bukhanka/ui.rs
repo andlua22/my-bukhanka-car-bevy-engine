@@ -1267,6 +1267,23 @@ fn update_frost_overlay(
     }
 }
 
+/// Status line of the loading screen. A file that failed is named: without it the screen would wait forever.
+pub(crate) fn loading_status(registry: &BukhankaRegistry, pct: f32) -> String {
+    if registry.vehicle_ready {
+        "Готово. Сідай у кабіну та заведи UMZ-4178.".to_owned()
+    } else if !registry.failed_files.is_empty() {
+        format!(
+            "Не вдалося завантажити {}. Перевірте файл у папці assets і перезапустіть гру.",
+            registry.failed_files.join(", ")
+        )
+    } else {
+        format!(
+            "Завантаження модулів {}/9 · деталей {} · {:.0}%",
+            registry.modules_loaded, registry.parts_count, pct
+        )
+    }
+}
+
 /// Full-screen boot screen: the GLB modules are parsed asynchronously (a few seconds on a cold
 /// cache) and until now the player stared at an empty garage with the HUD already live.
 fn update_loading_screen(
@@ -1274,7 +1291,7 @@ fn update_loading_screen(
     registry: Res<BukhankaRegistry>,
     mut overlay_q: Query<&mut Visibility, With<LoadingOverlay>>,
     mut fill_q: Query<&mut Node, With<LoadingBarFill>>,
-    mut status_q: Query<&mut Text, With<LoadingStatusText>>,
+    mut status_q: Query<(&mut Text, &mut TextColor), With<LoadingStatusText>>,
     mut finished: Local<bool>,
 ) {
     if *finished {
@@ -1291,15 +1308,11 @@ fn update_loading_screen(
     if let Ok(mut fill) = fill_q.single_mut() {
         fill.width = percent(pct);
     }
-    if let Ok(mut text) = status_q.single_mut() {
-        **text = if registry.vehicle_ready {
-            "Готово. Сідай у кабіну та заведи UMZ-4178.".to_owned()
-        } else {
-            format!(
-                "Завантаження модулів {}/9 · деталей {} · {:.0}%",
-                registry.modules_loaded, registry.parts_count, pct
-            )
-        };
+    if let Ok((mut text, mut color)) = status_q.single_mut() {
+        **text = loading_status(&registry, pct);
+        if !registry.failed_files.is_empty() {
+            color.0 = COL_ALERT;
+        }
     }
 
     // Hold the card for a beat even on a warm cache so it reads as a boot screen, not a flash.
@@ -1435,7 +1448,8 @@ fn update_crosshair_prompt(
             None
         };
         if let Ok(mut bv) = tool_badge_q.single_mut() {
-            *bv = if badge.is_some() { Visibility::Visible } else { Visibility::Hidden };
+            // `Inherited`, not `Visible`: the badge must go away with its panel.
+            *bv = if badge.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         }
         if let Some(b) = badge
             && let Ok(mut bt) = tool_txt_q.single_mut()
@@ -1451,7 +1465,7 @@ fn update_crosshair_prompt(
             .and_then(|num| num.parse::<f32>().ok())
             .filter(|_| target.subtitle.contains('%') && (target.subtitle.contains("Tightness") || target.subtitle.contains("Cond") || target.subtitle.contains("Pressure")));
         if let Ok(mut tv) = bar_track_q.single_mut() {
-            *tv = if pct_opt.is_some() { Visibility::Visible } else { Visibility::Hidden };
+            *tv = if pct_opt.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         }
         if let Some(p) = pct_opt
             && let Ok(mut bf) = bar_fill_q.single_mut()

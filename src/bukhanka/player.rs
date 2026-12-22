@@ -19,6 +19,7 @@ use bevy_tnua_avian3d::prelude::*;
 use super::assets::{
     BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, WiringConnector,
 };
+use super::body_layout as layout;
 use super::cab_controls::CabControl;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
@@ -93,11 +94,8 @@ impl Plugin for FirstPersonPlayerPlugin {
     }
 }
 
-fn spawn_first_person_player(
-    mut commands: Commands,
-    mut configs: ResMut<Assets<PlayerControlSchemeConfig>>,
-) {
-    let config = configs.add(PlayerControlSchemeConfig {
+pub fn player_walk_config() -> PlayerControlSchemeConfig {
+    PlayerControlSchemeConfig {
         basis: TnuaBuiltinWalkConfig {
             speed: 4.3,
             float_height: 0.96,
@@ -107,7 +105,32 @@ fn spawn_first_person_player(
             height: 0.85,
             ..default()
         },
-    });
+    }
+}
+
+/// Physics body of the walking player: a floating capsule driven by Tnua.
+pub fn player_body(config: Handle<PlayerControlSchemeConfig>, spawn_pos: Vec3) -> impl Bundle {
+    (
+        // Keep physics body rotation strictly IDENTITY so Avian3d Writeback NEVER snaps camera yaw back!
+        Transform::from_translation(spawn_pos),
+        Visibility::Visible,
+        RigidBody::Dynamic,
+        GravityScale(1.0),
+        LockedAxes::ROTATION_LOCKED,
+        Collider::capsule(0.30, 0.85),
+        // Collide ONLY with World & Vehicle so items/tools/wrenches can NEVER launch or trip the player!
+        CollisionLayers::new(SimLayer::Player, [SimLayer::World, SimLayer::Vehicle, SimLayer::Doorway]),
+        TnuaAvian3dSensorShape(Collider::cylinder(0.26, 0.0)),
+        TnuaController::<PlayerControlScheme>::default(),
+        TnuaConfig::<PlayerControlScheme>(config),
+    )
+}
+
+fn spawn_first_person_player(
+    mut commands: Commands,
+    mut configs: ResMut<Assets<PlayerControlSchemeConfig>>,
+) {
+    let config = configs.add(player_walk_config());
 
     // Spawn facing the front-left 3/4 of the UAZ-452 Bukhanka inside the garage bay.
     let spawn_pos = Vec3::new(-2.85, 1.05, 3.15);
@@ -125,18 +148,7 @@ fn spawn_first_person_player(
                 crouching: false,
                 bob_phase: 0.0,
             },
-            // Keep physics body rotation strictly IDENTITY so Avian3d Writeback NEVER snaps camera yaw back!
-            Transform::from_translation(spawn_pos),
-            Visibility::Visible,
-            RigidBody::Dynamic,
-            GravityScale(1.0),
-            LockedAxes::ROTATION_LOCKED,
-            Collider::capsule(0.30, 0.85),
-            // Collide ONLY with World & Vehicle so items/tools/wrenches can NEVER launch or trip the player!
-            CollisionLayers::new(SimLayer::Player, [SimLayer::World, SimLayer::Vehicle]),
-            TnuaAvian3dSensorShape(Collider::cylinder(0.26, 0.0)),
-            TnuaController::<PlayerControlScheme>::default(),
-            TnuaConfig::<PlayerControlScheme>(config),
+            player_body(config, spawn_pos),
         ))
         .with_children(|parent| {
             // Camera driven by bevy_atmos (`AtmosCamera`) + SSAO + TAA + VolumetricFog + Bloom + AgX.
@@ -545,7 +557,7 @@ fn update_interaction_raycast(
             }
         }
     }
-    let filter = SpatialQueryFilter::default().with_excluded_entities(excluded);
+    let filter = SpatialQueryFilter::from_mask(!LayerMask::from(SimLayer::Doorway)).with_excluded_entities(excluded);
 
     // Collect plenty of hits with solid=true so close-up cameras inside a bolt sensor sphere
     // and dense engine-bay clusters NEVER silently drop bolts behind Col_* hulls!
@@ -571,14 +583,12 @@ fn update_interaction_raycast(
         }
         false
     };
+    // The part that was hit decides, not a panel it hangs on: a mirror is not its door.
     let panel_root = |start: Entity| -> Option<Entity> {
         let mut c = start;
         for _ in 0..4 {
-            if let Ok((p, _)) = rq.parts_q.get(c)
-                && p.installed
-                && is_opaque_panel(&p.name)
-            {
-                return Some(c);
+            if let Ok((p, _)) = rq.parts_q.get(c) {
+                return (p.installed && is_opaque_panel(&p.name)).then_some(c);
             }
             match parents_q.get(c) {
                 Ok(pp) => c = pp.parent(),
@@ -586,6 +596,14 @@ fn update_interaction_raycast(
             }
         }
         None
+    };
+
+    // Taken off the van. Such a door is an item: it has no working hinge or handle.
+    let is_loose = |e: Entity| rq.parts_q.get(e).is_ok_and(|(p, _)| !p.installed);
+    // Bolt of a part that hangs on panel `p` (mirror, number plate), seen from behind: `p` is in the way.
+    let behind_own_panel = |ent: Entity, p: Entity| {
+        rq.bolts_q.get(ent).is_ok_and(|b| b.parent_part != Some(p))
+            && rq.gtf_q.get(ent).is_ok_and(|g| g.up().dot(*dir) > 0.0)
     };
 
     let veh_inv = rq
@@ -606,10 +624,10 @@ fn update_interaction_raycast(
             .is_none_or(|e| rq.hinges_q.get(*e).is_ok_and(|h| h.progress > 0.25) || rq.parts_q.get(*e).is_ok_and(|(p, _)| !p.installed))
     };
     let in_pit_or_under = cam_local.y < 0.72;
-    let outside_closed_sides = (cam_local.x > 1.02 && !door_open("Part_Body_Door_FR"))
-        || (cam_local.x < -1.02 && !door_open("Part_Body_Door_FL") && !door_open("Part_Body_CargoDoor_R"))
-        || cam_local.z > 2.02
-        || (cam_local.z < -2.02 && !door_open("Part_Body_RearDoor_L") && !door_open("Part_Body_RearDoor_R"));
+    let outside_closed_sides = (cam_local.x > layout::OUTSIDE_X && !door_open("Part_Body_Door_FR"))
+        || (cam_local.x < -layout::OUTSIDE_X && !door_open("Part_Body_Door_FL") && !door_open("Part_Body_CargoDoor_R"))
+        || cam_local.z > layout::OUTSIDE_FRONT_Z
+        || (cam_local.z < layout::OUTSIDE_REAR_Z && !door_open("Part_Body_RearDoor_L") && !door_open("Part_Body_RearDoor_R"));
 
     let can_reach_name = |nm: &str| -> bool {
         if sim.driving_mode || in_pit_or_under {
@@ -665,7 +683,10 @@ fn update_interaction_raycast(
         let mut c = h.entity;
         let mut kind_prio: Option<(Entity, u8, bool)> = None; // (ent, 0=hard/1=soft/2=bolt, occludable)
         for _ in 0..3 {
-            if rq.ctrls_q.get(c).is_ok() || rq.door_handles_q.get(c).is_ok() || rq.asm_q.get(c).is_ok() {
+            if rq.ctrls_q.get(c).is_ok()
+                || rq.door_handles_q.get(c).is_ok_and(|dh| !is_loose(dh.door_entity))
+                || rq.asm_q.get(c).is_ok()
+            {
                 kind_prio = Some((c, 0, false));
                 break;
             }
@@ -700,7 +721,7 @@ fn update_interaction_raycast(
         if let Some((ent, tier, occludable)) = kind_prio {
             let blocked = occlude
                 && (solid_blocked
-                    || (occludable && panels.iter().any(|&p| !is_descendant_of(ent, p))));
+                    || (occludable && panels.iter().any(|&p| !is_descendant_of(ent, p) || behind_own_panel(ent, p))));
             if !blocked {
                 match tier {
                     0 => {
@@ -772,8 +793,24 @@ fn update_interaction_raycast(
         first_soft_prio.map(|(ent, _)| ent)
     };
 
+    // The hollow chassis collider has no window openings and its nose box covers most of the windscreen.
+    // A pane is picked through it, anything else behind it stays hidden.
+    let is_chassis = |e: Entity| rq.root_marker_q.get(e).is_ok();
+    let is_pane = |e: Entity| {
+        let own = rq.parts_q.get(e).or_else(|_| rq.parts_q.get(parents_q.get(e).map_or(e, |p| p.parent())));
+        own.is_ok_and(|(p, _)| p.installed && super::inventory::is_sealed_glass(&p.name))
+    };
+    let first_hit = all_hits.first().map(|first| {
+        all_hits
+            .iter()
+            .map(|h| h.entity)
+            .find(|&e| !is_chassis(e))
+            .filter(|&e| is_pane(e))
+            .unwrap_or(first.entity)
+    });
+
     let hit_entity = prioritized
-        .or_else(|| all_hits.first().map(|h| h.entity))
+        .or(first_hit)
         .or_else(|| {
             if sim.driving_mode {
                 return None;
@@ -820,10 +857,12 @@ fn update_interaction_raycast(
             };
             return;
         }
-        if let Ok(dh) = rq.door_handles_q.get(cur) {
+        if let Ok(dh) = rq.door_handles_q.get(cur)
+            && !is_loose(dh.door_entity)
+        {
             let lbl = match dh.kind {
-                HingeKind::DoorFL => "Driver Door Handle",
-                HingeKind::DoorFR => "Passenger Door Handle",
+                HingeKind::DoorFL => "Passenger Door Handle",
+                HingeKind::DoorFR => "Driver Door Handle",
                 HingeKind::CargoDoorR => "Cargo Door Handle",
                 HingeKind::RearDoorL => "Rear Left Door Handle",
                 HingeKind::RearDoorR => "Rear Right Door Handle",
@@ -942,7 +981,9 @@ fn update_interaction_raycast(
             };
             return;
         }
-        if let Ok(hinge) = rq.hinges_q.get(cur) {
+        if let Ok(hinge) = rq.hinges_q.get(cur)
+            && !is_loose(cur)
+        {
             let is_door = matches!(hinge.kind, HingeKind::DoorFL | HingeKind::DoorFR | HingeKind::CargoDoorR | HingeKind::RearDoorL | HingeKind::RearDoorR);
             let is_doghouse = hinge.kind == HingeKind::EngineDoghouse;
             let all_bolts_loose = rq.parts_q.get(cur).is_ok_and(|(p, _)| {
@@ -967,8 +1008,8 @@ fn update_interaction_raycast(
                 })
                 .unwrap_or((0, 0, 13));
             let lbl = match hinge.kind {
-                HingeKind::DoorFL => "Driver Door",
-                HingeKind::DoorFR => "Passenger Door",
+                HingeKind::DoorFL => "Passenger Door",
+                HingeKind::DoorFR => "Driver Door",
                 HingeKind::CargoDoorR => "Right Cargo Door",
                 HingeKind::RearDoorL => "Rear Barn Door (L)",
                 HingeKind::RearDoorR => "Rear Barn Door (R)",
@@ -1140,6 +1181,20 @@ fn update_interaction_raycast(
                 };
                 return;
             }
+            if part.installed && super::inventory::is_sealed_glass(&part.name) {
+                let action_str = if held_kind == Some(WorkshopKind::Screwdriver) {
+                    "Rubber seal — E / Click: Pry out with the Flat Screwdriver"
+                } else {
+                    "Held by its rubber seal — needs the Flat Screwdriver in hand"
+                };
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: short_label(&part.name),
+                    subtitle: format!("{} | {:.1} kg | {action_str}", part.module.label(), part.mass_kg),
+                    kind: InteractKind::Part,
+                };
+                return;
+            }
             let cond_str = cond_opt
                 .map(|c| format!("  |  Cond {}%", c.pct()))
                 .unwrap_or_default();
@@ -1185,4 +1240,322 @@ fn short_label(raw: &str) -> String {
         .trim_start_matches("Socket_Bolt_")
         .trim_start_matches("Conn_")
         .replace('_', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bukhanka::assets::{
+        BukhankaRoot, FastenerLibrary, ModuleSceneRoot, ParsedColliderProxy, VehicleModule,
+        WorkshopSpawnQueue, on_module_scene_ready,
+    };
+    use crate::bukhanka::cab_controls::CabControlsState;
+    use crate::bukhanka::environment::GarageLightsState;
+    use crate::bukhanka::inventory::{ItemSizeClass, PhysicalInventoryPlugin};
+    use crate::bukhanka::socket_behaviour as sockets;
+    use bevy::time::TimeUpdateStrategy;
+    use std::f32::consts::FRAC_PI_2;
+
+    const DOOR: Vec3 = Vec3::new(-0.917, 1.0, 1.795);
+    const MIRROR: Vec3 = Vec3::new(-0.103, 0.44, -0.215);
+    /// On the door skin below the mirror, relative to it.
+    const MIRROR_BOLT: Vec3 = Vec3::new(0.05, -0.15, -0.04);
+    const SIDE_GLASS: Vec3 = Vec3::new(0.894, 1.57, 0.567);
+    const WINDSCREEN: Vec3 = Vec3::new(0.0, 1.615, 1.781);
+
+    struct Rig {
+        app: App,
+        cam: Entity,
+        root: Entity,
+    }
+
+    impl Rig {
+        /// A cab door with its mirror and two windows, loaded the way the glTF loader delivers them
+        /// into a van that is not at the origin, with the real crosshair and click systems.
+        fn new() -> Self {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                AssetPlugin::default(),
+                TransformPlugin,
+                bevy::mesh::MeshPlugin,
+                bevy::world_serialization::WorldSerializationPlugin,
+                PhysicsPlugins::default(),
+                PhysicalInventoryPlugin,
+            ))
+            .insert_resource(Time::<Fixed>::from_hz(60.0))
+            .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
+            .init_asset::<StandardMaterial>()
+            .init_resource::<FastenerLibrary>()
+            .init_resource::<BukhankaRegistry>()
+            .init_resource::<WorkshopSpawnQueue>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<LookCaptureState>()
+            .init_resource::<GarageLightsState>()
+            .init_resource::<VehicleFluids>()
+            .init_resource::<EngineSimState>()
+            .init_resource::<CabControlsState>()
+            .init_resource::<sockets::JackPreviewState>()
+            .init_resource::<sockets::JackPadHintState>()
+            .init_resource::<sockets::RemainingBoltsHighlight>()
+            .init_resource::<sockets::SocketHudHint>()
+            .init_resource::<sockets::SurfacePlacePreview>()
+            .add_systems(Update, update_interaction_raycast)
+            .add_observer(on_module_scene_ready);
+            app.finish();
+            app.cleanup();
+
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let mut slab = |size: Vec3, at: Vec3| {
+                Mesh3d(meshes.add(Mesh::from(Cuboid::from_size(size)).translated_by(at)))
+            };
+            let leaf = slab(Vec3::new(0.10, 1.30, 0.95), Vec3::new(0.0, 0.18, -0.475));
+            let pane = slab(Vec3::new(0.03, 0.42, 0.38), Vec3::ZERO);
+            let screen = slab(Vec3::new(1.58, 0.45, 0.01), Vec3::ZERO);
+            let mut scene = World::new();
+            let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
+            let mut node = |name: &str, tf: Transform, parent: Entity| {
+                scene.spawn((Name::new(name.to_owned()), tf, Visibility::default(), ChildOf(parent))).id()
+            };
+            // Bolt axes are local +Y and point out of the -X side.
+            let bolt = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_z(FRAC_PI_2));
+            let door = node("Part_Body_Door_FL", Transform::from_translation(DOOR), top);
+            let leaf_node = node("Col_Body_Door_FL", Transform::IDENTITY, door);
+            node("Socket_Bolt_M8_Door_FL_Hinge_98", bolt(Vec3::new(-0.05, -0.26, -0.036)), door);
+            let mirror = node("Part_Body_Mirror_L", Transform::from_translation(MIRROR), door);
+            node("Socket_Bolt_M6_Mirror_L_Top", bolt(MIRROR_BOLT), mirror);
+            let side = node("Part_Body_SideGlass_L1", Transform::from_translation(SIDE_GLASS), top);
+            let side_col = node("Col_Body_SideGlass_L1", Transform::IDENTITY, side);
+            let front = node("Part_Body_Windshield", Transform::from_translation(WINDSCREEN), top);
+            let front_prim = node("Part_Body_Windshield.Glass", Transform::IDENTITY, front);
+            for (ent, mesh) in [(leaf_node, leaf), (side_col, pane), (front_prim, screen)] {
+                scene.entity_mut(ent).insert(mesh);
+            }
+            let scene = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
+
+            let world = app.world_mut();
+            let place = Transform::from_xyz(3.0, 0.02, -2.0).with_rotation(Quat::from_rotation_y(0.4));
+            let root = world
+                .spawn((
+                    BukhankaRoot,
+                    place,
+                    Visibility::default(),
+                    // Dynamic and awake as in the game, but held in the air.
+                    (RigidBody::Dynamic, SleepingDisabled, GravityScale(0.0), LockedAxes::ALL_LOCKED),
+                    layout::chassis_collider(),
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::World, SimLayer::Player]),
+                ))
+                .id();
+            world.spawn((
+                ModuleSceneRoot { module: VehicleModule::BodyBukhanka, parsed: false },
+                WorldAssetRoot(scene),
+                Transform::IDENTITY,
+                Visibility::default(),
+                ChildOf(root),
+            ));
+            world.resource_mut::<BukhankaRegistry>().root = Some(root);
+            let cam = world.spawn((PlayerCamera, Transform::IDENTITY)).id();
+            let mut rig = Self { app, cam, root };
+            rig.run(5);
+            rig
+        }
+
+        fn run(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.app.update();
+                self.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+                self.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            }
+        }
+
+        fn part(&self, name: &str) -> Entity {
+            self.app.world().resource::<BukhankaRegistry>().parts_by_name[name]
+        }
+
+        fn global(&self, ent: Entity) -> Transform {
+            self.app.world().get::<GlobalTransform>(ent).unwrap().compute_transform()
+        }
+
+        /// Looks from `eye` at `at`, both relative to `frame`, and returns what the crosshair reports.
+        fn aim(&mut self, frame: Entity, eye: Vec3, at: Vec3) -> InteractionTarget {
+            let f = self.global(frame);
+            let view = Transform::from_translation(f.transform_point(eye)).looking_at(f.transform_point(at), Vec3::Y);
+            *self.app.world_mut().get_mut::<Transform>(self.cam).unwrap() = view;
+            self.run(3);
+            self.app.world().resource::<InteractionTarget>().clone()
+        }
+
+        /// Pushes the van to another place, as the suspension does all the time.
+        fn move_van(&mut self) {
+            self.app.world_mut().get_mut::<Position>(self.root).unwrap().0 += Vec3::new(1.5, 0.3, -0.8);
+            self.run(3);
+        }
+
+        fn click(&mut self) {
+            self.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            self.run(3);
+        }
+
+        fn hand(&self) -> Option<Entity> {
+            self.app.world().resource::<HandsState>().main_hand
+        }
+
+        fn installed(&self, ent: Entity) -> bool {
+            self.app.world().get::<DetachablePart>(ent).unwrap().installed
+        }
+
+        fn loosen(&mut self, part: Entity) {
+            let bolts = self.app.world().get::<DetachablePart>(part).unwrap().required_bolts.clone();
+            assert_eq!(bolts.len(), 1, "a part owns its own bolts and not those of a nested part");
+            for b in bolts {
+                self.app.world_mut().get_mut::<BoltSocket>(b).unwrap().tightness = 0.0;
+            }
+        }
+    }
+
+    const OUT: Vec3 = Vec3::new(-1.6, 0.1, 0.0);
+
+    #[test]
+    fn a_mirror_on_a_door_comes_off_and_goes_back() {
+        let mut r = Rig::new();
+        let (door, mirror) = (r.part("Part_Body_Door_FL"), r.part("Part_Body_Mirror_L"));
+        let root = r.root;
+        let at = DOOR + MIRROR;
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(mirror)), "{t:?}");
+        // The leaf itself, below the mirror.
+        let leaf = DOOR + Vec3::new(-0.05, -0.2, -0.5);
+        let t = r.aim(root, leaf + OUT, leaf);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+        // Its bolt can be reached from outside, not through the closed door.
+        let bolt = at + MIRROR_BOLT;
+        let low = Vec3::new(-1.2, -0.5, 0.0);
+        let t = r.aim(root, bolt + low, bolt);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+        let t = r.aim(root, bolt + Vec3::X * 0.7, bolt);
+        assert_ne!(t.kind, InteractKind::Bolt, "mirror bolt through the closed door: {t:?}");
+
+        r.loosen(mirror);
+        r.aim(root, at + OUT, at);
+        r.click();
+        assert_eq!(r.hand(), Some(mirror));
+        assert!(!r.installed(mirror) && r.installed(door));
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(mirror));
+        assert_eq!(r.app.world().get::<ChildOf>(mirror).unwrap().parent(), door);
+        let back = r.global(root).compute_affine().inverse().transform_point3(r.global(mirror).translation);
+        assert!(back.abs_diff_eq(at, 1e-3), "mirror went back to {back}, not {at}");
+        r.move_van();
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(mirror)), "{t:?}");
+    }
+
+    #[test]
+    fn a_door_comes_off_with_its_mirror_on() {
+        let mut r = Rig::new();
+        let (door, mirror) = (r.part("Part_Body_Door_FL"), r.part("Part_Body_Mirror_L"));
+        let root = r.root;
+        let leaf = Vec3::new(-0.05, -0.2, -0.5);
+        r.loosen(door);
+        // The usual order in play: the first click on a bolted door opens it, then the bolts come out.
+        r.app.world_mut().get_mut::<HingePart>(door).unwrap().is_open = true;
+        r.run(200);
+        let t = r.aim(door, leaf + OUT, leaf);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(door));
+        assert!(!r.installed(door) && r.installed(mirror));
+        assert_eq!(r.app.world().get::<ChildOf>(mirror).unwrap().parent(), door);
+
+        // Put down somewhere else. It stands still, so that the test knows where to look.
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        r.run(3);
+        assert!(r.hand().is_none());
+        let spot = Vec3::new(-6.0, 1.0, 5.0);
+        r.app.world_mut().entity_mut(door).insert((
+            RigidBody::Static,
+            Position(spot),
+            Rotation::default(),
+            Transform::from_translation(spot),
+        ));
+        r.run(3);
+        let t = r.aim(door, MIRROR + OUT, MIRROR);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(mirror)), "mirror of a dropped door: {t:?}");
+        let bolt = MIRROR + MIRROR_BOLT;
+        let t = r.aim(door, bolt + Vec3::new(-1.2, -0.5, 0.0), bolt);
+        assert_eq!(t.kind, InteractKind::Bolt, "mirror bolt of a dropped door: {t:?}");
+        let t = r.aim(door, leaf + OUT, leaf);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(door)), "dropped door: {t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(door), "a dropped door can be picked up again");
+
+        let t = r.aim(root, DOOR + OUT, DOOR);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(door) && r.installed(mirror));
+        let h = r.app.world().get::<HingePart>(door).unwrap();
+        assert!(!h.is_open && h.progress == 0.0, "the door goes back closed: {h:?}");
+        r.move_van();
+        let at = DOOR + MIRROR;
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(mirror)), "mirror after reinstall: {t:?}");
+        let t = r.aim(root, DOOR + leaf + OUT, DOOR + leaf);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(door)), "{t:?}");
+        // The door is picked by its leaf, not by the box it had as a loose item.
+        let ahead = DOOR + Vec3::new(0.0, 0.1, 0.30);
+        let t = r.aim(root, ahead + OUT, ahead);
+        assert_ne!(t.entity, Some(door), "the door reaches ahead of its hinge: {t:?}");
+    }
+
+    #[test]
+    fn glass_needs_the_screwdriver() {
+        for (name, at, out) in [
+            ("Part_Body_SideGlass_L1", SIDE_GLASS, Vec3::X * 1.5),
+            ("Part_Body_Windshield", WINDSCREEN, Vec3::Z * 1.8),
+        ] {
+            let mut r = Rig::new();
+            let (glass, root) = (r.part(name), r.root);
+            assert_eq!(r.app.world_mut().query::<&ParsedColliderProxy>().iter(r.app.world()).count(), 2);
+            // Also low, where the chassis collider stands in front of the pane, and from inside.
+            for view in [out - Vec3::Y * 0.12, -out * 0.5, out] {
+                let spot = at - Vec3::Y * 0.12;
+                let t = r.aim(root, spot + view, spot);
+                assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(glass)), "{name} from {view}: {t:?}");
+            }
+            let t = r.aim(root, at + out, at);
+            assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(glass)), "{name}: {t:?}");
+            assert!(t.subtitle.contains("Screwdriver"), "{name}: {t:?}");
+            r.click();
+            assert!(r.installed(glass) && r.hand().is_none(), "{name} came off with bare hands");
+
+            let tool = PhysicalItem {
+                label: "Screwdriver Flat".to_owned(),
+                kind: WorkshopKind::Screwdriver,
+                weight_kg: 0.2,
+                volume_l: 0.2,
+                size: ItemSizeClass::Small,
+                stowed_in: None,
+                hung_on: None,
+            };
+            let tool = r.app.world_mut().spawn((tool, Transform::IDENTITY, Visibility::default())).id();
+            r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(tool);
+            r.aim(root, at + out, at);
+            r.click();
+            assert!(!r.installed(glass), "{name} stayed in its seal");
+            assert_eq!(r.hand(), Some(tool), "the screwdriver stays in the hand");
+            assert!(r.app.world().get::<PhysicalItem>(glass).is_some());
+
+            // Back in with the glass in the hands.
+            r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(glass);
+            let t = r.aim(root, at + out, at);
+            assert_eq!(t.kind, InteractKind::AssemblySocket, "{name}: {t:?}");
+            r.click();
+            assert!(r.installed(glass) && r.hand().is_none());
+            let t = r.aim(root, at + out, at);
+            assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(glass)), "{name}: {t:?}");
+        }
+    }
 }

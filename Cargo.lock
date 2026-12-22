@@ -4140,6 +4140,7 @@ dependencies = [
  "bevy-tnua-avian3d",
  "bevy_atmos",
  "bevy_kira_audio",
+ "serde_json",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@ use avian3d::prelude::{AngularInertia, CenterOfMass, Mass};
 use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
+use super::body_layout as layout;
 use super::fluids::VehicleFluids;
 
 /// Live computed physical mass distribution of the UAZ-452 "Bukhanka" (`~1,850–1,950 kg` curb weight).
@@ -75,21 +76,22 @@ fn part_passport_mass(name: &str) -> (f32, Vec3) {
         "Part_Wheel_Rim_RR" => (28.0, Vec3::new(0.721, 0.372, -1.15)),
         "Part_Wheel_Spare" => (28.0, Vec3::new(0.11, 0.37, -1.70)),
 
-        // Doors, bumpers, seats, doghouse, battery, empty fuel tanks.
-        "Part_Body_Door_FL" => (24.0, Vec3::new(0.92, 1.25, 1.10)),
-        "Part_Body_Door_FR" => (24.0, Vec3::new(-0.92, 1.25, 1.10)),
-        "Part_Body_CargoDoor_R" => (32.0, Vec3::new(-0.94, 1.28, -0.22)),
-        "Part_Body_RearDoor_L" => (21.0, Vec3::new(0.45, 1.28, -2.06)),
-        "Part_Body_RearDoor_R" => (21.0, Vec3::new(-0.45, 1.28, -2.06)),
-        "Part_Body_Bumper_Front" => (24.0, Vec3::new(0.0, 0.56, 2.15)),
-        "Part_Body_Bumper_Rear" => (20.0, Vec3::new(0.0, 0.56, -2.14)),
-        "Part_Body_Seat_Driver" => (17.0, Vec3::new(0.58, 1.05, 1.02)),
-        "Part_Body_Seat_Passenger" => (17.0, Vec3::new(-0.58, 1.05, 1.02)),
-        "Part_Body_Seat_RearBench_L" => (24.0, Vec3::new(0.52, 0.98, -0.95)),
-        "Part_Body_Seat_RearBench_R" => (24.0, Vec3::new(-0.52, 0.98, -0.95)),
-        "Part_Body_EngineDoghouse" => (10.5, Vec3::new(0.0, 1.12, 1.05)),
+        // Doors and bumpers (used until the mesh bounds are known), seats, doghouse, battery, empty fuel tanks.
+        "Part_Body_Door_FL" => (24.0, layout::DOOR_FL),
+        "Part_Body_Door_FR" => (24.0, layout::DOOR_FR),
+        "Part_Body_CargoDoor_R" => (32.0, layout::CARGO_DOOR_R),
+        "Part_Body_RearDoor_L" => (21.0, layout::REAR_DOOR_L),
+        "Part_Body_RearDoor_R" => (21.0, layout::REAR_DOOR_R),
+        "Part_Body_Bumper_Front" => (24.0, layout::BUMPER_FRONT),
+        "Part_Body_Bumper_Rear" => (20.0, layout::BUMPER_REAR),
+        "Part_Body_Seat_Driver" => (17.0, Vec3::new(0.636, 1.05, 1.18)),
+        "Part_Body_Seat_Passenger" => (17.0, Vec3::new(-0.651, 1.05, 1.18)),
+        "Part_Body_Seat_RearBench_L" => (24.0, Vec3::new(-0.664, 0.98, -1.22)),
+        "Part_Body_Seat_RearBench_R" => (24.0, Vec3::new(0.664, 0.98, -1.22)),
+        "Part_Body_EngineDoghouse" => (7.5, Vec3::new(-0.04, 1.07, 1.06)),
+        "Part_Body_RadiatorShroud" => (3.0, Vec3::new(0.0, 0.96, 1.68)),
         "Part_Body_Dashboard" => (14.0, Vec3::new(0.0, 1.28, 1.68)),
-        "Part_Elec_Battery_12V" => (18.5, Vec3::new(0.58, 0.88, 0.75)),
+        "Part_Elec_Battery_12V" => (18.5, Vec3::new(0.58, 0.86, 0.615)),
         "Part_Fuel_Tank_Left" => (16.0, Vec3::new(-0.72, 0.45, -0.17)),
         "Part_Fuel_Tank_Right" => (16.0, Vec3::new(0.72, 0.45, -0.17)),
         "Part_Susp_LeafSpring_FL" => (14.0, Vec3::new(-0.62, 0.46, 1.15)),
@@ -98,6 +100,18 @@ fn part_passport_mass(name: &str) -> (f32, Vec3) {
         "Part_Susp_LeafSpring_RR" => (15.0, Vec3::new(0.62, 0.46, -1.15)),
         _ => (0.0, Vec3::ZERO),
     }
+}
+
+/// Doors and bumpers are weighed where their mesh is, so they follow the exported body.
+fn weighed_at_mesh(name: &str) -> bool {
+    [
+        "Part_Body_Door_",
+        "Part_Body_CargoDoor_",
+        "Part_Body_RearDoor_",
+        "Part_Body_Bumper_",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
 }
 
 fn recompute_vehicle_mass_and_com(
@@ -132,7 +146,13 @@ fn recompute_vehicle_mass_and_com(
         if !part.installed {
             continue;
         }
-        let (pm, pos) = part_passport_mass(&part.name);
+        let (pm, design_pos) = part_passport_mass(&part.name);
+        let pos = registry
+            .part_centers
+            .get(&part.name)
+            .copied()
+            .filter(|_| weighed_at_mesh(&part.name))
+            .unwrap_or(design_pos);
         if pm > 0.0 {
             sum_m += pm;
             sum_mp += pos * pm;
