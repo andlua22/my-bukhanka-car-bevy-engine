@@ -1,0 +1,754 @@
+use avian3d::prelude::*;
+use bevy::asset::RenderAssetUsages;
+use bevy::image::Image;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+use super::assets::BukhankaRegistry;
+use super::environment::terrain_height_at;
+
+/// Unified real-time liquid types for the UAZ-452 simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FluidKind {
+    MotorOil,
+    Coolant,
+    Gasoline,
+}
+
+impl FluidKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MotorOil => "Motor Oil",
+            Self::Coolant => "Coolant",
+            Self::Gasoline => "Gasoline",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Self::MotorOil => Color::srgba(0.06, 0.045, 0.022, 0.96),
+            Self::Coolant => Color::srgba(0.06, 0.56, 0.62, 0.84),
+            Self::Gasoline => Color::srgba(0.70, 0.66, 0.30, 0.55),
+        }
+    }
+
+    pub fn density_kg_per_l(self) -> f32 {
+        match self {
+            Self::MotorOil => 0.88,
+            Self::Coolant => 1.06,
+            Self::Gasoline => 0.74,
+        }
+    }
+}
+
+/// Attached to physical canisters (`Item_Jerrycan_20L`, `Item_Canister_MotorOil_5L`,
+/// `Item_Canister_Coolant_5L`) and `Tool_OilDrainPan`.
+#[derive(Component, Debug, Clone)]
+pub struct FluidContainer {
+    pub kind: FluidKind,
+    pub liters: f32,
+    pub max_liters: f32,
+}
+
+/// Interactive service points attached to the Bukhanka (oil drain plug, dipstick, radiator cap,
+/// left/right fuel tank fillers, cab fuel tank selector valve).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct FluidServicePoint {
+    pub kind: ServicePointKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServicePointKind {
+    OilFiller,
+    OilDrainPlug,
+    OilDipstick,
+    RadiatorCap,
+    FuelFillerLeft,
+    FuelFillerRight,
+    FuelSelectorValve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuelTankSelect {
+    #[default]
+    Left,
+    Right,
+    Off,
+}
+
+impl FuelTankSelect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left Tank",
+            Self::Right => "Right Tank",
+            Self::Off => "OFF",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Off,
+            Self::Off => Self::Left,
+        }
+    }
+}
+
+/// Live vehicle fluids simulation resource.
+#[derive(Resource, Debug, Clone)]
+pub struct VehicleFluids {
+    pub oil_liters: f32,
+    pub oil_max_liters: f32,
+    pub oil_drain_plug_open: bool,
+    pub oil_leak_rate_lps: f32,
+
+    pub coolant_liters: f32,
+    pub coolant_max_liters: f32,
+    pub coolant_leak_rate_lps: f32,
+
+    pub fuel_left_liters: f32,
+    pub fuel_right_liters: f32,
+    pub fuel_tank_max: f32,
+    pub fuel_valve: FuelTankSelect,
+    pub fuel_leak_rate_lps: f32,
+
+    pub funnel_mounted_on: Option<ServicePointKind>,
+    pub dipstick_pulled_timer: f32,
+    pub dipstick_last_reading: String,
+
+    pub pouring_active: bool,
+    pub active_pour_kind: Option<FluidKind>,
+    pub drip_sound_accum: f32,
+    pub spawned_service_nodes: bool,
+}
+
+impl Default for VehicleFluids {
+    fn default() -> Self {
+        Self {
+            oil_liters: 4.8,
+            oil_max_liters: 5.5,
+            oil_drain_plug_open: false,
+            oil_leak_rate_lps: 0.0,
+
+            coolant_liters: 10.6,
+            coolant_max_liters: 12.0,
+            coolant_leak_rate_lps: 0.0,
+
+            fuel_left_liters: 34.0,
+            fuel_right_liters: 16.0,
+            fuel_tank_max: 50.0,
+            fuel_valve: FuelTankSelect::Left,
+            fuel_leak_rate_lps: 0.0,
+
+            funnel_mounted_on: None,
+            dipstick_pulled_timer: 0.0,
+            dipstick_last_reading: "OK (4.8 / 5.5 L)".to_owned(),
+
+            pouring_active: false,
+            active_pour_kind: None,
+            drip_sound_accum: 0.0,
+            spawned_service_nodes: false,
+        }
+    }
+}
+
+impl VehicleFluids {
+    pub fn active_fuel_liters(&self) -> f32 {
+        match self.fuel_valve {
+            FuelTankSelect::Left => self.fuel_left_liters,
+            FuelTankSelect::Right => self.fuel_right_liters,
+            FuelTankSelect::Off => 0.0,
+        }
+    }
+
+    pub fn consume_active_fuel(&mut self, liters: f32) -> bool {
+        match self.fuel_valve {
+            FuelTankSelect::Left => {
+                if self.fuel_left_liters > 0.001 {
+                    self.fuel_left_liters = (self.fuel_left_liters - liters).max(0.0);
+                    true
+                } else {
+                    false
+                }
+            }
+            FuelTankSelect::Right => {
+                if self.fuel_right_liters > 0.001 {
+                    self.fuel_right_liters = (self.fuel_right_liters - liters).max(0.0);
+                    true
+                } else {
+                    false
+                }
+            }
+            FuelTankSelect::Off => false,
+        }
+    }
+
+    pub fn dipstick_status(&self) -> String {
+        let ratio = self.oil_liters / self.oil_max_liters;
+        if self.oil_liters < 0.25 {
+            format!("DRY! ({:.1} L)", self.oil_liters)
+        } else if ratio < 0.55 {
+            format!("LOW ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
+        } else if ratio <= 0.96 {
+            format!("OK ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
+        } else {
+            format!("OVERFULL ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
+        }
+    }
+}
+
+/// Gravity-driven slender droplet spawned from pouring canisters or leaking engine fittings.
+#[derive(Component)]
+pub struct FluidDroplet {
+    pub kind: FluidKind,
+    pub vel: Vec3,
+    pub volume_l: f32,
+    pub age: f32,
+}
+
+/// Organic feathered glossy wet puddle decal grown by falling droplets (cleanable with `Item_Rag`).
+#[derive(Component, Debug, Clone)]
+pub struct SpillDecal {
+    pub kind: FluidKind,
+    pub radius: f32,
+    pub aspect: f32,
+    pub max_radius: f32,
+}
+
+/// Marker for the physical oil drain pan entity so droplets falling under the oil pan fill it.
+#[derive(Component)]
+pub struct OilDrainPanMarker;
+
+#[derive(Resource)]
+pub struct FluidAssets {
+    drop_mesh: Handle<Mesh>,
+    puddle_mesh: Handle<Mesh>,
+    oil_drop_mat: Handle<StandardMaterial>,
+    coolant_drop_mat: Handle<StandardMaterial>,
+    fuel_drop_mat: Handle<StandardMaterial>,
+    /// 4 distinct organic irregular feathered puddle RGBA textures per fluid type (NO circles or rings!).
+    oil_puddle_mats: [Handle<StandardMaterial>; 4],
+    coolant_puddle_mats: [Handle<StandardMaterial>; 4],
+    fuel_puddle_mats: [Handle<StandardMaterial>; 4],
+}
+
+/// Unified fluids, gravity liquid streams, leaks, drain-pan catching, and organic wet puddles.
+pub struct FluidSystemPlugin;
+
+impl Plugin for FluidSystemPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<VehicleFluids>()
+            .add_systems(Startup, setup_fluid_assets)
+            .add_systems(
+                Update,
+                (
+                    spawn_vehicle_service_points,
+                    tick_fluid_leaks_and_streams,
+                    simulate_droplets_and_puddles,
+                ),
+            );
+    }
+}
+
+fn hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut n = (ix as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((iy as u32).wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(2_246_822_519));
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    ((n ^ (n >> 16)) & 0x00FF_FFFF) as f32 / (0x00FF_FFFF as f32)
+}
+
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash2(ix, iy, seed);
+    let b = hash2(ix + 1, iy, seed);
+    let c = hash2(ix, iy + 1, seed);
+    let d = hash2(ix + 1, iy + 1, seed);
+    (a * (1.0 - u) + b * u) * (1.0 - v) + (c * (1.0 - u) + d * u) * v
+}
+
+fn fbm(x: f32, y: f32, seed: u32) -> f32 {
+    value_noise(x, y, seed) * 0.52
+        + value_noise(x * 2.07 + 4.3, y * 2.07 - 1.9, seed + 17) * 0.28
+        + value_noise(x * 4.13 - 2.7, y * 4.13 + 3.1, seed + 53) * 0.14
+        + value_noise(x * 8.21 + 1.1, y * 8.21 - 5.4, seed + 97) * 0.06
+}
+
+/// Generates a 256×256 irregular multi-lobed organic wet puddle RGBA texture with soft feathered
+/// edges, zero circular ring artifacts, subtle thin-film iridescence for oil, and satellite drops!
+fn build_organic_puddle_image(kind: FluidKind, seed: u32) -> Image {
+    let size = 256usize;
+    let mut data = vec![0u8; size * size * 4];
+
+    // 4 random lobe harmonics per puddle variant so every oil slick has a unique organic silhouette.
+    let p1 = hash2(1, 0, seed) * std::f32::consts::TAU;
+    let p2 = hash2(2, 0, seed) * std::f32::consts::TAU;
+    let p3 = hash2(3, 0, seed) * std::f32::consts::TAU;
+    let drops: [(f32, f32, f32); 5] = std::array::from_fn(|k| {
+        let ang = hash2(k as i32, 7, seed) * std::f32::consts::TAU;
+        let dist = 0.50 + hash2(k as i32, 11, seed) * 0.28;
+        let rad = 0.055 + hash2(k as i32, 13, seed) * 0.055;
+        (ang.cos() * dist, ang.sin() * dist, rad)
+    });
+
+    for py in 0..size {
+        for px in 0..size {
+            let ux = (px as f32 / (size - 1) as f32) * 2.0 - 1.0;
+            let uy = (py as f32 / (size - 1) as f32) * 2.0 - 1.0;
+            let ang = uy.atan2(ux);
+            let r = (ux * ux + uy * uy).sqrt();
+
+            // Domain-warped organic multi-lobe boundary (completely eliminates concentric ring feel!).
+            let warp = fbm(ux * 2.6 + 1.7, uy * 2.6 - 0.8, seed + 3);
+            let lobe = 0.54
+                + (ang * 2.0 + p1).sin() * 0.09
+                + (ang * 3.0 + p2).cos() * 0.075
+                + (ang * 5.0 + p3).sin() * 0.035
+                + (warp - 0.5) * 0.34;
+
+            let mut cov = ((lobe - r) / 0.14).clamp(0.0, 1.0);
+            // Smoothstep feathering.
+            cov = cov * cov * (3.0 - 2.0 * cov);
+
+            // Subtle capillary soaked rim outside main puddle (soft darkening halo, no crisp ring).
+            let halo_t = ((lobe + 0.10 - r) / 0.16).clamp(0.0, 1.0);
+            let halo = halo_t * halo_t * (3.0 - 2.0 * halo_t) * 0.28;
+
+            // Small irregular splash satellite droplets around the main slick.
+            let mut drop_cov = 0.0_f32;
+            for &(dx, dy, dr) in &drops {
+                let d = ((ux - dx).powi(2) + (uy - dy).powi(2)).sqrt();
+                let s = ((dr - d) / (dr * 0.45)).clamp(0.0, 1.0);
+                drop_cov = drop_cov.max(s * s * (3.0 - 2.0 * s));
+            }
+            let solid = cov.max(drop_cov);
+            let alpha_raw = solid.max(halo);
+
+            // Kill perimeter tightly so quad edges never clip or show straight box borders.
+            let edge_fade = ((0.96 - r) / 0.12).clamp(0.0, 1.0);
+            let alpha_f = alpha_raw * edge_fade;
+
+            let swirl = fbm(ux * 5.2, uy * 5.2, seed + 41);
+            let (mut cr, mut cg, mut cb, max_a) = match kind {
+                FluidKind::MotorOil => {
+                    // Dense dark used-oil core fading softly to warm amber-brown thin edge + faint sheen!
+                    let core = solid;
+                    let sheen = ((1.0 - (solid - 0.55).abs() * 3.2).clamp(0.0, 1.0)) * swirl;
+                    let r_c = (0.022 * core + 0.085 * (1.0 - core) + sheen * 0.032).clamp(0.0, 1.0);
+                    let g_c = (0.018 * core + 0.058 * (1.0 - core) + sheen * 0.048).clamp(0.0, 1.0);
+                    let b_c = (0.012 * core + 0.026 * (1.0 - core) + sheen * 0.055).clamp(0.0, 1.0);
+                    (r_c, g_c, b_c, 0.96)
+                }
+                FluidKind::Coolant => {
+                    let core = solid;
+                    (
+                        0.04 + (1.0 - core) * 0.06,
+                        0.44 + swirl * 0.14,
+                        0.50 + swirl * 0.14,
+                        0.82,
+                    )
+                }
+                FluidKind::Gasoline => {
+                    let sheen = ((1.0 - (solid - 0.5).abs() * 2.5).clamp(0.0, 1.0)) * swirl;
+                    (
+                        0.56 + sheen * 0.14,
+                        0.52 + sheen * 0.18,
+                        0.22 + sheen * 0.24,
+                        0.54,
+                    )
+                }
+            };
+            // Subtle micro-variation inside the slick so it looks wet and alive, never flat paint.
+            let m = 0.88 + swirl * 0.24;
+            cr = (cr * m).clamp(0.0, 1.0);
+            cg = (cg * m).clamp(0.0, 1.0);
+            cb = (cb * m).clamp(0.0, 1.0);
+
+            let idx = (py * size + px) * 4;
+            data[idx] = (cr * 255.0) as u8;
+            data[idx + 1] = (cg * 255.0) as u8;
+            data[idx + 2] = (cb * 255.0) as u8;
+            data[idx + 3] = (alpha_f * max_a * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    Image::new(
+        Extent3d {
+            width: size as u32,
+            height: size as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+fn setup_fluid_assets(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    let make_variants = |kind: FluidKind,
+                         seed_base: u32,
+                         rough: f32,
+                         imgs: &mut Assets<Image>,
+                         ms: &mut Assets<StandardMaterial>|
+     -> [Handle<StandardMaterial>; 4] {
+        std::array::from_fn(|k| {
+            let tex = imgs.add(build_organic_puddle_image(kind, seed_base + k as u32 * 101));
+            ms.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(tex),
+                perceptual_roughness: rough,
+                reflectance: 0.92,
+                clearcoat: 0.92,
+                clearcoat_perceptual_roughness: 0.05,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            })
+        })
+    };
+
+    let oil_puddle_mats = make_variants(FluidKind::MotorOil, 452, 0.055, &mut images, &mut mats);
+    let coolant_puddle_mats = make_variants(FluidKind::Coolant, 811, 0.075, &mut images, &mut mats);
+    let fuel_puddle_mats = make_variants(FluidKind::Gasoline, 1297, 0.045, &mut images, &mut mats);
+
+    commands.insert_resource(FluidAssets {
+        drop_mesh: meshes.add(Sphere::new(0.011)),
+        // Flat horizontal quad — ZERO cylinder wall/rim so puddles NEVER look like floating rings/donuts!
+        puddle_mesh: meshes.add(Plane3d::default().mesh().size(2.0, 2.0)),
+        oil_drop_mat: mats.add(StandardMaterial {
+            base_color: FluidKind::MotorOil.color(),
+            perceptual_roughness: 0.06,
+            reflectance: 0.92,
+            metallic: 0.10,
+            ..default()
+        }),
+        coolant_drop_mat: mats.add(StandardMaterial {
+            base_color: FluidKind::Coolant.color(),
+            perceptual_roughness: 0.05,
+            reflectance: 0.88,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }),
+        fuel_drop_mat: mats.add(StandardMaterial {
+            base_color: FluidKind::Gasoline.color(),
+            perceptual_roughness: 0.04,
+            reflectance: 0.90,
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        }),
+        oil_puddle_mats,
+        coolant_puddle_mats,
+        fuel_puddle_mats,
+    });
+}
+
+/// Spawns physical sensor markers attached to `UAZ452_Bukhanka_Root` for service points.
+fn spawn_vehicle_service_points(
+    mut commands: Commands,
+    mut fluids: ResMut<VehicleFluids>,
+    registry: Res<BukhankaRegistry>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    if fluids.spawned_service_nodes {
+        return;
+    }
+    let Some(root) = registry.root else {
+        return;
+    };
+    fluids.spawned_service_nodes = true;
+
+    let brass = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.68, 0.56, 0.24),
+        metallic: 0.85,
+        perceptual_roughness: 0.36,
+        ..default()
+    });
+    let yellow = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.84, 0.72, 0.18),
+        perceptual_roughness: 0.55,
+        ..default()
+    });
+    let red_valve = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.65, 0.14, 0.12),
+        perceptual_roughness: 0.45,
+        ..default()
+    });
+
+    // Positions relative to BukhankaRoot (front = +Z, up = +Y, LEFT = -X, RIGHT = +X — same as `wheels.rs`).
+    let points: &[(ServicePointKind, &str, Vec3, f32)] = &[
+        (ServicePointKind::OilFiller, "Oil Filler Cap", Vec3::new(0.02, 1.38, 1.05), 0.11),
+        (ServicePointKind::OilDrainPlug, "Oil Pan Drain Plug", Vec3::new(0.0, 0.42, 0.96), 0.14),
+        (ServicePointKind::OilDipstick, "Oil Dipstick", Vec3::new(-0.24, 1.06, 0.88), 0.12),
+        (ServicePointKind::RadiatorCap, "Radiator Cap", Vec3::new(0.0, 1.24, 1.72), 0.13),
+        (ServicePointKind::FuelFillerLeft, "Left Fuel Tank Neck", Vec3::new(-0.92, 0.72, -0.35), 0.15),
+        (ServicePointKind::FuelFillerRight, "Right Fuel Tank Neck", Vec3::new(0.92, 0.72, -0.35), 0.15),
+        (ServicePointKind::FuelSelectorValve, "Fuel Tank Valve (L/R/OFF)", Vec3::new(0.38, 0.88, 0.88), 0.13),
+    ];
+
+    for &(kind, label, pos, rad) in points {
+        let vis_mesh = match kind {
+            ServicePointKind::OilDipstick => Some((meshes.add(Cylinder::new(0.015, 0.14)), yellow.clone())),
+            ServicePointKind::OilDrainPlug => Some((meshes.add(Cylinder::new(0.024, 0.04)), brass.clone())),
+            ServicePointKind::FuelSelectorValve => Some((meshes.add(Cuboid::new(0.07, 0.03, 0.12)), red_valve.clone())),
+            _ => None,
+        };
+        let mut ec = commands.spawn((
+            Name::new(label),
+            FluidServicePoint { kind },
+            RigidBody::Static,
+            Sensor,
+            CollisionLayers::new(
+                super::inventory::SimLayer::Vehicle,
+                [super::inventory::SimLayer::Player],
+            ),
+            Collider::sphere(rad),
+            Transform::from_translation(pos),
+        ));
+        if let Some((mh, math)) = vis_mesh {
+            ec.insert((Mesh3d(mh), MeshMaterial3d(math)));
+        }
+        let ent = ec.id();
+        commands.entity(root).add_child(ent);
+    }
+}
+
+pub fn spawn_fluid_droplet(
+    commands: &mut Commands,
+    assets: &Res<FluidAssets>,
+    kind: FluidKind,
+    pos: Vec3,
+    vel: Vec3,
+    volume_l: f32,
+) {
+    let mat = match kind {
+        FluidKind::MotorOil => assets.oil_drop_mat.clone(),
+        FluidKind::Coolant => assets.coolant_drop_mat.clone(),
+        FluidKind::Gasoline => assets.fuel_drop_mat.clone(),
+    };
+    commands.spawn((
+        Name::new("FluidDrop"),
+        FluidDroplet {
+            kind,
+            vel,
+            volume_l,
+            age: 0.0,
+        },
+        Mesh3d(assets.drop_mesh.clone()),
+        MeshMaterial3d(mat),
+        // Slender falling teardrop proportions rather than a chunky floating sphere.
+        Transform::from_translation(pos).with_scale(Vec3::new(0.68, 1.85, 0.68)),
+    ));
+}
+
+fn tick_fluid_leaks_and_streams(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut fluids: ResMut<VehicleFluids>,
+    registry: Res<BukhankaRegistry>,
+    bolts_q: Query<&super::assets::BoltSocket>,
+    parts_q: Query<&super::assets::DetachablePart>,
+    gtf_q: Query<&GlobalTransform>,
+    assets: Res<FluidAssets>,
+    mut timer: Local<f32>,
+) {
+    let dt = time.delta_secs();
+    if fluids.dipstick_pulled_timer > 0.0 {
+        fluids.dipstick_pulled_timer = (fluids.dipstick_pulled_timer - dt).max(0.0);
+    }
+
+    let mut loose_oil_bolts = 0u32;
+    let mut loose_coolant_bolts = 0u32;
+    let mut loose_fuel_bolts = 0u32;
+    for b in &bolts_q {
+        if b.tightness < 0.65 {
+            if b.name.contains("OilPan") || b.name.contains("OilFilter") {
+                loose_oil_bolts += 1;
+            } else if b.is_hose_clamp || b.name.contains("Radiator") || b.name.contains("Hose") {
+                loose_coolant_bolts += 1;
+            } else if b.name.contains("Fuel") {
+                loose_fuel_bolts += 1;
+            }
+        }
+    }
+    let oil_filter_missing = registry
+        .parts_by_name
+        .get("Part_UMZ417_OilFilterHousing")
+        .and_then(|e| parts_q.get(*e).ok())
+        .is_some_and(|p| !p.installed);
+    let rad_missing = registry
+        .radiator_entity
+        .and_then(|e| parts_q.get(e).ok())
+        .is_some_and(|p| !p.installed);
+
+    fluids.oil_leak_rate_lps = (if fluids.oil_drain_plug_open { 0.14 } else { 0.0 })
+        + (loose_oil_bolts as f32 * 0.008)
+        + if oil_filter_missing { 0.09 } else { 0.0 };
+    fluids.coolant_leak_rate_lps = (loose_coolant_bolts as f32 * 0.015)
+        + if rad_missing { 0.18 } else { 0.0 };
+    fluids.fuel_leak_rate_lps = loose_fuel_bolts as f32 * 0.009;
+
+    *timer += dt;
+    let emit = *timer >= 0.16;
+    if emit {
+        *timer = 0.0;
+    }
+
+    let root_tf = registry
+        .root
+        .and_then(|r| gtf_q.get(r).ok())
+        .map(|g| g.compute_transform())
+        .unwrap_or(Transform::IDENTITY);
+
+    if fluids.oil_leak_rate_lps > 0.0 && fluids.oil_liters > 0.0 {
+        let loss = (fluids.oil_leak_rate_lps * dt).min(fluids.oil_liters);
+        fluids.oil_liters -= loss;
+        if emit {
+            let p = root_tf.transform_point(Vec3::new(0.0, 0.39, 0.96));
+            spawn_fluid_droplet(&mut commands, &assets, FluidKind::MotorOil, p, Vec3::ZERO, loss.max(0.025));
+        }
+    }
+    if fluids.coolant_leak_rate_lps > 0.0 && fluids.coolant_liters > 0.0 {
+        let loss = (fluids.coolant_leak_rate_lps * dt).min(fluids.coolant_liters);
+        fluids.coolant_liters -= loss;
+        if emit {
+            let p = root_tf.transform_point(Vec3::new(0.0, 0.72, 1.66));
+            spawn_fluid_droplet(&mut commands, &assets, FluidKind::Coolant, p, Vec3::ZERO, loss.max(0.03));
+        }
+    }
+    if fluids.fuel_leak_rate_lps > 0.0 && fluids.fuel_left_liters > 0.0 {
+        let loss = (fluids.fuel_leak_rate_lps * dt).min(fluids.fuel_left_liters);
+        fluids.fuel_left_liters -= loss;
+        if emit {
+            let p = root_tf.transform_point(Vec3::new(-0.82, 0.45, -0.35));
+            spawn_fluid_droplet(&mut commands, &assets, FluidKind::Gasoline, p, Vec3::ZERO, loss.max(0.02));
+        }
+    }
+}
+
+fn simulate_droplets_and_puddles(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut drops: Query<(Entity, &mut FluidDroplet, &mut Transform)>,
+    mut pans: Query<(&GlobalTransform, &mut FluidContainer), With<OilDrainPanMarker>>,
+    mut puddles: Query<(&mut SpillDecal, &mut Transform), Without<FluidDroplet>>,
+    assets: Res<FluidAssets>,
+    mut puddle_counter: Local<u32>,
+) {
+    let dt = time.delta_secs();
+    for (ent, mut drop, mut tf) in &mut drops {
+        drop.age += dt;
+        drop.vel.y -= 9.81 * dt;
+        tf.translation += drop.vel * dt;
+
+        // Check if droplet lands inside Tool_OilDrainPan!
+        let mut caught = false;
+        for (pan_gtf, mut pan_cont) in &mut pans {
+            let pp = pan_gtf.translation();
+            let horiz = Vec2::new(tf.translation.x - pp.x, tf.translation.z - pp.z).length();
+            if horiz < 0.25 && tf.translation.y <= pp.y + 0.14 && tf.translation.y >= pp.y - 0.06 {
+                if pan_cont.liters < pan_cont.max_liters {
+                    pan_cont.kind = drop.kind;
+                    pan_cont.liters = (pan_cont.liters + drop.volume_l).min(pan_cont.max_liters);
+                }
+                caught = true;
+                break;
+            }
+        }
+        if caught {
+            commands.entity(ent).despawn();
+            continue;
+        }
+
+        let x = tf.translation.x;
+        let z = tf.translation.z;
+        let floor_y = if x.abs() < 0.56 && z > -2.60 && z < 2.90 {
+            -1.58
+        } else if x.abs() < 5.1 && z > -5.2 && z < 12.2 {
+            0.0
+        } else {
+            terrain_height_at(x, z)
+        };
+
+        if tf.translation.y <= floor_y + 0.01 || drop.age > 2.5 {
+            if tf.translation.y <= floor_y + 0.05 {
+                // Aggressive merge radius (0.85m) grows ONE organic sprawling slick instead of overlapping rings!
+                let mut merged = false;
+                for (mut spill, mut ptf) in &mut puddles {
+                    if spill.kind == drop.kind
+                        && Vec2::new(ptf.translation.x - x, ptf.translation.z - z).length() < 0.85
+                    {
+                        spill.radius = (spill.radius + 0.016).min(spill.max_radius);
+                        ptf.scale = Vec3::new(spill.radius, 1.0, spill.radius * spill.aspect);
+                        // Gentle centroid drift toward new drips so the slick expands naturally.
+                        ptf.translation.x = ptf.translation.x.lerp(x, 0.03);
+                        ptf.translation.z = ptf.translation.z.lerp(z, 0.03);
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged && puddles.iter().count() < 24 {
+                    let id = *puddle_counter;
+                    *puddle_counter = puddle_counter.wrapping_add(1);
+                    let variant = (id as usize) % 4;
+                    let yaw = hash2(id as i32, 3, 991) * std::f32::consts::TAU;
+                    let aspect = 0.82 + hash2(id as i32, 9, 991) * 0.44;
+                    // Micro Y-offset prevents Z-fighting if two distinct fluid puddles ever touch.
+                    let impact = Vec3::new(x, floor_y + 0.004 + (id % 16) as f32 * 0.0007, z);
+                    let mat = match drop.kind {
+                        FluidKind::MotorOil => assets.oil_puddle_mats[variant].clone(),
+                        FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
+                        FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
+                    };
+                    let start_r = 0.14_f32;
+                    commands.spawn((
+                        Name::new(format!("FluidSpill_{:?}", drop.kind)),
+                        SpillDecal {
+                            kind: drop.kind,
+                            radius: start_r,
+                            aspect,
+                            max_radius: 0.68,
+                        },
+                        Mesh3d(assets.puddle_mesh.clone()),
+                        MeshMaterial3d(mat),
+                        Sensor,
+                        CollisionLayers::new(
+                            super::inventory::SimLayer::Vehicle,
+                            [super::inventory::SimLayer::Player],
+                        ),
+                        Collider::cylinder(0.28, 0.025),
+                        Transform::from_translation(impact)
+                            .with_rotation(Quat::from_rotation_y(yaw))
+                            .with_scale(Vec3::new(start_r, 1.0, start_r * aspect)),
+                    ));
+                }
+            }
+            commands.entity(ent).despawn();
+        }
+    }
+}
+
+/// Public helper for `PhysicalInventoryPlugin` pouring streams.
+pub fn spawn_pour_stream(
+    commands: &mut Commands,
+    assets: Option<&Res<FluidAssets>>,
+    kind: FluidKind,
+    origin: Vec3,
+    forward: Vec3,
+    liters: f32,
+) {
+    if let Some(a) = assets {
+        spawn_fluid_droplet(commands, a, kind, origin, forward * 0.55 + Vec3::new(0.0, -0.35, 0.0), liters);
+    }
+}

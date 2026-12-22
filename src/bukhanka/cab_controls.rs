@@ -1,0 +1,601 @@
+use bevy::prelude::*;
+
+use super::assets::{
+    BukhankaRegistry, BukhankaRoot, HingeKind, HingePart, VehicleHeadlightSpot,
+};
+use super::engine_sim::EngineSimState;
+use super::fluids::VehicleFluids;
+use super::inventory::{HandsState, MechanicSfx};
+
+/// 3-position ignition cylinder state turned via `Part_Switch_IgnitionKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnitionPos {
+    #[default]
+    Off,
+    Acc,
+    Start,
+}
+
+impl IgnitionPos {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Acc => "ACC / ON",
+            Self::Start => "START",
+        }
+    }
+}
+
+/// 3-step windshield wiper switch state toggled via `Part_Switch_Wipers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WiperMode {
+    #[default]
+    Off,
+    Slow,
+    Fast,
+}
+
+impl WiperMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Slow => "SLOW",
+            Self::Fast => "FAST",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Slow,
+            Self::Slow => Self::Fast,
+            Self::Fast => Self::Off,
+        }
+    }
+}
+
+/// Interactive cab switch, pull knob, valve lever, latch, or window crank marker.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CabControl {
+    pub kind: CabControlKind,
+    pub rest_pos: Vec3,
+    pub rest_rot: Quat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CabControlKind {
+    IgnitionKey,
+    HeadlightsSwitch,
+    WipersSwitch,
+    HeaterFanSwitch,
+    CabinLightSwitch,
+    ChokeLever,
+    FuelTankSelector,
+    WindowCrankL,
+    WindowCrankR,
+    DoghouseLatch(u8), // 1..=4
+}
+
+impl CabControlKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IgnitionKey => "Ignition Key",
+            Self::HeadlightsSwitch => "Headlights Pull Switch",
+            Self::WipersSwitch => "Windshield Wipers Switch",
+            Self::HeaterFanSwitch => "Heater Fan Switch",
+            Self::CabinLightSwitch => "Cabin Dome Light Switch",
+            Self::ChokeLever => "Choke Knob (Підсос)",
+            Self::FuelTankSelector => "Fuel Tank Selector Valve",
+            Self::WindowCrankL => "Driver Window Crank",
+            Self::WindowCrankR => "Passenger Window Crank",
+            Self::DoghouseLatch(i) => match i {
+                1 => "Doghouse Latch #1 (FL)",
+                2 => "Doghouse Latch #2 (RL)",
+                3 => "Doghouse Latch #3 (FR)",
+                _ => "Doghouse Latch #4 (RR)",
+            },
+        }
+    }
+}
+
+/// Animated windshield wiper arm & blade pivoted at its base shaft.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct AnimWiper {
+    pub is_left: bool,
+    pub rest_rotation: Quat,
+}
+
+/// Animated hanging pedal pivoted at the firewall clevis bracket.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct AnimPedal {
+    pub kind: PedalKind,
+    pub rest_rotation: Quat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PedalKind {
+    Clutch,
+    Brake,
+    Gas,
+}
+
+#[derive(Component)]
+pub struct CabinCeilingLight;
+
+/// Soft always-on bounce inside the cab so the dashboard, seats and door cards never read as
+/// flat black silhouettes while the player sits inside.
+#[derive(Component)]
+pub struct InteriorFillLight;
+
+#[derive(Component)]
+pub struct DashBacklightLight;
+
+#[derive(Component)]
+pub struct VehicleTaillightPoint;
+
+/// Shared state for all interactive interior controls, wipers, lights, and doghouse latches.
+#[derive(Resource, Debug, Clone)]
+pub struct CabControlsState {
+    pub ignition_pos: IgnitionPos,
+    pub key_hold_start: bool,
+    pub wiper_mode: WiperMode,
+    pub wiper_phase: f32,
+    pub wiper_angle: f32,
+    pub heater_fan_on: bool,
+    pub cabin_light_on: bool,
+    pub doghouse_latched: [bool; 4],
+    pub window_crank_l_turns: f32,
+    pub window_crank_r_turns: f32,
+    pub lights_spawned: bool,
+}
+
+impl Default for CabControlsState {
+    fn default() -> Self {
+        Self {
+            ignition_pos: IgnitionPos::Off,
+            key_hold_start: false,
+            wiper_mode: WiperMode::Off,
+            wiper_phase: 0.0,
+            wiper_angle: 0.0,
+            heater_fan_on: false,
+            cabin_light_on: false,
+            doghouse_latched: [true; 4],
+            window_crank_l_turns: 0.0,
+            window_crank_r_turns: 0.0,
+            lights_spawned: false,
+        }
+    }
+}
+
+impl CabControlsState {
+    pub fn all_doghouse_unlatched(&self) -> bool {
+        self.doghouse_latched.iter().all(|&l| !l)
+    }
+
+    pub fn latched_count(&self) -> usize {
+        self.doghouse_latched.iter().filter(|&&l| l).count()
+    }
+}
+
+/// Interactive cab switches, key ignition, wipers, taillights, dome/dash lighting,
+/// pedal kinematics, window cranks, and doghouse latch interlocks.
+pub struct CabControlsPlugin;
+
+impl Plugin for CabControlsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<CabControlsState>().add_systems(
+            Update,
+            (
+                spawn_cab_and_rear_lights,
+                sync_ignition_key_state,
+                animate_cab_controls_and_wipers,
+                animate_pedals,
+                sync_cab_and_tail_lights,
+            )
+                .chain(),
+        );
+    }
+}
+
+/// Called by `inventory.rs` when the player clicks/presses `E` on a `CabControl`.
+pub fn trigger_cab_control(
+    kind: CabControlKind,
+    cab: &mut CabControlsState,
+    sim: &mut EngineSimState,
+    fluids: &mut VehicleFluids,
+    hands: &mut HandsState,
+    shift_held: bool,
+) {
+    match kind {
+        CabControlKind::IgnitionKey => {
+            if shift_held {
+                cab.ignition_pos = IgnitionPos::Off;
+                sim.ignition_on = false;
+                sim.running = false;
+                sim.starter_cranking = false;
+                hands.notify("Ignition Key -> OFF");
+            } else {
+                match cab.ignition_pos {
+                    IgnitionPos::Off => {
+                        cab.ignition_pos = IgnitionPos::Acc;
+                        sim.ignition_on = true;
+                        hands.notify("Ignition Key -> ACC (gauges & cabin power ON)");
+                    }
+                    IgnitionPos::Acc => {
+                        cab.ignition_pos = IgnitionPos::Start;
+                        cab.key_hold_start = true;
+                        sim.ignition_on = true;
+                        sim.starter_cranking = true;
+                        hands.notify("Ignition Key -> START (hold to crank / click to return)");
+                    }
+                    IgnitionPos::Start => {
+                        cab.ignition_pos = IgnitionPos::Off;
+                        cab.key_hold_start = false;
+                        sim.ignition_on = false;
+                        sim.running = false;
+                        sim.starter_cranking = false;
+                        hands.notify("Ignition Key -> OFF");
+                    }
+                }
+            }
+            hands.push_sfx(MechanicSfx::SwitchClick);
+        }
+        CabControlKind::HeadlightsSwitch => {
+            sim.headlights_on = !sim.headlights_on;
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(if sim.headlights_on {
+                "Headlights, Taillights & Dash Backlight ON"
+            } else {
+                "Headlights OFF"
+            });
+        }
+        CabControlKind::WipersSwitch => {
+            cab.wiper_mode = cab.wiper_mode.next();
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(format!("Windshield Wipers -> {}", cab.wiper_mode.label()));
+        }
+        CabControlKind::HeaterFanSwitch => {
+            cab.heater_fan_on = !cab.heater_fan_on;
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(if cab.heater_fan_on {
+                "Cab Heater Fan ON"
+            } else {
+                "Cab Heater Fan OFF"
+            });
+        }
+        CabControlKind::CabinLightSwitch => {
+            cab.cabin_light_on = !cab.cabin_light_on;
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(if cab.cabin_light_on {
+                "Cabin Dome Light ON"
+            } else {
+                "Cabin Dome Light OFF"
+            });
+        }
+        CabControlKind::ChokeLever => {
+            let delta = if shift_held { -0.25 } else { 0.25 };
+            sim.choke = (sim.choke + delta).clamp(0.0, 1.0);
+            if !shift_held && sim.choke >= 0.99 {
+                sim.choke = 0.0;
+            }
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(format!("Choke (Підсос): {:.0}%", sim.choke * 100.0));
+        }
+        CabControlKind::FuelTankSelector => {
+            fluids.fuel_valve = fluids.fuel_valve.next();
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(format!("Fuel Tank Valve -> {}", fluids.fuel_valve.label()));
+        }
+        CabControlKind::WindowCrankL => {
+            cab.window_crank_l_turns = (cab.window_crank_l_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, 4.0);
+            hands.push_sfx(MechanicSfx::RatchetClick);
+            hands.notify(format!("Driver window: {:.0}% open", cab.window_crank_l_turns * 25.0));
+        }
+        CabControlKind::WindowCrankR => {
+            cab.window_crank_r_turns = (cab.window_crank_r_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, 4.0);
+            hands.push_sfx(MechanicSfx::RatchetClick);
+            hands.notify(format!("Passenger window: {:.0}% open", cab.window_crank_r_turns * 25.0));
+        }
+        CabControlKind::DoghouseLatch(i) => {
+            let idx = (i.saturating_sub(1) as usize).min(3);
+            cab.doghouse_latched[idx] = !cab.doghouse_latched[idx];
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            let rem = cab.latched_count();
+            hands.notify(if cab.doghouse_latched[idx] {
+                format!("Doghouse Latch #{i} LATCHED ({rem}/4 locked)")
+            } else if rem == 0 {
+                format!("Doghouse Latch #{i} OPEN — cover unlocked!")
+            } else {
+                format!("Doghouse Latch #{i} OPEN ({rem}/4 still locked)")
+            });
+        }
+    }
+}
+
+fn spawn_cab_and_rear_lights(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    mut cab: ResMut<CabControlsState>,
+    root_q: Query<Entity, With<BukhankaRoot>>,
+) {
+    if cab.lights_spawned {
+        return;
+    }
+    let Some(root_ent) = registry.root.or_else(|| root_q.single().ok()) else {
+        return;
+    };
+    cab.lights_spawned = true;
+
+    // Interior ceiling dome light aligned under `Part_Elec_CabinLamp` (Blender (0, -0.45, 2.06) -> Bevy (0, 2.02, 0.45)).
+    let dome = commands
+        .spawn((
+            Name::new("Cabin_Ceiling_PointLight"),
+            CabinCeilingLight,
+            PointLight {
+                color: Color::srgb(1.0, 0.88, 0.65),
+                intensity: 0.0,
+                range: 6.0,
+                radius: 0.08,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, 1.98, 0.45),
+        ))
+        .id();
+    commands.entity(root_ent).add_child(dome);
+
+    // Permanent, very soft interior bounce (warm daylight leaking through glass + dome spill).
+    // Range is short so it never lights the outside of the body or the garage floor.
+    let fill = commands
+        .spawn((
+            Name::new("Cabin_Interior_FillLight"),
+            InteriorFillLight,
+            PointLight {
+                color: Color::srgb(1.0, 0.93, 0.82),
+                intensity: 2_600.0,
+                range: 2.4,
+                radius: 0.35,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.15, 1.62, 0.95),
+        ))
+        .id();
+    commands.entity(root_ent).add_child(fill);
+
+    // Subtle warm Soviet green/amber dashboard gauge backlight over driver instruments.
+    let dash_glow = commands
+        .spawn((
+            Name::new("Dash_Backlight_PointLight"),
+            DashBacklightLight,
+            PointLight {
+                color: Color::srgb(0.62, 0.96, 0.68),
+                intensity: 0.0,
+                range: 1.0,
+                radius: 0.06,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.60, 1.32, 1.66),
+        ))
+        .id();
+    commands.entity(root_ent).add_child(dash_glow);
+
+    // Two rear red taillight glow points mounted at rear barn door flanks (Bevy Z = -2.18).
+    for (nm, tx) in [("Taillight_Point_L", 0.80_f32), ("Taillight_Point_R", -0.80_f32)] {
+        let tl = commands
+            .spawn((
+                Name::new(nm),
+                VehicleTaillightPoint,
+                PointLight {
+                    color: Color::srgb(1.0, 0.12, 0.06),
+                    intensity: 0.0,
+                    range: 4.5,
+                    radius: 0.07,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_xyz(tx, 1.02, -2.18),
+            ))
+            .id();
+        commands.entity(root_ent).add_child(tl);
+    }
+}
+
+fn sync_ignition_key_state(
+    mut cab: ResMut<CabControlsState>,
+    mut sim: ResMut<EngineSimState>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
+    // Keep `cab.ignition_pos` consistent with keyboard shortcut `I` / `X` in `engine_sim.rs`.
+    if keys.just_pressed(KeyCode::KeyI) && sim.driving_mode {
+        cab.ignition_pos = if sim.ignition_on {
+            IgnitionPos::Acc
+        } else {
+            IgnitionPos::Off
+        };
+        cab.key_hold_start = false;
+    }
+    if sim.driving_mode && sim.ignition_on && keys.pressed(KeyCode::KeyX) && !sim.seized {
+        cab.ignition_pos = IgnitionPos::Start;
+        cab.key_hold_start = false;
+    } else if cab.key_hold_start {
+        if sim.running {
+            // Spring key automatically back from START to ACC once UMZ-417 catches!
+            cab.ignition_pos = IgnitionPos::Acc;
+            cab.key_hold_start = false;
+            sim.starter_cranking = false;
+        } else {
+            sim.starter_cranking = sim.ignition_on && !sim.seized;
+        }
+    } else if cab.ignition_pos == IgnitionPos::Start && !keys.pressed(KeyCode::KeyX) {
+        cab.ignition_pos = if sim.ignition_on {
+            IgnitionPos::Acc
+        } else {
+            IgnitionPos::Off
+        };
+    }
+}
+
+fn animate_cab_controls_and_wipers(
+    time: Res<Time>,
+    mut cab: ResMut<CabControlsState>,
+    sim: Res<EngineSimState>,
+    fluids: Res<VehicleFluids>,
+    mut ctrl_q: Query<(&CabControl, &mut Transform)>,
+    mut wiper_q: Query<(&AnimWiper, &mut Transform), Without<CabControl>>,
+    mut hinge_q: Query<(&mut HingePart, &Transform), (Without<CabControl>, Without<AnimWiper>)>,
+) {
+    let dt = time.delta_secs();
+    let powered = sim.battery_volts > 9.0 && cab.ignition_pos != IgnitionPos::Off;
+
+    // Enforce doghouse latch interlock cleanly: if any latch is still closed, keep cover latched down!
+    if !cab.all_doghouse_unlatched() {
+        for (mut h, _) in &mut hinge_q {
+            if h.kind == HingeKind::EngineDoghouse && h.is_open {
+                h.is_open = false;
+            }
+        }
+    }
+
+    // Animate wipers smoothly across the split windshield plane!
+    let sweep_speed = match cab.wiper_mode {
+        WiperMode::Off => 0.0,
+        WiperMode::Slow => 2.1,
+        WiperMode::Fast => 4.2,
+    };
+    if powered && sweep_speed > 0.0 {
+        cab.wiper_phase += dt * sweep_speed;
+        // Smooth sine arc from parked down-left to sweeping up across split windshield.
+        cab.wiper_angle = (0.5 - 0.5 * cab.wiper_phase.cos()) * 0.95;
+    } else {
+        // Park smoothly back to rest position when switched off or power cut.
+        cab.wiper_angle = cab.wiper_angle.lerp(0.0, (dt * 4.5).min(1.0));
+        if cab.wiper_angle < 0.01 {
+            cab.wiper_phase = 0.0;
+        }
+    }
+
+    // Exact windshield outward normal mapped from Blender `(0, -0.928, 0.372)` -> Bevy `(0, 0.372, 0.928)`.
+    let ws_normal = Vec3::new(0.0, 0.372, 0.928).normalize();
+    for (w, mut tf) in &mut wiper_q {
+        let sign = if w.is_left { 1.0 } else { -1.0 };
+        tf.rotation = w.rest_rotation * Quat::from_axis_angle(ws_normal, sign * cab.wiper_angle);
+    }
+
+    // Animate every interactive cab switch, key, choke, valve lever, window crank & latch clip!
+    for (ctrl, mut tf) in &mut ctrl_q {
+        let (target_pos, target_rot) = match ctrl.kind {
+            CabControlKind::IgnitionKey => {
+                let ang = match cab.ignition_pos {
+                    IgnitionPos::Off => 0.0,
+                    IgnitionPos::Acc => -0.78,
+                    IgnitionPos::Start => -1.42,
+                };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_z(ang))
+            }
+            CabControlKind::HeadlightsSwitch => {
+                let pull = if sim.headlights_on { -0.024 } else { 0.0 };
+                (ctrl.rest_pos + Vec3::new(0.0, 0.0, pull), ctrl.rest_rot)
+            }
+            CabControlKind::WipersSwitch => {
+                let ang = match cab.wiper_mode {
+                    WiperMode::Off => 0.32,
+                    WiperMode::Slow => 0.0,
+                    WiperMode::Fast => -0.34,
+                };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_x(ang))
+            }
+            CabControlKind::HeaterFanSwitch => {
+                let ang = if cab.heater_fan_on { -0.34 } else { 0.30 };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_x(ang))
+            }
+            CabControlKind::CabinLightSwitch => {
+                let ang = if cab.cabin_light_on { -0.34 } else { 0.30 };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_x(ang))
+            }
+            CabControlKind::ChokeLever => {
+                let pull = -sim.choke * 0.042;
+                (ctrl.rest_pos + Vec3::new(0.0, 0.0, pull), ctrl.rest_rot)
+            }
+            CabControlKind::FuelTankSelector => {
+                let ang = match fluids.fuel_valve {
+                    super::fluids::FuelTankSelect::Left => 0.45,
+                    super::fluids::FuelTankSelect::Off => 0.0,
+                    super::fluids::FuelTankSelect::Right => -0.45,
+                };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_y(ang))
+            }
+            CabControlKind::WindowCrankL => (
+                ctrl.rest_pos,
+                ctrl.rest_rot * Quat::from_rotation_x(cab.window_crank_l_turns * std::f32::consts::TAU),
+            ),
+            CabControlKind::WindowCrankR => (
+                ctrl.rest_pos,
+                ctrl.rest_rot * Quat::from_rotation_x(-cab.window_crank_r_turns * std::f32::consts::TAU),
+            ),
+            CabControlKind::DoghouseLatch(i) => {
+                let idx = (i.saturating_sub(1) as usize).min(3);
+                let unlatched = !cab.doghouse_latched[idx];
+                let side_sign = if i <= 2 { -1.0 } else { 1.0 };
+                let ang = if unlatched { side_sign * 1.15 } else { 0.0 };
+                (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_z(ang))
+            }
+        };
+        tf.translation = tf.translation.lerp(target_pos, (dt * 12.0).min(1.0));
+        tf.rotation = tf.rotation.slerp(target_rot, (dt * 12.0).min(1.0));
+    }
+}
+
+fn animate_pedals(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    sim: Res<EngineSimState>,
+    mut pedals_q: Query<(&AnimPedal, &mut Transform)>,
+) {
+    let dt = time.delta_secs();
+    let braking = sim.driving_mode && (keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown));
+    for (p, mut tf) in &mut pedals_q {
+        let press = match p.kind {
+            PedalKind::Clutch => sim.clutch,
+            PedalKind::Brake => if braking { 1.0 } else { 0.0 },
+            PedalKind::Gas => sim.throttle,
+        };
+        let target = p.rest_rotation * Quat::from_rotation_x(-press * 0.34);
+        tf.rotation = tf.rotation.slerp(target, (dt * 16.0).min(1.0));
+    }
+}
+
+fn sync_cab_and_tail_lights(
+    cab: Res<CabControlsState>,
+    sim: Res<EngineSimState>,
+    mut cabin_q: Query<&mut PointLight, (With<CabinCeilingLight>, Without<DashBacklightLight>, Without<VehicleTaillightPoint>)>,
+    mut dash_q: Query<&mut PointLight, (With<DashBacklightLight>, Without<CabinCeilingLight>, Without<VehicleTaillightPoint>)>,
+    mut tail_q: Query<&mut PointLight, (With<VehicleTaillightPoint>, Without<CabinCeilingLight>, Without<DashBacklightLight>)>,
+    mut spots_q: Query<&mut SpotLight, With<VehicleHeadlightSpot>>,
+) {
+    let has_12v = sim.battery_volts > 9.2;
+    let cabin_on = has_12v && cab.cabin_light_on && (cab.ignition_pos != IgnitionPos::Off || true);
+    let lights_on = has_12v && sim.headlights_on;
+
+    for mut l in &mut cabin_q {
+        l.intensity = if cabin_on { 180_000.0 } else { 0.0 };
+    }
+    // Gauge cluster glows as soon as the key is turned to ACC/ON (dim) and goes full with headlights.
+    let ignition_live = has_12v && cab.ignition_pos != IgnitionPos::Off;
+    for mut l in &mut dash_q {
+        l.intensity = if lights_on && ignition_live {
+            6_500.0
+        } else if ignition_live {
+            2_200.0
+        } else {
+            0.0
+        };
+    }
+    for mut l in &mut tail_q {
+        l.intensity = if lights_on { 55_000.0 } else { 0.0 };
+    }
+    // Keep SpotLight synced cleanly when battery voltage sags or ignition cuts out.
+    for mut s in &mut spots_q {
+        s.intensity = if lights_on { 420_000.0 } else { 0.0 };
+    }
+}

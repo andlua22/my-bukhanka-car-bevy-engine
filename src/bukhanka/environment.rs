@@ -1,0 +1,1134 @@
+use avian3d::prelude::*;
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::light::{
+    CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight, NotShadowCaster,
+    PointLightShadowMap, VolumetricLight,
+};
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::world_serialization::WorldInstanceReady;
+use bevy_atmos::AtmosSun;
+use bevy_atmos::wet::{Wet, WetMaterial};
+
+/// Garage shop overhead light state toggled by wall switch or Pause menu.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct GarageLightsState {
+    pub on: bool,
+}
+
+impl Default for GarageLightsState {
+    fn default() -> Self {
+        Self { on: true }
+    }
+}
+
+/// Interactive garage light marker carrying its nominal physical intensity (lumens).
+#[derive(Component, Clone, Copy)]
+pub struct ShopLampLight {
+    pub base_intensity: f32,
+}
+
+#[derive(Component)]
+pub struct ShopLampBulb;
+
+/// Marker on spawned workshop lamp GLB roots so their cages/shades never block their own light.
+#[derive(Component)]
+pub struct WorkshopLampModel {
+    pub is_tube: bool,
+    pub is_halogen: bool,
+}
+
+/// Cached emissive material + base HDR color on lamp bulbs/tubes/halogen bars for wall-switch toggle.
+#[derive(Component, Clone, Copy)]
+pub struct LampEmissiveSurface {
+    pub base_emissive: LinearRgba,
+}
+
+/// Wall switch toggle marker for garage ceiling lamps.
+#[derive(Component)]
+pub struct GarageLightSwitch;
+
+/// Hinged double garage gate marker (`is_open` swung outward).
+#[derive(Component, Clone, Copy)]
+pub struct GarageGate {
+    pub closed_rot: Quat,
+    pub open_angle: f32,
+    pub progress: f32,
+    pub is_open: bool,
+}
+
+/// Predefined hooks where `Tool_WorkLamp` can be physically hung.
+#[derive(Component, Clone, Copy)]
+pub struct WorkLampHook {
+    pub label: &'static str,
+    pub occupied: Option<Entity>,
+}
+
+/// Soft mud patch descriptor used by 4x4 tire drag & mud spray VFX.
+#[derive(Resource, Default, Clone)]
+pub struct MudPatchZones {
+    pub zones: Vec<(Vec2, f32)>,
+}
+
+/// Exact world-space height query matching the uneven outdoor terrain & pit cutout.
+pub fn terrain_height_at(x: f32, z: f32) -> f32 {
+    // Keep the garage interior, inspection pit apron, and driveway completely flat.
+    let in_garage_pad = x.abs() < 6.4 && z > -6.6 && z < 12.2;
+    if in_garage_pad {
+        return 0.0;
+    }
+
+    // Smooth blend distance away from the flat concrete apron & garage rectangle.
+    let dx = (x.abs() - 6.4).max(0.0);
+    let dz = if z < -6.6 {
+        -6.6 - z
+    } else if z > 12.2 {
+        z - 12.2
+    } else {
+        0.0
+    };
+    let pad_dist = (dx * dx + dz * dz).sqrt();
+    let blend = (pad_dist / 8.0).clamp(0.0, 1.0);
+    let smooth_blend = blend * blend * (3.0 - 2.0 * blend);
+
+    // Winding dirt road centerline extending +Z from the garage apron.
+    let road_cx = ((z - 12.0).max(0.0) * 0.055).sin() * 6.5;
+    let dist_from_road = (x - road_cx).abs();
+    let in_road = (1.0 - ((dist_from_road - 2.4) / 2.2).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+    // Rolling countryside hills away from the garage.
+    let hills = (x * 0.045).sin() * (z * 0.038).cos() * 2.2
+        + ((x * 0.09 + 1.2).cos() * (z * 0.075).sin()) * 0.95
+        + ((x * 0.21).sin() + (z * 0.19).cos()) * 0.18;
+
+    // Dedicated 4x4 hill-climb test ridge beyond Z = 28 m.
+    let test_hill = if z > 24.0 && z < 66.0 {
+        let t = ((z - 24.0) / 42.0).clamp(0.0, 1.0);
+        let arch = (t * std::f32::consts::PI).sin();
+        let lateral = (1.0 - (dist_from_road / 12.0).clamp(0.0, 1.0)).max(0.0);
+        arch * arch * 3.1 * lateral
+    } else {
+        0.0
+    };
+
+    // Dual wheel ruts carved down the dirt road (1.44 m track matches UAZ-452!).
+    let rut_l = (-((dist_from_road - 0.72) / 0.28).powi(2)).exp();
+    let rut_r = (-((dist_from_road + 0.72) / 0.28).powi(2)).exp();
+    let road_ruts = -0.14 * (rut_l + rut_r) * in_road;
+
+    // Gentle mud dips on the track.
+    let mud_dip = if (Vec2::new(x, z) - Vec2::new(0.8, 22.0)).length() < 4.5
+        || (Vec2::new(x, z) - Vec2::new(5.6, 44.0)).length() < 5.0
+        || (Vec2::new(x, z) - Vec2::new(-14.0, 32.0)).length() < 5.5
+    {
+        -0.18
+    } else {
+        0.0
+    };
+
+    let base_h = hills * (1.0 - in_road * 0.55) + test_hill + road_ruts + mud_dip;
+    base_h * smooth_blend
+}
+
+/// Checks whether a world XZ point sits inside a soft high-drag mud patch.
+pub fn is_in_mud(x: f32, z: f32, mud: &MudPatchZones) -> f32 {
+    let p = Vec2::new(x, z);
+    let mut worst = 0.0_f32;
+    for &(center, radius) in &mud.zones {
+        let d = (p - center).length();
+        if d < radius {
+            let f = 1.0 - (d / radius).clamp(0.0, 1.0);
+            worst = worst.max(f);
+        }
+    }
+    worst
+}
+
+/// Detailed Soviet brick/concrete garage with recessed inspection pit, stairs, hinged gates,
+/// workbench, parts shelves, toggleable shop lights, and uneven outdoor 4x4 dirt yard.
+pub struct EnvironmentPlugin;
+
+impl Plugin for EnvironmentPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(DirectionalLightShadowMap { size: 4096 })
+            .insert_resource(PointLightShadowMap { size: 2048 })
+            .insert_resource(GlobalAmbientLight {
+                color: Color::srgb(0.74, 0.80, 0.88),
+                brightness: 95.0,
+                ..default()
+            })
+            .init_resource::<GarageLightsState>()
+            .insert_resource(MudPatchZones {
+                zones: vec![
+                    (Vec2::new(0.8, 22.0), 4.6),
+                    (Vec2::new(5.6, 44.0), 5.2),
+                    (Vec2::new(-14.0, 32.0), 5.8),
+                ],
+            })
+            .add_systems(Startup, setup_garage_and_yard)
+            .add_observer(on_workshop_lamp_ready)
+            .add_systems(Update, (animate_garage_gates, sync_shop_lights));
+    }
+}
+
+struct PbrTileSet {
+    albedo: Handle<Image>,
+    normal: Handle<Image>,
+    roughness: Handle<Image>,
+}
+
+fn hash2(x: i32, y: i32, seed: u32) -> f32 {
+    let mut n = (x.wrapping_mul(374761393))
+        .wrapping_add(y.wrapping_mul(668265263))
+        .wrapping_add(seed.wrapping_mul(1442695041) as i32) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+    n ^= n >> 16;
+    (n as f32) / (u32::MAX as f32)
+}
+
+fn vnoise_tile(u: f32, v: f32, freq: i32, seed: u32) -> f32 {
+    let x = u * freq as f32;
+    let y = v * freq as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let wrap = |c: i32| ((c % freq) + freq) % freq;
+    let a = hash2(wrap(ix), wrap(iy), seed);
+    let b = hash2(wrap(ix + 1), wrap(iy), seed);
+    let c = hash2(wrap(ix), wrap(iy + 1), seed);
+    let d = hash2(wrap(ix + 1), wrap(iy + 1), seed);
+    (a * (1.0 - sx) + b * sx) * (1.0 - sy) + (c * (1.0 - sx) + d * sx) * sy
+}
+
+fn fbm_tile(u: f32, v: f32, seed: u32) -> f32 {
+    vnoise_tile(u, v, 4, seed) * 0.50
+        + vnoise_tile(u, v, 8, seed + 17) * 0.28
+        + vnoise_tile(u, v, 16, seed + 43) * 0.14
+        + vnoise_tile(u, v, 32, seed + 91) * 0.08
+}
+
+fn make_image(size: u32, data: Vec<u8>, srgb: bool) -> Image {
+    let fmt = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        fmt,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..default()
+    });
+    img
+}
+
+fn make_pbr_tiles(
+    images: &mut Assets<Image>,
+    size: u32,
+    seed: u32,
+    normal_strength: f32,
+    mut sample_fn: impl FnMut(f32, f32) -> ([f32; 3], f32, f32),
+) -> PbrTileSet {
+    let n = size as usize;
+    let mut albedo_buf = Vec::with_capacity(n * n * 4);
+    let mut rough_buf = Vec::with_capacity(n * n * 4);
+    let mut heights = vec![0.0_f32; n * n];
+
+    for y in 0..size {
+        for x in 0..size {
+            let u = x as f32 / size as f32;
+            let v = y as f32 / size as f32;
+            let (rgb, rough, h) = sample_fn(u, v);
+            heights[y as usize * n + x as usize] = h;
+            albedo_buf.extend_from_slice(&[
+                (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+                255,
+            ]);
+            let rv = (rough.clamp(0.04, 1.0) * 255.0) as u8;
+            rough_buf.extend_from_slice(&[255, rv, 0, 255]); // glTF metallic-roughness channel G = roughness
+        }
+    }
+
+    let mut norm_buf = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let xm = (x + n - 1) % n;
+            let xp = (x + 1) % n;
+            let ym = (y + n - 1) % n;
+            let yp = (y + 1) % n;
+            let dx = (heights[y * n + xp] - heights[y * n + xm]) * normal_strength;
+            let dy = (heights[yp * n + x] - heights[ym * n + x]) * normal_strength;
+            let v = Vec3::new(-dx, -dy, 1.0).normalize();
+            norm_buf.extend_from_slice(&[
+                ((v.x * 0.5 + 0.5) * 255.0) as u8,
+                ((v.y * 0.5 + 0.5) * 255.0) as u8,
+                ((v.z * 0.5 + 0.5) * 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+
+    let _ = seed;
+    PbrTileSet {
+        albedo: images.add(make_image(size, albedo_buf, true)),
+        normal: images.add(make_image(size, norm_buf, false)),
+        roughness: images.add(make_image(size, rough_buf, false)),
+    }
+}
+
+fn build_terrain_mesh(mud: &MudPatchZones) -> Mesh {
+    let half = 115.0_f32;
+    let res = 120usize;
+    let step = (half * 2.0) / res as f32;
+
+    let mut positions = Vec::with_capacity((res + 1) * (res + 1));
+    let mut uvs = Vec::with_capacity((res + 1) * (res + 1));
+    let mut colors = Vec::with_capacity((res + 1) * (res + 1));
+    let mut indices = Vec::with_capacity(res * res * 6);
+
+    for iz in 0..=res {
+        let z = -half + iz as f32 * step;
+        for ix in 0..=res {
+            let x = -half + ix as f32 * step;
+            let mut y = terrain_height_at(x, z);
+            // Hollow out below the garage inspection pit so terrain never seals the pit opening.
+            if x.abs() < 4.95 && z > -5.15 && z < 4.85 {
+                y = -2.25;
+            }
+            positions.push([x, y, z]);
+            uvs.push([x * 0.14, z * 0.14]);
+
+            // Vertex tinting blends grass -> dirt road -> dark damp mud patches.
+            let road_cx = ((z - 12.0).max(0.0) * 0.055).sin() * 6.5;
+            let dist_road = (x - road_cx).abs();
+            let road_f = (1.0 - ((dist_road - 2.3) / 2.6).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let mud_f = is_in_mud(x, z, mud);
+
+            let grass = Vec3::new(0.46, 0.50, 0.34);
+            let dirt = Vec3::new(0.56, 0.45, 0.33);
+            let mud_col = Vec3::new(0.24, 0.19, 0.14);
+            let c = grass.lerp(dirt, road_f).lerp(mud_col, mud_f * 0.9);
+            colors.push([c.x, c.y, c.z, 1.0]);
+        }
+    }
+
+    let stride = res + 1;
+    for iz in 0..res {
+        for ix in 0..res {
+            let i0 = (iz * stride + ix) as u32;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride as u32;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.compute_normals();
+    mesh
+}
+
+fn setup_garage_and_yard(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut std_mats: ResMut<Assets<StandardMaterial>>,
+    mut wet_mats: ResMut<Assets<WetMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mud: Res<MudPatchZones>,
+) {
+    // Directional sun controlled by bevy_atmos TimeOfDay (`AtmosSun`).
+    commands.spawn((
+        Name::new("Sun_DirectionalLight"),
+        AtmosSun,
+        DirectionalLight {
+            color: Color::srgb(1.0, 0.95, 0.85),
+            illuminance: 22_000.0,
+            shadow_maps_enabled: true,
+            contact_shadows_enabled: true,
+            shadow_depth_bias: 0.025,
+            shadow_normal_bias: 1.5,
+            ..default()
+        },
+        VolumetricLight,
+        CascadeShadowConfigBuilder {
+            num_cascades: 4,
+            minimum_distance: 0.15,
+            maximum_distance: 110.0,
+            first_cascade_far_bound: 9.5,
+            overlap_proportion: 0.2,
+            ..default()
+        }
+        .build(),
+        Transform::from_xyz(18.0, 16.0, 20.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    // Procedural tileable PBR maps (albedo + normal + roughness).
+    let concrete_tiles = make_pbr_tiles(&mut images, 256, 101, 2.2, |u, v| {
+        let base = fbm_tile(u, v, 101);
+        let crack = (vnoise_tile(u, v, 12, 511) - 0.5).abs();
+        let crack_dark = if crack < 0.022 { 0.48 } else { 1.0 };
+        let oil_blotch = ((fbm_tile(u + 0.17, v + 0.31, 709) - 0.62) * 3.8).clamp(0.0, 1.0);
+        let g = (0.37 + base * 0.14) * crack_dark * (1.0 - oil_blotch * 0.48);
+        let rough = (0.86 - oil_blotch * 0.42 + (1.0 - crack_dark) * 0.12).clamp(0.22, 0.96);
+        ([g, g * 0.98, g * 0.94], rough, base * crack_dark)
+    });
+    let brick_tiles = make_pbr_tiles(&mut images, 256, 202, 3.6, |u, v| {
+        let rows = 8.0;
+        let cols = 4.0;
+        let ry = (v * rows).floor();
+        let fy = (v * rows).fract();
+        let offset = if (ry as i32) % 2 == 0 { 0.0 } else { 0.5 };
+        let fx = (u * cols + offset).fract();
+        let mortar = fx < 0.045 || fy < 0.095;
+        let n = fbm_tile(u, v, 202);
+        if mortar {
+            ([0.42 + n * 0.08, 0.40 + n * 0.07, 0.37 + n * 0.06], 0.95, 0.15)
+        } else {
+            let brick_var = hash2((u * cols + offset).floor() as i32, ry as i32, 331) * 0.14;
+            ([0.45 + brick_var + n * 0.08, 0.28 + brick_var * 0.55 + n * 0.06, 0.21 + brick_var * 0.4], 0.88, 0.82 + n * 0.18)
+        }
+    });
+    let dirt_tiles = make_pbr_tiles(&mut images, 256, 303, 3.1, |u, v| {
+        let n = fbm_tile(u, v, 303);
+        let pebble = vnoise_tile(u, v, 40, 887);
+        let h = n * 0.72 + pebble * 0.28;
+        let r = 0.62 + h * 0.22;
+        let g = 0.59 + h * 0.21;
+        let b = 0.54 + h * 0.19;
+        let rough = 0.93 - (pebble > 0.78) as u32 as f32 * 0.18;
+        ([r, g, b], rough, h)
+    });
+    let wood_tiles = make_pbr_tiles(&mut images, 256, 404, 1.9, |u, v| {
+        let plank_seam = ((v * 6.0).fract() < 0.04) as u32 as f32;
+        let grain = ((u * 26.0 + fbm_tile(u, v, 404) * 5.0).sin() * 0.5 + 0.5) * 0.18;
+        let base = 0.30 + grain;
+        let stain = (1.0 - plank_seam * 0.55) * (0.85 + fbm_tile(u + 0.2, v, 913) * 0.25);
+        ([base * 1.15 * stain, base * 0.78 * stain, base * 0.46 * stain], 0.80 - plank_seam * 0.08, grain * (1.0 - plank_seam * 0.8))
+    });
+    let metal_tiles = make_pbr_tiles(&mut images, 128, 505, 1.6, |u, v| {
+        let corr = (u * std::f32::consts::TAU * 8.0).sin() * 0.5 + 0.5;
+        let grime = fbm_tile(u, v, 505);
+        let c = 0.24 + grime * 0.12;
+        ([c * 0.88, c * 0.95, c * 0.82], 0.54 + grime * 0.28, corr)
+    });
+
+    let terrain_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(dirt_tiles.albedo),
+            normal_map_texture: Some(dirt_tiles.normal),
+            metallic_roughness_texture: Some(dirt_tiles.roughness),
+            perceptual_roughness: 0.92,
+            metallic: 0.0,
+            ..default()
+        },
+        extension: Wet::ground(),
+    });
+    let apron_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(concrete_tiles.albedo.clone()),
+            normal_map_texture: Some(concrete_tiles.normal.clone()),
+            metallic_roughness_texture: Some(concrete_tiles.roughness.clone()),
+            perceptual_roughness: 0.86,
+            metallic: 0.02,
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(2.8)),
+            ..default()
+        },
+        extension: Wet::ground(),
+    });
+    let interior_floor_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(concrete_tiles.albedo),
+            normal_map_texture: Some(concrete_tiles.normal),
+            metallic_roughness_texture: Some(concrete_tiles.roughness),
+            perceptual_roughness: 0.84,
+            metallic: 0.04,
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(2.4)),
+            ..default()
+        },
+        extension: Wet::new(0.0, 0.0), // Dry under roof!
+    });
+    let brick_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(brick_tiles.albedo),
+            normal_map_texture: Some(brick_tiles.normal),
+            metallic_roughness_texture: Some(brick_tiles.roughness),
+            perceptual_roughness: 0.90,
+            metallic: 0.0,
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::new(3.0, 1.8)),
+            ..default()
+        },
+        extension: Wet::new(0.65, 0.0),
+    });
+    let wood_mat = std_mats.add(StandardMaterial {
+        base_color_texture: Some(wood_tiles.albedo),
+        normal_map_texture: Some(wood_tiles.normal),
+        metallic_roughness_texture: Some(wood_tiles.roughness),
+        perceptual_roughness: 0.82,
+        metallic: 0.0,
+        ..default()
+    });
+    let gate_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color_texture: Some(metal_tiles.albedo),
+            normal_map_texture: Some(metal_tiles.normal),
+            metallic_roughness_texture: Some(metal_tiles.roughness),
+            metallic: 0.65,
+            perceptual_roughness: 0.56,
+            clearcoat: 0.25,
+            ..default()
+        },
+        extension: Wet::surface(),
+    });
+    let steel_dark_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.14, 0.15, 0.16),
+        perceptual_roughness: 0.58,
+        metallic: 0.82,
+        ..default()
+    });
+    let pit_curb_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.66, 0.52, 0.14),
+        perceptual_roughness: 0.68,
+        metallic: 0.35,
+        ..default()
+    });
+    let drum_red_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.42, 0.13, 0.10),
+        perceptual_roughness: 0.58,
+        metallic: 0.48,
+        ..default()
+    });
+    let roof_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgb(0.22, 0.23, 0.24),
+            perceptual_roughness: 0.78,
+            metallic: 0.35,
+            ..default()
+        },
+        extension: Wet::surface(),
+    });
+    let switch_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.78, 0.76, 0.68),
+        perceptual_roughness: 0.52,
+        ..default()
+    });
+    let trunk_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.24, 0.16, 0.10),
+        perceptual_roughness: 0.94,
+        ..default()
+    });
+    let pine_mat = wet_mats.add(WetMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgb(0.11, 0.20, 0.10),
+            perceptual_roughness: 0.88,
+            ..default()
+        },
+        extension: Wet::surface(),
+    });
+
+    // 1. Uneven heightfield outdoor terrain (cut out under garage pit!).
+    let terrain_mesh = build_terrain_mesh(&mud);
+    let terrain_col = Collider::trimesh_from_mesh(&terrain_mesh)
+        .unwrap_or_else(|| Collider::cuboid(230.0, 0.2, 230.0));
+    commands.spawn((
+        Name::new("Outdoor_Terrain"),
+        Mesh3d(meshes.add(terrain_mesh)),
+        MeshMaterial3d(terrain_mat),
+        RigidBody::Static,
+        terrain_col,
+        Transform::IDENTITY,
+    ));
+
+    // 2. Concrete apron in front of the garage bay (+Z = 4.9 .. 12.2).
+    commands.spawn((
+        Name::new("Garage_Apron"),
+        Mesh3d(meshes.add(Cuboid::new(10.6, 0.16, 7.4))),
+        MeshMaterial3d(apron_mat),
+        RigidBody::Static,
+        Collider::cuboid(10.6, 0.16, 7.4),
+        Transform::from_xyz(0.0, -0.075, 8.6),
+    ));
+
+    // 3. Garage floor slab split into 4 segments around the recessed inspection pit (X: ±0.56, Z: -3.95..+2.90).
+    let slabs: &[(&str, Vec3, Vec3)] = &[
+        ("Garage_Slab_Left", Vec3::new(-2.78, -0.08, -0.15), Vec3::new(4.44, 0.16, 10.1)),
+        ("Garage_Slab_Right", Vec3::new(2.78, -0.08, -0.15), Vec3::new(4.44, 0.16, 10.1)),
+        ("Garage_Slab_Rear", Vec3::new(0.0, -0.08, -4.575), Vec3::new(1.12, 0.16, 1.25)),
+        ("Garage_Slab_Front", Vec3::new(0.0, -0.08, 3.90), Vec3::new(1.12, 0.16, 2.00)),
+    ];
+    for &(name, pos, size) in slabs {
+        commands.spawn((
+            Name::new(name),
+            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            MeshMaterial3d(interior_floor_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(size.x, size.y, size.z),
+            Transform::from_translation(pos),
+        ));
+    }
+
+    // 4. Recessed Inspection Pit (оглядова яма) walls, floor & rear concrete stairs!
+    let pit_floor_y = -1.58_f32;
+    let pit_walls: &[(&str, Vec3, Vec3)] = &[
+        ("Pit_Floor", Vec3::new(0.0, pit_floor_y - 0.08, -0.525), Vec3::new(1.36, 0.16, 7.10)),
+        ("Pit_Wall_Left", Vec3::new(-0.62, pit_floor_y * 0.5, -0.525), Vec3::new(0.12, 1.60, 7.10)),
+        ("Pit_Wall_Right", Vec3::new(0.62, pit_floor_y * 0.5, -0.525), Vec3::new(0.12, 1.60, 7.10)),
+        ("Pit_Wall_Front", Vec3::new(0.0, pit_floor_y * 0.5, 2.96), Vec3::new(1.36, 1.60, 0.12)),
+        ("Pit_Wall_Rear", Vec3::new(0.0, pit_floor_y * 0.5, -4.01), Vec3::new(1.36, 1.60, 0.12)),
+    ];
+    for &(name, pos, size) in pit_walls {
+        commands.spawn((
+            Name::new(name),
+            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            MeshMaterial3d(interior_floor_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(size.x, size.y, size.z),
+            Transform::from_translation(pos),
+        ));
+    }
+    // 7 concrete steps descending from Z = -3.95 (Y=0.0) down toward Z = -2.55 (Y=-1.58).
+    let steps = 7usize;
+    let step_run = 0.20_f32;
+    let step_rise = 1.58 / steps as f32;
+    for i in 0..steps {
+        let top_y = -(i as f32 + 1.0) * step_rise;
+        let h = top_y - pit_floor_y;
+        if h < 0.02 {
+            continue;
+        }
+        let cz = -3.95 + (i as f32 + 0.5) * step_run;
+        commands.spawn((
+            Name::new(format!("Pit_Stair_{i}")),
+            Mesh3d(meshes.add(Cuboid::new(1.10, h, step_run))),
+            MeshMaterial3d(interior_floor_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(1.10, h, step_run),
+            Transform::from_xyz(0.0, pit_floor_y + h * 0.5, cz),
+        ));
+    }
+    // Safety steel curb strips along pit edges (painted worn amber/black).
+    for sx in [-0.57_f32, 0.57_f32] {
+        commands.spawn((
+            Name::new("Pit_SafetyCurb"),
+            Mesh3d(meshes.add(Cuboid::new(0.055, 0.035, 6.85))),
+            MeshMaterial3d(pit_curb_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(0.055, 0.035, 6.85),
+            Transform::from_xyz(sx, 0.0175, -0.525),
+        ));
+    }
+
+    // 5. Soviet brick/concrete walls, roof & steel rafters.
+    let wall_h = 4.45_f32;
+    let wall_t = 0.30_f32;
+    let walls: &[(&str, Vec3, Vec3)] = &[
+        ("Garage_Wall_Rear", Vec3::new(0.0, wall_h * 0.5, -5.2), Vec3::new(10.3, wall_h, wall_t)),
+        ("Garage_Wall_Left", Vec3::new(-5.0, wall_h * 0.5, -0.15), Vec3::new(wall_t, wall_h, 10.4)),
+        ("Garage_Wall_Right", Vec3::new(5.0, wall_h * 0.5, -0.15), Vec3::new(wall_t, wall_h, 10.4)),
+        // Front wall piers framing the 4.30 m double-gate opening.
+        ("Garage_Pier_FrontL", Vec3::new(-3.575, wall_h * 0.5, 4.85), Vec3::new(2.85, wall_h, wall_t)),
+        ("Garage_Pier_FrontR", Vec3::new(3.575, wall_h * 0.5, 4.85), Vec3::new(2.85, wall_h, wall_t)),
+        ("Garage_Header_Front", Vec3::new(0.0, 3.875, 4.85), Vec3::new(4.30, 1.15, wall_t)),
+    ];
+    for &(name, pos, size) in walls {
+        commands.spawn((
+            Name::new(name),
+            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            MeshMaterial3d(brick_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(size.x, size.y, size.z),
+            Transform::from_translation(pos),
+        ));
+    }
+    commands.spawn((
+        Name::new("Garage_Roof"),
+        Mesh3d(meshes.add(Cuboid::new(11.2, 0.24, 11.4))),
+        MeshMaterial3d(roof_mat),
+        RigidBody::Static,
+        Collider::cuboid(11.2, 0.24, 11.4),
+        Transform::from_xyz(0.0, 4.58, -0.05),
+    ));
+    for rz in [-3.4_f32, -0.5_f32, 2.3_f32] {
+        commands.spawn((
+            Name::new("Garage_Rafter"),
+            Mesh3d(meshes.add(Cuboid::new(9.7, 0.22, 0.14))),
+            MeshMaterial3d(steel_dark_mat.clone()),
+            Transform::from_xyz(0.0, 4.32, rz),
+        ));
+    }
+
+    // 6. Hinged double steel garage gates (start wide open outward so sunlight floods inside).
+    let gate_w = 2.13_f32;
+    let gate_h = 3.26_f32;
+    for (name, hinge_x, sign, open_ang) in [
+        ("Garage_Gate_L", -2.14_f32, 1.0_f32, 1.72_f32),
+        ("Garage_Gate_R", 2.14_f32, -1.0_f32, -1.72_f32),
+    ] {
+        let open_rot = Quat::from_rotation_y(open_ang);
+        commands
+            .spawn((
+                Name::new(name),
+                GarageGate {
+                    closed_rot: Quat::IDENTITY,
+                    open_angle: open_ang,
+                    progress: 1.0,
+                    is_open: true,
+                },
+                Transform::from_xyz(hinge_x, 0.0, 4.92).with_rotation(open_rot),
+                Visibility::Visible,
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(gate_w, gate_h, 0.07))),
+                    MeshMaterial3d(gate_mat.clone()),
+                    RigidBody::Static,
+                    Collider::cuboid(gate_w, gate_h, 0.07),
+                    Transform::from_xyz(sign * gate_w * 0.5, gate_h * 0.5 + 0.02, 0.0),
+                ));
+                // Steel gate crossbar brace.
+                p.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(gate_w * 0.92, 0.09, 0.10))),
+                    MeshMaterial3d(steel_dark_mat.clone()),
+                    Transform::from_xyz(sign * gate_w * 0.5, 1.55, 0.02),
+                ));
+            });
+    }
+
+    // 7. Wall light switch beside left doorway pier (interactive toggle via E).
+    commands.spawn((
+        Name::new("Garage_LightSwitch"),
+        GarageLightSwitch,
+        Mesh3d(meshes.add(Cuboid::new(0.11, 0.16, 0.04))),
+        MeshMaterial3d(switch_mat),
+        RigidBody::Static,
+        Collider::cuboid(0.18, 0.24, 0.14),
+        Transform::from_xyz(-2.48, 1.32, 4.68),
+    ));
+
+    // 8. High-detail 3D workshop lamps (pendants, wall T8 tubes, pit bulkheads & twin tripod halogens)
+    //    with realistic Bevy 0.20 physical lumen outputs so light clearly hits & reflects off the Bukhanka!
+    let _ = &std_mats;
+    let pendant_scene: Handle<WorldAsset> = asset_server.load("models/lamp_enamel_pendant.glb#Scene0");
+    let t8_scene: Handle<WorldAsset> = asset_server.load("models/lamp_fluorescent_t8.glb#Scene0");
+    let pit_scene: Handle<WorldAsset> = asset_server.load("models/lamp_pit_bulkhead.glb#Scene0");
+    let tripod_scene: Handle<WorldAsset> = asset_server.load("models/lamp_tripod_halogen.glb#Scene0");
+
+    // 8a. 3 Soviet green-enamel ceiling pendant lamps (canopy flush under roof at Y = 4.46 m).
+    for (idx, (lx, lz, spot_lm, bounce_lm, cast_shadow)) in [
+        (0.0_f32, -1.35_f32, 420_000.0_f32, 95_000.0_f32, true),
+        (0.0_f32,  1.85_f32, 420_000.0_f32, 95_000.0_f32, false),
+        (-3.0_f32, -4.35_f32, 280_000.0_f32, 65_000.0_f32, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        commands.spawn((
+            Name::new(format!("Garage_PendantLamp_{idx}")),
+            WorkshopLampModel { is_tube: false, is_halogen: false },
+            WorldAssetRoot(pendant_scene.clone()),
+            Transform::from_xyz(*lx, 4.46, *lz),
+        ));
+        commands.spawn((
+            Name::new(format!("Garage_WorkLight_{idx}")),
+            ShopLampLight { base_intensity: *spot_lm },
+            SpotLight {
+                color: Color::srgb(1.0, 0.86, 0.64),
+                intensity: *spot_lm,
+                range: 20.0,
+                radius: 0.22,
+                inner_angle: 0.58,
+                outer_angle: 1.28,
+                shadow_maps_enabled: *cast_shadow,
+                shadow_depth_bias: 0.03,
+                shadow_normal_bias: 1.4,
+                ..default()
+            },
+            VolumetricLight,
+            Transform::from_xyz(*lx, 3.84, *lz).looking_at(Vec3::new(*lx, 0.4, *lz), Vec3::X),
+        ));
+        // Soft warm ceiling bounce so rafters & upper Bukhanka curves catch natural shop light.
+        commands.spawn((
+            Name::new(format!("Garage_BounceLight_{idx}")),
+            ShopLampLight { base_intensity: *bounce_lm },
+            PointLight {
+                color: Color::srgb(1.0, 0.88, 0.68),
+                intensity: *bounce_lm,
+                range: 10.5,
+                radius: 0.25,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(*lx, 3.55, *lz),
+        ));
+    }
+
+    // 8b. 4 side-wall twin-tube T8 fluorescent shop fixtures illuminating Bukhanka sides, arches & tires!
+    for (idx, (wx, wz, yaw, nx)) in [
+        (-4.84_f32, -1.75_f32, -std::f32::consts::FRAC_PI_2,  1.0_f32),
+        (-4.84_f32,  1.75_f32, -std::f32::consts::FRAC_PI_2,  1.0_f32),
+        ( 4.84_f32, -1.75_f32,  std::f32::consts::FRAC_PI_2, -1.0_f32),
+        ( 4.84_f32,  1.75_f32,  std::f32::consts::FRAC_PI_2, -1.0_f32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        commands.spawn((
+            Name::new(format!("Garage_WallT8_{idx}")),
+            WorkshopLampModel { is_tube: true, is_halogen: false },
+            WorldAssetRoot(t8_scene.clone()),
+            Transform::from_xyz(*wx, 2.38, *wz).with_rotation(Quat::from_rotation_y(*yaw)),
+        ));
+        commands.spawn((
+            Name::new(format!("Garage_WallT8Light_{idx}")),
+            ShopLampLight { base_intensity: 240_000.0 },
+            PointLight {
+                color: Color::srgb(0.86, 0.94, 1.0),
+                intensity: 240_000.0,
+                range: 14.0,
+                radius: 0.36,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(*wx + nx * 0.28, 2.34, *wz),
+        ));
+    }
+
+    // 8c. 4 recessed Soviet oval bulkhead cage lamps inside the inspection pit illuminating the underbody!
+    for (idx, (px, pz, yaw, nx)) in [
+        (-0.55_f32, -1.35_f32, -std::f32::consts::FRAC_PI_2,  1.0_f32),
+        ( 0.55_f32, -1.35_f32,  std::f32::consts::FRAC_PI_2, -1.0_f32),
+        (-0.55_f32,  1.15_f32, -std::f32::consts::FRAC_PI_2,  1.0_f32),
+        ( 0.55_f32,  1.15_f32,  std::f32::consts::FRAC_PI_2, -1.0_f32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        commands.spawn((
+            Name::new(format!("Pit_BulkheadLamp_{idx}")),
+            WorkshopLampModel { is_tube: false, is_halogen: false },
+            WorldAssetRoot(pit_scene.clone()),
+            Transform::from_xyz(*px, -0.82, *pz).with_rotation(Quat::from_rotation_y(*yaw)),
+        ));
+        commands.spawn((
+            Name::new(format!("Pit_BulkheadLight_{idx}")),
+            ShopLampLight { base_intensity: 175_000.0 },
+            PointLight {
+                color: Color::srgb(1.0, 0.82, 0.52),
+                intensity: 175_000.0,
+                range: 9.0,
+                radius: 0.14,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(*px + nx * 0.24, -0.68, *pz),
+        ));
+    }
+
+    // 8d. 2 standing twin-head yellow halogen tripod work floodlights aimed directly at the Bukhanka body & arches!
+    for (idx, (tx, tz, aim_target, cast_shadow)) in [
+        (-4.05_f32,  1.95_f32, Vec3::new(-0.2, 1.05, 0.85), true),
+        ( 2.85_f32, -1.55_f32, Vec3::new(0.3, 1.05, -0.35), false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = Vec3::new(aim_target.x - *tx, 0.0, aim_target.z - *tz).normalize_or(Vec3::Z);
+        let yaw = dir.x.atan2(dir.z); // lamp front faces local +Z after export_yup!
+        let spot_origin = Vec3::new(*tx + dir.x * 0.14, 1.56, *tz + dir.z * 0.14);
+        commands.spawn((
+            Name::new(format!("Garage_TripodHalogen_{idx}")),
+            WorkshopLampModel { is_tube: false, is_halogen: true },
+            WorldAssetRoot(tripod_scene.clone()),
+            RigidBody::Static,
+            Collider::cylinder(0.42, 1.52),
+            Transform::from_xyz(*tx, 0.0, *tz).with_rotation(Quat::from_rotation_y(yaw)),
+        ));
+        commands.spawn((
+            Name::new(format!("Garage_TripodSpot_{idx}")),
+            ShopLampLight { base_intensity: 540_000.0 },
+            SpotLight {
+                color: Color::srgb(1.0, 0.92, 0.72),
+                intensity: 540_000.0,
+                range: 18.0,
+                radius: 0.18,
+                inner_angle: 0.48,
+                outer_angle: 1.08,
+                shadow_maps_enabled: *cast_shadow,
+                shadow_depth_bias: 0.025,
+                shadow_normal_bias: 1.2,
+                ..default()
+            },
+            VolumetricLight,
+            Transform::from_translation(spot_origin).looking_at(*aim_target, Vec3::Y),
+        ));
+    }
+
+    // 9. Wooden workbench along rear-left wall (top surface Y = 0.90 m) + steel legs + pegboard.
+    commands.spawn((
+        Name::new("Garage_WorkbenchTop"),
+        Mesh3d(meshes.add(Cuboid::new(3.2, 0.08, 0.88))),
+        MeshMaterial3d(wood_mat.clone()),
+        RigidBody::Static,
+        Collider::cuboid(3.2, 0.08, 0.88),
+        Transform::from_xyz(-3.0, 0.86, -4.52),
+    ));
+    for lx in [-4.48_f32, -1.52_f32] {
+        commands.spawn((
+            Name::new("Garage_WorkbenchLeg"),
+            Mesh3d(meshes.add(Cuboid::new(0.08, 0.82, 0.78))),
+            MeshMaterial3d(steel_dark_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(0.08, 0.82, 0.78),
+            Transform::from_xyz(lx, 0.41, -4.52),
+        ));
+    }
+    commands.spawn((
+        Name::new("Garage_WorkbenchShelf"),
+        Mesh3d(meshes.add(Cuboid::new(3.0, 0.04, 0.74))),
+        MeshMaterial3d(wood_mat.clone()),
+        RigidBody::Static,
+        Collider::cuboid(3.0, 0.04, 0.74),
+        Transform::from_xyz(-3.0, 0.24, -4.52),
+    ));
+
+    // 10. Steel parts shelves on right wall.
+    for sy in [0.45_f32, 1.05, 1.65, 2.25] {
+        commands.spawn((
+            Name::new("Garage_PartsShelf"),
+            Mesh3d(meshes.add(Cuboid::new(0.68, 0.04, 3.8))),
+            MeshMaterial3d(steel_dark_mat.clone()),
+            RigidBody::Static,
+            Collider::cuboid(0.68, 0.04, 3.8),
+            Transform::from_xyz(4.42, sy, -1.0),
+        ));
+    }
+    for sz in [-2.85_f32, -1.0, 0.85] {
+        for sx in [4.10_f32, 4.74] {
+            commands.spawn((
+                Name::new("Garage_ShelfPost"),
+                Mesh3d(meshes.add(Cuboid::new(0.05, 2.40, 0.05))),
+                MeshMaterial3d(steel_dark_mat.clone()),
+                Transform::from_xyz(sx, 1.20, sz),
+            ));
+        }
+    }
+
+    // 11. Oil drums & hangable WorkLamp hooks (in pit, beside engine, above workbench).
+    for (idx, pos) in [Vec3::new(3.95, 0.44, -4.35), Vec3::new(4.25, 0.44, -3.55)].iter().enumerate() {
+        commands.spawn((
+            Name::new(format!("Garage_OilDrum_{idx}")),
+            Mesh3d(meshes.add(Cylinder::new(0.29, 0.88))),
+            MeshMaterial3d(drum_red_mat.clone()),
+            RigidBody::Static,
+            Collider::cylinder(0.29, 0.88),
+            Transform::from_translation(*pos),
+        ));
+    }
+    for (label, pos) in [
+        ("Pit Hook (Underbody)", Vec3::new(-0.46, -0.52, -0.15)),
+        ("Workbench Lamp Hook", Vec3::new(-1.55, 1.85, -4.52)),
+        ("Front Bay Lamp Hook", Vec3::new(1.35, 1.95, 1.25)),
+    ] {
+        commands.spawn((
+            Name::new(label),
+            WorkLampHook {
+                label,
+                occupied: None,
+            },
+            Mesh3d(meshes.add(Torus::new(0.012, 0.04))),
+            MeshMaterial3d(pit_curb_mat.clone()),
+            RigidBody::Static,
+            Sensor,
+            Collider::sphere(0.10),
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+        ));
+    }
+
+    // 12. Wooden perimeter fence & Soviet pine trees around the yard & off-road track.
+    let post_mesh = meshes.add(Cuboid::new(0.16, 1.4, 0.16));
+    let rail_mesh = meshes.add(Cuboid::new(0.08, 0.10, 4.0));
+    for side in [-1.0_f32, 1.0_f32] {
+        let fx = side * 22.0;
+        for step in -2..=6 {
+            let fz = step as f32 * 4.0;
+            let fy = terrain_height_at(fx, fz);
+            commands.spawn((
+                Mesh3d(post_mesh.clone()),
+                MeshMaterial3d(wood_mat.clone()),
+                Transform::from_xyz(fx, fy + 0.70, fz),
+            ));
+            if step < 6 {
+                let ny = terrain_height_at(fx, fz + 2.0);
+                commands.spawn((
+                    Mesh3d(rail_mesh.clone()),
+                    MeshMaterial3d(wood_mat.clone()),
+                    Transform::from_xyz(fx, ny + 1.05, fz + 2.0),
+                ));
+                commands.spawn((
+                    Mesh3d(rail_mesh.clone()),
+                    MeshMaterial3d(wood_mat.clone()),
+                    Transform::from_xyz(fx, ny + 0.55, fz + 2.0),
+                ));
+            }
+        }
+    }
+
+    let trunk_mesh = meshes.add(Cylinder::new(0.24, 5.2));
+    let cone1 = meshes.add(Cone::new(2.1, 3.6));
+    let cone2 = meshes.add(Cone::new(1.6, 3.2));
+    let cone3 = meshes.add(Cone::new(1.05, 2.5));
+    let pine_spots: &[(f32, f32, f32)] = &[
+        (-13.5, 8.0, 1.05),
+        (-16.0, 18.0, 1.18),
+        (-11.0, 29.0, 0.96),
+        (-22.0, 42.0, 1.25),
+        (13.0, 9.5, 0.92),
+        (16.5, 21.0, 1.12),
+        (18.0, 35.0, 1.30),
+        (14.0, 52.0, 1.08),
+        (-9.0, -14.0, 1.15),
+        (2.0, -18.5, 1.22),
+        (14.0, -13.0, 0.98),
+        (-18.5, -6.0, 1.04),
+        (23.5, 5.0, 1.20),
+        (-6.0, 62.0, 1.35),
+        (9.5, 68.0, 1.18),
+        (26.0, 26.0, 1.10),
+        (-27.0, 25.0, 1.24),
+        (28.0, 48.0, 1.14),
+    ];
+    for &(px, pz, sc) in pine_spots {
+        let py = terrain_height_at(px, pz);
+        commands
+            .spawn((
+                Name::new("Yard_PineTree"),
+                Transform::from_xyz(px, py, pz).with_scale(Vec3::splat(sc)),
+                Visibility::Visible,
+            ))
+            .with_children(|t| {
+                t.spawn((
+                    Mesh3d(trunk_mesh.clone()),
+                    MeshMaterial3d(trunk_mat.clone()),
+                    RigidBody::Static,
+                    Collider::cylinder(0.24, 5.2),
+                    Transform::from_xyz(0.0, 2.6, 0.0),
+                ));
+                t.spawn((
+                    Mesh3d(cone1.clone()),
+                    MeshMaterial3d(pine_mat.clone()),
+                    Transform::from_xyz(0.0, 3.8, 0.0),
+                ));
+                t.spawn((
+                    Mesh3d(cone2.clone()),
+                    MeshMaterial3d(pine_mat.clone()),
+                    Transform::from_xyz(0.0, 5.5, 0.0),
+                ));
+                t.spawn((
+                    Mesh3d(cone3.clone()),
+                    MeshMaterial3d(pine_mat.clone()),
+                    Transform::from_xyz(0.0, 7.0, 0.0),
+                ));
+            });
+    }
+}
+
+fn animate_garage_gates(
+    time: Res<Time>,
+    mut gates: Query<(&mut GarageGate, &mut Transform)>,
+) {
+    let dt = time.delta_secs();
+    for (mut g, mut tf) in &mut gates {
+        let target = if g.is_open { 1.0 } else { 0.0 };
+        if (g.progress - target).abs() > 0.002 {
+            g.progress = (g.progress + (target - g.progress) * (dt * 3.8).min(1.0)).clamp(0.0, 1.0);
+            tf.rotation = g.closed_rot * Quat::from_rotation_y(g.open_angle * g.progress);
+        }
+    }
+}
+
+fn on_workshop_lamp_ready(
+    ready: On<WorldInstanceReady>,
+    mut commands: Commands,
+    lamps: Query<&WorkshopLampModel>,
+    children_q: Query<&Children>,
+    mesh_q: Query<(&Mesh3d, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    mats: Res<Assets<StandardMaterial>>,
+) {
+    let Ok(lamp) = lamps.get(ready.entity) else {
+        return;
+    };
+    let mut stack = vec![ready.entity];
+    while let Some(ent) = stack.pop() {
+        if let Ok((_m, mat_opt)) = mesh_q.get(ent) {
+            // Prevent lamp shade/cage/bezel/glass from shadowing its own light emitter!
+            commands.entity(ent).insert(NotShadowCaster);
+            if let Some(mh) = mat_opt
+                && let Some(mat) = mats.get(&mh.0)
+                && (mat.emissive.red + mat.emissive.green + mat.emissive.blue) > 0.2
+            {
+                let base_emissive = if lamp.is_halogen {
+                    LinearRgba::new(16.0, 12.5, 6.2, 1.0)
+                } else if lamp.is_tube {
+                    LinearRgba::new(7.5, 9.8, 12.0, 1.0)
+                } else {
+                    LinearRgba::new(12.0, 8.8, 4.6, 1.0)
+                };
+                commands
+                    .entity(ent)
+                    .insert((ShopLampBulb, LampEmissiveSurface { base_emissive }));
+            }
+        }
+        if let Ok(ch) = children_q.get(ent) {
+            stack.extend(ch.iter());
+        }
+    }
+}
+
+fn sync_shop_lights(
+    state: Res<GarageLightsState>,
+    mut spots: Query<(&ShopLampLight, &mut SpotLight), Without<PointLight>>,
+    mut points: Query<(&ShopLampLight, &mut PointLight), Without<SpotLight>>,
+    bulbs: Query<(&MeshMaterial3d<StandardMaterial>, &LampEmissiveSurface), With<ShopLampBulb>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    if !state.is_changed() {
+        return;
+    }
+    for (cfg, mut spot) in &mut spots {
+        spot.intensity = if state.on { cfg.base_intensity } else { 0.0 };
+    }
+    for (cfg, mut pt) in &mut points {
+        pt.intensity = if state.on { cfg.base_intensity } else { 0.0 };
+    }
+    for (h, em) in &bulbs {
+        if let Some(mut mat) = mats.get_mut(&h.0) {
+            mat.emissive = if state.on {
+                em.base_emissive
+            } else {
+                LinearRgba::BLACK
+            };
+        }
+    }
+}

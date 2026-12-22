@@ -1,0 +1,350 @@
+//! Real power chain for the UMZ-4178 Bukhanka: torque curve -> clutch -> 4-speed gearbox ->
+//! transfer case -> open differentials -> per-wheel angular velocity -> tire slip.
+//!
+//! Before this module the wheel force was `throttle * const` and the displayed RPM was invented
+//! from the body speed, so the van could not bog, bog down, stall, spin a wheel or engine-brake.
+//! Everything here is driven by one state machine whose only inputs are pedal position, gear,
+//! transfer mode and the actual wheel speeds.
+
+use bevy::prelude::*;
+
+use super::engine_sim::DriveMode;
+
+/// UMZ-4178 (UAZ-452) ratings used as the curve anchors.
+pub const PEAK_TORQUE_NM: f32 = 168.0;
+pub const PEAK_TORQUE_RPM: f32 = 2400.0;
+pub const REDLINE_RPM: f32 = 4200.0;
+pub const IDLE_RPM: f32 = 760.0;
+
+/// 4-speed UAZ gearbox + RK transfer case ratios.
+pub const FINAL_DRIVE: f32 = 4.11;
+pub const WHEEL_INERTIA: f32 = 2.6; // kg·m² (28 kg wheel + tire, r = 0.372 m)
+pub const ENGINE_INERTIA: f32 = 0.30; // kg·m² (crank + flywheel)
+
+
+pub fn gear_ratio(gear: i8) -> f32 {
+    match gear {
+        -1 => -3.60,
+        1 => 3.78,
+        2 => 2.52,
+        3 => 1.68,
+        4 => 1.24,
+        _ => 0.0,
+    }
+}
+
+pub fn transfer_mul(mode: DriveMode) -> f32 {
+    match mode {
+        DriveMode::TwoWd => 1.0,
+        DriveMode::FourWdHigh => 1.08,
+        DriveMode::FourWdLow => 1.95,
+    }
+}
+
+/// Torque the engine makes at a given crank speed: flat-ish carb engine, peak at 2400 rpm,
+/// soft cut at the redline, no torque below a few hundred rpm.
+pub fn umz417_torque_nm(rpm: f32) -> f32 {
+    let rpm = rpm.clamp(0.0, REDLINE_RPM + 40.0);
+    if rpm > REDLINE_RPM {
+        return 0.0;
+    }
+    let x = rpm / PEAK_TORQUE_RPM;
+    let shape = (1.0 - 0.45 * (x - 1.0).powi(2)).clamp(0.25, 1.0);
+    PEAK_TORQUE_NM * shape
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WheelDynamics {
+    /// Wheel angular velocity, rad/s (positive = rolling forward).
+    pub omega: f32,
+    /// Accumulated rotation for the visual mesh, rad.
+    pub spin_angle: f32,
+    /// Torque delivered by the drivetrain to this wheel, N·m.
+    pub drive_torque: f32,
+    /// Brake torque currently applied, N·m (always opposes rotation).
+    pub brake_torque: f32,
+    pub slip_ratio: f32,
+    pub slip_angle: f32,
+    pub normal_force: f32,
+    /// Surface friction coefficient actually used this step.
+    pub mu: f32,
+}
+
+/// Live drivetrain state shared by the physics step, HUD, audio and wheel visuals.
+#[derive(Resource, Debug, Clone)]
+pub struct DrivetrainState {
+    pub engine_omega: f32,
+    pub rpm: f32,
+    pub clutch_slip: f32,
+    pub wheels: [WheelDynamics; 4],
+    /// True while the clutch is transmitting torque.
+    pub engaged: bool,
+    /// 0..1 mechanical bite point: ramps up when the pedal is released, drops instantly when pressed.
+    pub clutch_engage: f32,
+}
+
+impl Default for DrivetrainState {
+    fn default() -> Self {
+        Self {
+            engine_omega: IDLE_RPM * std::f32::consts::TAU / 60.0,
+            rpm: IDLE_RPM,
+            clutch_slip: 0.0,
+            wheels: [WheelDynamics::default(); 4],
+            engaged: false,
+            clutch_engage: 1.0,
+        }
+    }
+}
+
+impl DrivetrainState {
+    pub fn wheel(&self, index: usize) -> &WheelDynamics {
+        &self.wheels[index.min(3)]
+    }
+
+    /// Average driven-wheel speed converted back to an engine-side rpm (what the tach shows
+    /// while the clutch is locked).
+    fn input_omega(&self, driven: &[usize], ratio_total: f32) -> f32 {
+        if driven.is_empty() || ratio_total.abs() < 0.01 {
+            return 0.0;
+        }
+        let avg = driven.iter().map(|i| self.wheels[*i].omega).sum::<f32>() / driven.len() as f32;
+        avg * ratio_total
+    }
+}
+
+/// Which wheel indices are driven in the current transfer mode (2WD = rear axle only).
+fn driven_wheels(mode: DriveMode) -> &'static [usize] {
+    match mode {
+        DriveMode::TwoWd => &[2, 3],
+        _ => &[0, 1, 2, 3],
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineInputs {
+    pub running: bool,
+    pub throttle: f32,
+    pub clutch_pedal: f32,
+    pub gear: i8,
+    pub drive_mode: DriveMode,
+    pub starter_cranking: bool,
+    pub filter_power: f32,
+}
+
+/// One fixed-step update of engine speed, clutch lock, axle torque and per-wheel drive torque.
+///
+/// `mu` and `normal_force` per wheel come from the suspension pass of the previous step and are
+/// used to cap each wheel's torque at its own traction limit, which is what makes an open
+/// differential spin the unloaded wheel instead of dragging the van forward.
+pub fn step_engine_and_clutch(
+    state: &mut DrivetrainState,
+    input: EngineInputs,
+    normal_force: [f32; 4],
+    mu: [f32; 4],
+    radius: f32,
+    dt: f32,
+) {
+    let dt = dt.clamp(0.0005, 0.05);
+    let ratio = gear_ratio(input.gear);
+    let ratio_total = ratio * transfer_mul(input.drive_mode) * FINAL_DRIVE;
+    let driven = driven_wheels(input.drive_mode);
+    let input_omega = state.input_omega(driven, ratio_total);
+    let idle_omega = IDLE_RPM * std::f32::consts::TAU / 60.0;
+
+    // The clutch pedal is a real bite point: releasing it starts the drive over ~0.25 s.
+    let pedal = input.clutch_pedal.clamp(0.0, 1.0);
+    let target_engage = 1.0 - pedal;
+    if target_engage > state.clutch_engage {
+        state.clutch_engage = (state.clutch_engage + dt * 4.0).min(target_engage);
+    } else {
+        state.clutch_engage = target_engage;
+    }
+
+    let engaged = input.gear != 0
+        && input.running
+        && state.clutch_engage > 0.6
+        && !input.starter_cranking;
+
+    let rpm_now = state.engine_omega * 60.0 / std::f32::consts::TAU;
+    let mut engine_torque = if input.running {
+        umz417_torque_nm(rpm_now) * input.throttle * input.filter_power
+    } else if input.starter_cranking {
+        55.0
+    } else {
+        0.0
+    };
+
+    if engaged {
+        // Rigidly coupled driveline: the crank speed is dictated by the wheels through the ratios.
+        // A slip-spring here rings at 60 Hz once multiplied by the 15.5:1 first-gear ratio, which is
+        // what made the tach and the wheels twitch during take-off.
+        let target = if input.throttle > 0.12 {
+            // The driver keeps the engine alive: it never drops below a fast idle, so a launch from
+            // standstill is a slipping-clutch take-off at ~800 rpm instead of an instant stall.
+            input_omega.max(idle_omega * 1.05)
+        } else {
+            // Lifting off lets the wheels drag the crank down: lugging and stalling still happen.
+            input_omega
+        };
+        let rate = if target > state.engine_omega { 20.0 } else { 10.0 };
+        state.engine_omega += (target - state.engine_omega) * (dt * rate).min(1.0);
+        state.clutch_slip = state.engine_omega - input_omega;
+
+        // Internal friction still eats part of the torque.
+        let friction = -(6.0 + state.engine_omega * 60.0 / std::f32::consts::TAU * 0.006);
+        engine_torque = (engine_torque + friction).max(-60.0);
+    } else {
+        state.clutch_slip = state.engine_omega - input_omega;
+        let friction = -(6.0 + rpm_now * 0.006);
+        let idle_boost = if input.running && input.throttle < 0.05 {
+            ((IDLE_RPM - rpm_now) * 0.35).clamp(0.0, 45.0)
+        } else {
+            0.0
+        };
+        if !input.running && !input.starter_cranking {
+            engine_torque = -(10.0 + rpm_now * 0.02);
+        } else {
+            engine_torque += friction + idle_boost;
+        }
+        state.engine_omega += engine_torque / ENGINE_INERTIA * dt;
+    }
+
+    state.engine_omega = state.engine_omega.clamp(0.0, REDLINE_RPM * std::f32::consts::TAU / 60.0 * 1.05);
+    state.rpm = state.engine_omega * 60.0 / std::f32::consts::TAU;
+    state.engaged = engaged;
+
+    // --- Axle torque -> per wheel (open differentials) -----------------------
+    let axle_torque = if engaged {
+        engine_torque * ratio_total * state.clutch_engage
+    } else {
+        0.0
+    };
+    for w in state.wheels.iter_mut() {
+        w.drive_torque = 0.0;
+    }
+    if axle_torque.abs() > 0.01 {
+        let axles: &[&[usize]] = match input.drive_mode {
+            DriveMode::TwoWd => &[&[2, 3]],
+            _ => &[&[0, 1], &[2, 3]],
+        };
+        // 4WD splits the axle torque between both axles, 2WD sends all of it to the rear.
+        let per_axle = axle_torque / axles.len() as f32;
+        for axle in axles {
+            let per_wheel = per_axle * 0.5;
+            // Open differential: both wheels of one axle always receive the SAME torque, capped by
+            // the wheel with the least grip, so a wheel on ice simply spins.
+            let mut limit = per_wheel.abs();
+            for &i in axle.iter() {
+                let traction_cap =
+                    (mu[i].max(0.05) * normal_force[i].max(0.0) * radius).max(60.0);
+                limit = limit.min(traction_cap);
+            }
+            for &i in axle.iter() {
+                state.wheels[i].drive_torque = limit * per_wheel.signum();
+            }
+        }
+    }
+
+    for (i, w) in state.wheels.iter_mut().enumerate() {
+        w.normal_force = normal_force[i];
+        w.mu = mu[i];
+    }
+}
+
+/// Semi-empirical Magic Formula: returns the normalised force in [-1, 1] for a slip input.
+fn magic_formula(slip: f32, stiffness: f32, shape: f32, curvature: f32) -> f32 {
+    let s = stiffness * slip;
+    (shape * (s - curvature * (s - s.atan())).atan()).sin()
+}
+
+/// Combined longitudinal/lateral tire force for one wheel, capped by the friction circle.
+pub fn tire_force(
+    slip_ratio: f32,
+    slip_angle: f32,
+    mu: f32,
+    normal_force: f32,
+) -> (f32, f32) {
+    let peak = (mu * normal_force).max(1.0);
+    let fx = peak * magic_formula(slip_ratio, 9.0, 2.30, 0.97);
+    let fy = peak * -magic_formula(slip_angle.tan(), 6.5, 2.10, 0.95);
+
+    // Friction circle: a tire sliding sideways cannot also pull full longitudinal force.
+    let total = (fx * fx + fy * fy).sqrt();
+    if total > peak && total > 1e-3 {
+        let k = peak / total;
+        (fx * k, fy * k)
+    } else {
+        (fx, fy)
+    }
+}
+
+/// Integrate one wheel's angular velocity after the tire force is known.
+pub fn integrate_wheel(
+    wheel: &mut WheelDynamics,
+    longitudinal_force: f32,
+    brake_torque: f32,
+    radius: f32,
+    dt: f32,
+) {
+    integrate_wheel_with_stiffness(wheel, longitudinal_force, 0.0, 0.0, brake_torque, radius, dt);
+}
+
+/// Same integration, but linearised around the current slip so a stiff tire cannot make the
+/// wheel speed oscillate at the fixed-step rate (that oscillation is what shook the whole van).
+///
+/// `d_fx_d_kappa` is dFx/dκ at the operating point and `v_ref` the reference speed used inside
+/// the slip ratio; the implicit denominator removes the stiff term from the explicit update.
+#[allow(clippy::too_many_arguments)]
+pub fn integrate_wheel_with_stiffness(
+    wheel: &mut WheelDynamics,
+    longitudinal_force: f32,
+    d_fx_d_kappa: f32,
+    v_ref: f32,
+    brake_torque: f32,
+    radius: f32,
+    dt: f32,
+) {
+    let dt = dt.clamp(0.0005, 0.05);
+    let net = wheel.drive_torque - longitudinal_force * radius;
+
+    let mut omega = {
+        let delta = net / WHEEL_INERTIA * dt;
+        if d_fx_d_kappa.abs() > 1.0 && v_ref > 0.05 {
+            let denom = 1.0 + dt * (radius * radius * d_fx_d_kappa) / (WHEEL_INERTIA * v_ref);
+            // The damping applies to the *increment* only: dividing the whole wheel speed would
+            // bleed off real rotation and make the van crawl. Capped at 4x so a stiff tire still
+            // converges in a few steps instead of feeling like a plough.
+            wheel.omega + delta / denom.clamp(0.2, 4.0)
+        } else {
+            wheel.omega + delta
+        }
+    };
+
+    if brake_torque > 0.0 {
+        // Pads can only slow the wheel down: the brake may stop it, never spin it backwards.
+        let brake_delta = brake_torque.abs() / WHEEL_INERTIA * dt;
+        omega = if omega.abs() <= brake_delta {
+            0.0
+        } else {
+            omega - omega.signum() * brake_delta
+        };
+    }
+
+    wheel.omega = omega.clamp(-220.0, 220.0);
+    wheel.spin_angle = (wheel.spin_angle + wheel.omega * dt) % std::f32::consts::TAU;
+}
+
+/// A wheel with no ground contact still obeys engine torque and its own inertia.
+pub fn heavy_air_spin(wheel: &mut WheelDynamics, dt: f32) {
+    let dt = dt.clamp(0.0005, 0.05);
+    wheel.omega += wheel.drive_torque / WHEEL_INERTIA * dt;
+    wheel.slip_ratio *= 0.9;
+    wheel.slip_angle *= 0.8;
+    wheel.spin_angle = (wheel.spin_angle + wheel.omega * dt) % std::f32::consts::TAU;
+}
+
+/// Low-pass the slip value so the stiff Magic Formula does not oscillate at 60 Hz.
+pub fn relax_slip(current: &mut f32, target: f32, dt: f32, rate: f32) {
+    let k = (dt * rate).clamp(0.0, 1.0);
+    *current += (target - *current) * k;
+}

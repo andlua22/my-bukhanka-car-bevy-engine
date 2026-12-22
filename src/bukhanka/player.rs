@@ -1,0 +1,1188 @@
+use avian3d::prelude::*;
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::camera::Hdr;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::light::VolumetricFog;
+use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceTransmission};
+use bevy::post_process::bloom::Bloom;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions, PrimaryWindow, WindowFocused};
+use bevy_atmos::AtmosCamera;
+use bevy_tnua::builtins::{
+    TnuaBuiltinJump, TnuaBuiltinJumpConfig, TnuaBuiltinWalk, TnuaBuiltinWalkConfig,
+};
+use bevy_tnua::prelude::*;
+use bevy_tnua_avian3d::prelude::*;
+
+use super::assets::{
+    BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, WiringConnector,
+};
+use super::cab_controls::CabControl;
+use super::engine_sim::EngineSimState;
+use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
+use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
+use super::gearbox_sim::{PartAssemblySocket, PartCondition};
+use super::inventory::{
+    HandsState, InteractKind, InteractionTarget, PhysicalItem, SimLayer, StorageContainer,
+    WorkshopKind,
+};
+
+#[derive(TnuaScheme)]
+#[scheme(basis = TnuaBuiltinWalk)]
+pub enum PlayerControlScheme {
+    Jump(TnuaBuiltinJump),
+}
+
+#[derive(Component)]
+pub struct FirstPersonPlayer {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub crouching: bool,
+    pub bob_phase: f32,
+}
+
+#[derive(Component)]
+pub struct PlayerCamera;
+
+/// Live pointer lock, tab menu & FOV settings state.
+#[derive(Resource)]
+pub struct LookCaptureState {
+    pub captured: bool,
+    pub menu_open: bool,
+    pub base_fov_deg: f32,
+}
+
+impl Default for LookCaptureState {
+    fn default() -> Self {
+        Self {
+            captured: true,
+            menu_open: false,
+            base_fov_deg: 72.0,
+        }
+    }
+}
+
+pub struct FirstPersonPlayerPlugin;
+
+impl Plugin for FirstPersonPlayerPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            TnuaControllerPlugin::<PlayerControlScheme>::new(FixedUpdate),
+            TnuaAvian3dPlugin::new(FixedUpdate),
+        ))
+        .init_resource::<LookCaptureState>()
+        .add_systems(Startup, spawn_first_person_player)
+        .add_systems(
+            Update,
+            (
+                manage_cursor_capture,
+                update_player_controls.in_set(TnuaUserControlsSystems),
+                update_interaction_raycast,
+            ),
+        )
+        // Run AFTER avian3d PhysicsSystems::Writeback and BEFORE Transform propagation
+        // so camera yaw/pitch/seat NEVER fight physics body writeback!
+        .add_systems(
+            PostUpdate,
+            update_mouse_look_and_cab_cam
+                .after(PhysicsSystems::Writeback)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
+    }
+}
+
+fn spawn_first_person_player(
+    mut commands: Commands,
+    mut configs: ResMut<Assets<PlayerControlSchemeConfig>>,
+) {
+    let config = configs.add(PlayerControlSchemeConfig {
+        basis: TnuaBuiltinWalkConfig {
+            speed: 4.3,
+            float_height: 0.96,
+            ..default()
+        },
+        jump: TnuaBuiltinJumpConfig {
+            height: 0.85,
+            ..default()
+        },
+    });
+
+    // Spawn facing the front-left 3/4 of the UAZ-452 Bukhanka inside the garage bay.
+    let spawn_pos = Vec3::new(-2.85, 1.05, 3.15);
+    let target = Vec3::new(0.0, 1.10, 0.0);
+    let dir = (target - spawn_pos).normalize();
+    let yaw = (-dir.x).atan2(-dir.z);
+    let pitch = dir.y.asin();
+
+    commands
+        .spawn((
+            Name::new("FirstPersonPlayer"),
+            FirstPersonPlayer {
+                yaw,
+                pitch,
+                crouching: false,
+                bob_phase: 0.0,
+            },
+            // Keep physics body rotation strictly IDENTITY so Avian3d Writeback NEVER snaps camera yaw back!
+            Transform::from_translation(spawn_pos),
+            Visibility::Visible,
+            RigidBody::Dynamic,
+            GravityScale(1.0),
+            LockedAxes::ROTATION_LOCKED,
+            Collider::capsule(0.30, 0.85),
+            // Collide ONLY with World & Vehicle so items/tools/wrenches can NEVER launch or trip the player!
+            CollisionLayers::new(SimLayer::Player, [SimLayer::World, SimLayer::Vehicle]),
+            TnuaAvian3dSensorShape(Collider::cylinder(0.26, 0.0)),
+            TnuaController::<PlayerControlScheme>::default(),
+            TnuaConfig::<PlayerControlScheme>(config),
+        ))
+        .with_children(|parent| {
+            // Camera driven by bevy_atmos (`AtmosCamera`) + SSAO + TAA + VolumetricFog + Bloom + AgX.
+            parent.spawn((
+                Name::new("PlayerCamera3d"),
+                PlayerCamera,
+                AtmosCamera,
+                Camera3d::default(),
+                Projection::Perspective(PerspectiveProjection {
+                    fov: 72.0_f32.to_radians(),
+                    near: 0.03,
+                    ..default()
+                }),
+                Hdr,
+                Msaa::Off,
+                ContactShadows::default(),
+                ScreenSpaceTransmission::default(),
+                ScreenSpaceAmbientOcclusion::default(),
+                TemporalAntiAliasing::default(),
+                VolumetricFog {
+                    ambient_color: Color::srgb(0.76, 0.82, 0.90),
+                    ambient_intensity: 0.05,
+                    jitter: 0.5,
+                    step_count: 28,
+                },
+                Bloom {
+                    intensity: 0.14,
+                    ..Bloom::NATURAL
+                },
+                Tonemapping::AgX,
+                Transform::from_xyz(0.0, 0.68, 0.0)
+                    .with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0)),
+            ));
+        });
+}
+
+fn manage_cursor_capture(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut focus_ev: MessageReader<WindowFocused>,
+    mut capture: ResMut<LookCaptureState>,
+    mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    // Release pointer gracefully on focus loss so window manager never traps cursor.
+    for ev in focus_ev.read() {
+        if !ev.focused {
+            capture.captured = false;
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) {
+        capture.menu_open = !capture.menu_open;
+        capture.captured = !capture.menu_open;
+    } else if mouse.just_pressed(MouseButton::Left)
+        && !capture.captured
+        && !capture.menu_open
+        && !bevy_atmos::editor::open()
+    {
+        capture.captured = true;
+    }
+
+    let want_capture = capture.captured && !capture.menu_open && !bevy_atmos::editor::open();
+    let want_grab = if want_capture {
+        CursorGrabMode::Locked
+    } else {
+        CursorGrabMode::None
+    };
+    let want_visible = !want_capture;
+    // CRITICAL (Wayland): Only write CursorOptions when the value actually CHANGES!
+    // Writing it unconditionally every frame triggers winit set_cursor_grab() 60-144x/sec and breaks pointer lock.
+    if cursor.grab_mode != want_grab {
+        cursor.grab_mode = want_grab;
+    }
+    if cursor.visible != want_visible {
+        cursor.visible = want_visible;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_mouse_look_and_cab_cam(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    capture: Res<LookCaptureState>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut cursor_moved: MessageReader<CursorMoved>,
+    mut prev_cursor_pos: Local<Option<Vec2>>,
+    sim: Res<EngineSimState>,
+    registry: Res<BukhankaRegistry>,
+    gtf_q: Query<&GlobalTransform>,
+    mut player_q: Query<
+        (
+            Entity,
+            &mut FirstPersonPlayer,
+            &mut Transform,
+            &mut Position,
+            &mut LinearVelocity,
+            Option<&mut GravityScale>,
+        ),
+        Without<PlayerCamera>,
+    >,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
+    mut commands: Commands,
+    mut was_driving: Local<bool>,
+    mut prev_veh_yaw: Local<f32>,
+    mut logged_ready: Local<bool>,
+) {
+    let Ok((pe, mut player, mut body_tf, mut phys_pos, mut vel, mut grav_opt)) = player_q.single_mut() else {
+        return;
+    };
+    let Ok((mut cam_tf, mut proj)) = cam_q.single_mut() else {
+        return;
+    };
+    if !*logged_ready {
+        *logged_ready = true;
+        info!("Camera look controller bound cleanly (yaw={:.2}, pitch={:.2}, captured={})", player.yaw, player.pitch, capture.captured);
+    }
+    let dt = time.delta_secs().min(0.05);
+
+    // Gather cursor-moved delta as a Wayland fallback whenever raw MouseMotion is suppressed!
+    let mut cursor_delta = Vec2::ZERO;
+    for ev in cursor_moved.read() {
+        if let Some(prev) = *prev_cursor_pos {
+            cursor_delta += ev.position - prev;
+        }
+        *prev_cursor_pos = Some(ev.position);
+    }
+
+    // Sitting in the cab: the player body becomes kinematic AND its collider is switched off.
+    // A capsule parked inside the cab otherwise shoves the van's hollow shell (kinematic bodies
+    // have infinite mass), which is what tipped the Bukhanka onto one side and shook it.
+    if sim.driving_mode && !*was_driving {
+        commands
+            .entity(pe)
+            .insert((RigidBody::Kinematic, ColliderDisabled));
+    } else if !sim.driving_mode && *was_driving {
+        commands.entity(pe).insert(RigidBody::Dynamic);
+        commands.entity(pe).remove::<ColliderDisabled>();
+    }
+
+    // When entering the cab, immediately face straight forward out the windshield (+Z in Bevy = yaw PI)!
+    if sim.driving_mode && !*was_driving {
+        player.yaw = sim.veh_yaw + std::f32::consts::PI;
+        player.pitch = -0.05;
+        *prev_veh_yaw = sim.veh_yaw;
+        if let Some(ref mut g) = grav_opt { g.0 = 0.0; }
+        vel.0 = Vec3::ZERO;
+    } else if sim.driving_mode {
+        let dyaw = sim.veh_yaw - *prev_veh_yaw;
+        player.yaw += dyaw;
+        *prev_veh_yaw = sim.veh_yaw;
+        if let Some(ref mut g) = grav_opt { g.0 = 0.0; }
+        vel.0 = Vec3::ZERO;
+    } else if *was_driving {
+        // Restore physics gravity & place player gently beside the left driver door (+X) upon exiting!
+        if let Some(ref mut g) = grav_opt { g.0 = 1.0; }
+        vel.0 = Vec3::ZERO;
+        let veh_rot = Quat::from_rotation_y(sim.veh_yaw);
+        let exit_w = sim.veh_pos + veh_rot * Vec3::new(1.75, 1.05, 1.15);
+        body_tf.translation = exit_w;
+        phys_pos.0 = exit_w;
+    }
+    *was_driving = sim.driving_mode;
+
+    // Look delta: raw AccumulatedMouseMotion first, Wayland CursorMoved delta fallback (while captured OR dragging RMB),
+    // plus Arrow keys fallback when on foot!
+    if !capture.menu_open && !bevy_atmos::editor::open() {
+        let mut look_delta = Vec2::ZERO;
+        if capture.captured {
+            if motion.delta != Vec2::ZERO {
+                look_delta = motion.delta;
+            } else if cursor_delta.length_squared() > 0.0 && cursor_delta.length() < 180.0 {
+                look_delta = cursor_delta;
+            }
+        } else if mouse.pressed(MouseButton::Right) && cursor_delta.length() < 180.0 {
+            look_delta = cursor_delta;
+        }
+        if look_delta != Vec2::ZERO {
+            let sens = if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
+            player.yaw -= look_delta.x * sens;
+            player.pitch = (player.pitch - look_delta.y * sens).clamp(-1.42, 1.42);
+        }
+        // Smooth keyboard look fallback when on foot.
+        if !sim.driving_mode {
+            let ks = 1.9 * dt;
+            if keys.pressed(KeyCode::ArrowLeft) {
+                player.yaw += ks;
+            }
+            if keys.pressed(KeyCode::ArrowRight) {
+                player.yaw -= ks;
+            }
+            if keys.pressed(KeyCode::ArrowUp) {
+                player.pitch = (player.pitch + ks * 0.75).clamp(-1.42, 1.42);
+            }
+            if keys.pressed(KeyCode::ArrowDown) {
+                player.pitch = (player.pitch - ks * 0.75).clamp(-1.42, 1.42);
+            }
+        }
+    }
+
+    // Smooth Right-Click FOV zoom for inspecting tiny bolts & oil dipstick!
+    let base_fov = capture.base_fov_deg.clamp(55.0, 95.0);
+    let want_fov = if capture.captured && mouse.pressed(MouseButton::Right) {
+        38.0_f32.to_radians()
+    } else if sim.driving_mode {
+        (base_fov + 4.0).min(98.0).to_radians()
+    } else {
+        base_fov.to_radians()
+    };
+    if let Projection::Perspective(ref mut p) = *proj {
+        p.fov = p.fov.lerp(want_fov, (dt * 12.0).min(1.0));
+    }
+
+    // Apply yaw & pitch directly on PlayerCamera — NEVER mutate RigidBody body_tf.rotation!
+    body_tf.rotation = Quat::IDENTITY;
+    let cam_rot = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
+
+    if sim.driving_mode {
+        let veh_rot = Quat::from_rotation_y(sim.veh_yaw)
+            * Quat::from_euler(EulerRot::XYZ, sim.veh_pitch, 0.0, sim.veh_roll);
+        let seat_world = sim.veh_pos
+            + veh_rot * (sim.driver_cam_pos + Vec3::new(sim.cam_g_sway.x, -0.68, sim.cam_g_sway.y));
+        body_tf.translation = seat_world;
+        phys_pos.0 = seat_world;
+        cam_tf.rotation = cam_rot;
+        cam_tf.translation = Vec3::new(0.0, 0.68, 0.0);
+        return;
+    }
+    let _ = (registry, gtf_q);
+
+    // On-foot head-bob proportional to walk speed + smooth crouch eye height.
+    let horiz_speed = Vec2::new(vel.0.x, vel.0.z).length();
+    if horiz_speed > 0.25 {
+        player.bob_phase += dt * (4.5 + horiz_speed * 2.1);
+    }
+    let bob_y = if horiz_speed > 0.25 {
+        player.bob_phase.sin() * 0.032
+    } else {
+        0.0
+    };
+    let bob_x = if horiz_speed > 0.25 {
+        (player.bob_phase * 0.5).cos() * 0.014
+    } else {
+        0.0
+    };
+
+    cam_tf.rotation = cam_rot;
+
+    let veh_rot_inv = Quat::from_rotation_y(-sim.veh_yaw);
+    let p_local = veh_rot_inv * (phys_pos.0 - sim.veh_pos);
+    let inside_van = p_local.x.abs() < 0.92 && p_local.z.abs() < 2.06 && p_local.y > 0.95 && p_local.y < 2.25;
+    let max_eye = if inside_van {
+        (sim.veh_pos.y + 1.92 - phys_pos.0.y).clamp(0.02, 0.68)
+    } else {
+        0.68
+    };
+    let target_eye = (if player.crouching { 0.08_f32 } else { 0.68_f32 }).min(max_eye) + bob_y;
+    cam_tf.translation.y = cam_tf.translation.y.lerp(target_eye, (dt * 11.0).min(1.0));
+    cam_tf.translation.x = cam_tf.translation.x.lerp(bob_x, (dt * 10.0).min(1.0));
+}
+
+fn update_player_controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    capture: Res<LookCaptureState>,
+    hands: Res<HandsState>,
+    sim: Res<EngineSimState>,
+    mut query: Query<(
+        &mut FirstPersonPlayer,
+        &mut TnuaController<PlayerControlScheme>,
+    )>,
+) {
+    let Ok((mut player, mut controller)) = query.single_mut() else {
+        return;
+    };
+    controller.initiate_action_feeding();
+    if sim.driving_mode || capture.menu_open || bevy_atmos::editor::open() {
+        controller.basis = TnuaBuiltinWalk {
+            desired_motion: Vec3::ZERO,
+            desired_forward: None,
+        };
+        return;
+    }
+
+    player.crouching = keys.pressed(KeyCode::KeyC) || keys.pressed(KeyCode::ControlLeft);
+
+    let mut local_move = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        local_move.z -= 1.0;
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        local_move.z += 1.0;
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        local_move.x -= 1.0;
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        local_move.x += 1.0;
+    }
+
+    // Realistic carry-weight slowdown (carrying a 20L jerrycan or engine block weighs you down!).
+    let weight_penalty = (1.0 - (hands.carried_weight_kg / 55.0) * 0.55).clamp(0.45, 1.0);
+    let speed_mul = if keys.pressed(KeyCode::ShiftLeft) && !player.crouching {
+        1.50
+    } else if player.crouching {
+        0.54
+    } else {
+        1.0
+    } * weight_penalty;
+
+    let rot = Quat::from_rotation_y(player.yaw);
+    let desired_motion = (rot * local_move).normalize_or_zero() * speed_mul;
+
+    controller.basis = TnuaBuiltinWalk {
+        desired_motion,
+        desired_forward: None,
+    };
+
+    if keys.pressed(KeyCode::Space) && !player.crouching {
+        controller.action(PlayerControlScheme::Jump(Default::default()));
+    }
+}
+
+#[derive(SystemParam)]
+struct RaycastWorldQueries<'w, 's> {
+    parts_q: Query<'w, 's, (&'static DetachablePart, Option<&'static PartCondition>)>,
+    tires_q: Query<'w, 's, &'static super::tire_physics::TireState>,
+    bolts_q: Query<'w, 's, &'static BoltSocket>,
+    conns_q: Query<'w, 's, &'static WiringConnector>,
+    items_q: Query<'w, 's, (&'static PhysicalItem, Option<&'static FluidContainer>, Option<&'static StorageContainer>)>,
+    hinges_q: Query<'w, 's, &'static HingePart>,
+    ctrls_q: Query<'w, 's, &'static CabControl>,
+    asm_q: Query<'w, 's, &'static PartAssemblySocket>,
+    gates_q: Query<'w, 's, &'static GarageGate>,
+    switch_q: Query<'w, 's, &'static GarageLightSwitch>,
+    hooks_q: Query<'w, 's, &'static WorkLampHook>,
+    fpts_q: Query<'w, 's, &'static FluidServicePoint>,
+    spills_q: Query<'w, 's, &'static SpillDecal>,
+    door_handles_q: Query<'w, 's, &'static super::socket_behaviour::DoorHandleTarget>,
+    children_q: Query<'w, 's, &'static Children>,
+    sensors_q: Query<'w, 's, (), With<Sensor>>,
+    gtf_q: Query<'w, 's, &'static GlobalTransform>,
+    root_marker_q: Query<'w, 's, (), With<super::assets::BukhankaRoot>>,
+    registry: Res<'w, BukhankaRegistry>,
+}
+
+/// Opaque installed body/mechanical panels that hide everything mounted BEHIND them from the crosshair ray.
+fn is_opaque_panel(name: &str) -> bool {
+    name.contains("Part_Body_Door_")
+        || name.contains("Part_Body_CargoDoor")
+        || name.contains("Part_Body_RearDoor")
+        || name.contains("Part_Body_Bumper")
+        || name.contains("Part_Body_FrontGrille")
+        || name.contains("Part_Body_EngineDoghouse")
+        || name.contains("Part_Body_GloveboxLid")
+        || name.contains("Part_Drive_Gearbox_TopCover")
+        || name.contains("Part_UMZ417_AirFilter_Lid")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_interaction_raycast(
+    spatial_query: SpatialQuery,
+    cam_q: Query<&GlobalTransform, With<PlayerCamera>>,
+    player_q: Query<Entity, With<FirstPersonPlayer>>,
+    parents_q: Query<&ChildOf>,
+    rq: RaycastWorldQueries,
+    fluids: Res<VehicleFluids>,
+    sim: Res<EngineSimState>,
+    hands: Res<HandsState>,
+    jack_preview: Res<super::socket_behaviour::JackPreviewState>,
+    jack: Res<super::inventory::JackState>,
+    socket_hint: Res<super::socket_behaviour::SocketHudHint>,
+    mut target: ResMut<InteractionTarget>,
+) {
+    let Ok(cam_gtf) = cam_q.single() else {
+        return;
+    };
+    // While holding any Jack (2T, 5T, or Trolley) and aiming at the floor/axle, show GREEN/RED placement prompt!
+    if jack_preview.active && !sim.driving_mode {
+        *target = InteractionTarget {
+            entity: None,
+            title: if jack_preview.valid {
+                format!("✓ {}", jack_preview.zone_label)
+            } else {
+                format!("✕ {}", jack_preview.zone_label)
+            },
+            subtitle: jack_preview.reason.clone(),
+            kind: InteractKind::JackPlacement,
+        };
+        return;
+    }
+    let origin = cam_gtf.translation();
+    let dir = Dir3::new(cam_gtf.forward().as_vec3()).unwrap_or(Dir3::NEG_Z);
+    let max_dist = if sim.driving_mode { 2.4 } else { 3.6 };
+
+    let mut excluded = Vec::with_capacity(2);
+    if let Ok(pe) = player_q.single() {
+        excluded.push(pe);
+    }
+    if let Some(held) = hands.main_hand {
+        // Exclude the held part AND all its child collider/socket sensors so they never steal the crosshair ray!
+        let mut stack = vec![held];
+        while let Some(e) = stack.pop() {
+            excluded.push(e);
+            if let Ok(chs) = rq.children_q.get(e) {
+                stack.extend(chs.iter());
+            }
+        }
+    }
+    let filter = SpatialQueryFilter::default().with_excluded_entities(excluded);
+
+    // Collect plenty of hits with solid=true so close-up cameras inside a bolt sensor sphere
+    // and dense engine-bay clusters NEVER silently drop bolts behind Col_* hulls!
+    let mut all_hits = spatial_query.ray_hits(origin, dir, max_dist, 128, true, &filter);
+    all_hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+
+    let holding_part = hands
+        .main_hand
+        .and_then(|e| rq.items_q.get(e).ok())
+        .is_some_and(|(p, _, _)| p.kind == WorkshopKind::VehiclePart);
+    // Re-install sockets are ONLY interactable (and visible) while a part is actually in the hands.
+    all_hits.retain(|h| holding_part || rq.asm_q.get(h.entity).is_err());
+
+    let is_descendant_of = |mut c: Entity, anc: Entity| -> bool {
+        for _ in 0..8 {
+            if c == anc {
+                return true;
+            }
+            match parents_q.get(c) {
+                Ok(p) => c = p.parent(),
+                Err(_) => return false,
+            }
+        }
+        false
+    };
+    let panel_root = |start: Entity| -> Option<Entity> {
+        let mut c = start;
+        for _ in 0..4 {
+            if let Ok((p, _)) = rq.parts_q.get(c)
+                && p.installed
+                && is_opaque_panel(&p.name)
+            {
+                return Some(c);
+            }
+            match parents_q.get(c) {
+                Ok(pp) => c = pp.parent(),
+                Err(_) => break,
+            }
+        }
+        None
+    };
+
+    let veh_inv = rq
+        .registry
+        .root
+        .and_then(|r| rq.gtf_q.get(r).ok())
+        .map(|g| g.compute_transform().compute_affine().inverse());
+    let cam_local = veh_inv.map(|inv| inv.transform_point3(origin)).unwrap_or(Vec3::new(0.0, 1.5, 1.2));
+    let doghouse_accessible = rq.registry.doghouse.is_none_or(|de| {
+        let open = rq.hinges_q.get(de).is_ok_and(|h| h.progress > 0.35);
+        let removed = rq.parts_q.get(de).is_ok_and(|(p, _)| !p.installed);
+        open || removed
+    });
+    let door_open = |nm: &str| {
+        rq.registry
+            .parts_by_name
+            .get(nm)
+            .is_none_or(|e| rq.hinges_q.get(*e).is_ok_and(|h| h.progress > 0.25) || rq.parts_q.get(*e).is_ok_and(|(p, _)| !p.installed))
+    };
+    let in_pit_or_under = cam_local.y < 0.72;
+    let outside_closed_sides = (cam_local.x > 1.02 && !door_open("Part_Body_Door_FR"))
+        || (cam_local.x < -1.02 && !door_open("Part_Body_Door_FL") && !door_open("Part_Body_CargoDoor_R"))
+        || cam_local.z > 2.02
+        || (cam_local.z < -2.02 && !door_open("Part_Body_RearDoor_L") && !door_open("Part_Body_RearDoor_R"));
+
+    let can_reach_name = |nm: &str| -> bool {
+        if sim.driving_mode || in_pit_or_under {
+            return true;
+        }
+        // Engine-bay wiring & internal engine parts strictly require opening/removing the doghouse (or working from the pit)!
+        if nm.starts_with("Conn_Coil_")
+            || nm.starts_with("Conn_Dist_")
+            || nm.starts_with("Conn_SparkPlug_")
+            || nm == "Conn_Alternator"
+            || nm == "Conn_Starter"
+            || (nm.starts_with("Part_UMZ417_") && !nm.contains("Radiator") && !nm.contains("HeadlightBulb"))
+        {
+            return doghouse_accessible;
+        }
+        // Cab battery, fuse box & relays strictly require being inside the cab (or through an open door)!
+        if nm.starts_with("Conn_Battery_")
+            || nm == "Conn_FuseBox"
+            || nm == "Part_Elec_Battery_12V"
+            || nm == "Part_Elec_FuseBox"
+            || nm == "Part_Elec_VoltageRegulator"
+            || nm == "Part_Elec_StarterRelay"
+        {
+            return !outside_closed_sides;
+        }
+        // Rear taillights & fuel senders cannot be grabbed from the front cab seats!
+        if (nm.starts_with("Conn_Taillight_") || nm.starts_with("Conn_FuelSender_"))
+            && cam_local.z > 0.75
+            && cam_local.y > 0.78
+        {
+            return false;
+        }
+        true
+    };
+
+    // Walk hits front-to-back. Solid world geometry, installed opaque panels AND physical shell checks
+    // hide everything behind them so wiring, bolts & parts can NEVER be grabbed through closed textures!
+    // Among all unoccluded BoltSockets along the ray, pick the one closest to the crosshair CENTER ray
+    // (not the first overlapping outer sphere surface) so bolts on OilFilterHousing / OilPan are crisp!
+    let held_kind = hands
+        .main_hand
+        .and_then(|e| rq.items_q.get(e).ok().map(|(p, _, _)| p.kind));
+    let occlude = !sim.driving_mode;
+    let mut solid_blocked = false;
+    let mut panels: Vec<Entity> = Vec::new();
+    let mut first_hard_prio: Option<(Entity, f32)> = None;
+    let mut first_soft_prio: Option<(Entity, f32)> = None;
+    let mut best_bolt: Option<(Entity, f32, f32, f32)> = None; // (ent, score, perp_dist, ray_t)
+    for h in &all_hits {
+        if occlude && solid_blocked {
+            break;
+        }
+        let mut c = h.entity;
+        let mut kind_prio: Option<(Entity, u8, bool)> = None; // (ent, 0=hard/1=soft/2=bolt, occludable)
+        for _ in 0..3 {
+            if rq.ctrls_q.get(c).is_ok() || rq.door_handles_q.get(c).is_ok() || rq.asm_q.get(c).is_ok() {
+                kind_prio = Some((c, 0, false));
+                break;
+            }
+            if !sim.driving_mode {
+                if rq.bolts_q.get(c).is_ok() {
+                    kind_prio = Some((c, 2, true));
+                    break;
+                }
+                if let Ok(conn) = rq.conns_q.get(c) {
+                    if can_reach_name(&conn.name) {
+                        kind_prio = Some((c, 1, true));
+                    }
+                    break;
+                }
+                if rq.fpts_q.get(c).is_ok() {
+                    kind_prio = Some((c, 1, true));
+                    break;
+                }
+            }
+            if !sim.driving_mode
+                && rq.parts_q.get(c).is_ok_and(|(p, _)| p.name == "Part_Body_Seat_Driver")
+            {
+                kind_prio = Some((c, 0, false));
+                break;
+            }
+            if let Ok(p) = parents_q.get(c) {
+                c = p.parent();
+            } else {
+                break;
+            }
+        }
+        if let Some((ent, tier, occludable)) = kind_prio {
+            let blocked = occlude
+                && (solid_blocked
+                    || (occludable && panels.iter().any(|&p| !is_descendant_of(ent, p))));
+            if !blocked {
+                match tier {
+                    0 => {
+                        if first_hard_prio.is_none() {
+                            first_hard_prio = Some((ent, h.distance));
+                        }
+                    }
+                    1 => {
+                        if first_soft_prio.is_none() {
+                            first_soft_prio = Some((ent, h.distance));
+                        }
+                    }
+                    _ => {
+                        if let Ok(bolt) = rq.bolts_q.get(ent)
+                            && let Ok(bgtf) = rq.gtf_q.get(ent)
+                        {
+                            let delta = bgtf.translation() - origin;
+                            let ray_t = delta.dot(*dir);
+                            if ray_t >= 0.02 {
+                                let perp = (delta - *dir * ray_t).length();
+                                let tool_matches = if bolt.is_wheel_lug.is_some() {
+                                    held_kind == Some(WorkshopKind::LugWrench)
+                                } else if bolt.is_hose_clamp {
+                                    held_kind == Some(WorkshopKind::Screwdriver)
+                                } else {
+                                    matches!(
+                                        held_kind,
+                                        Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
+                                    ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13)
+                                };
+                                let score = perp - if tool_matches { 0.007 } else { 0.0 };
+                                if best_bolt.is_none_or(|(_, bs, _, _)| score < bs) {
+                                    best_bolt = Some((ent, score, perp, ray_t));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !occlude || h.distance <= 0.001 {
+            continue;
+        }
+        if rq.sensors_q.get(h.entity).is_ok() {
+            if let Some(p) = panel_root(h.entity) {
+                panels.push(p);
+            }
+        } else if rq.root_marker_q.get(h.entity).is_err() {
+            // Real solid collider (garage wall, floor, workbench, dropped item) — nothing behind it is reachable.
+            solid_blocked = true;
+        }
+    }
+
+    let prioritized = if let Some((hard_ent, hard_d)) = first_hard_prio {
+        if let Some((b_ent, _, b_perp, b_t)) = best_bolt
+            && b_t + 0.03 < hard_d
+            && b_perp < 0.030
+        {
+            Some(b_ent)
+        } else {
+            Some(hard_ent)
+        }
+    } else if let Some((b_ent, _, b_perp, _)) = best_bolt
+        && (first_soft_prio.is_none() || b_perp < 0.034)
+    {
+        Some(b_ent)
+    } else {
+        first_soft_prio.map(|(ent, _)| ent)
+    };
+
+    let hit_entity = prioritized
+        .or_else(|| all_hits.first().map(|h| h.entity))
+        .or_else(|| {
+            if sim.driving_mode {
+                return None;
+            }
+            let sphere = Collider::sphere(0.05);
+            spatial_query
+                .cast_shape(
+                    &sphere,
+                    origin + dir * 0.12,
+                    Quat::IDENTITY,
+                    dir,
+                    &ShapeCastConfig::from_max_distance(3.5),
+                    &filter,
+                )
+                .map(|h| h.entity)
+        });
+    let Some(hit_ent) = hit_entity else {
+        if target.entity.is_some() {
+            *target = InteractionTarget::default();
+        }
+        return;
+    };
+
+    let mut cur = hit_ent;
+    for _ in 0..4 {
+        if let Ok((part, _)) = rq.parts_q.get(cur)
+            && !sim.driving_mode
+            && part.name == "Part_Body_Seat_Driver"
+        {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: "Driver Seat (UAZ-452)".to_owned(),
+                subtitle: "E / Click / F: Enter Cab & Drive".to_owned(),
+                kind: InteractKind::DriverSeat,
+            };
+            return;
+        }
+        if let Ok(ctrl) = rq.ctrls_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: ctrl.kind.label().to_owned(),
+                subtitle: "E / Click: Operate  |  Shift+E: Reverse/Back".to_owned(),
+                kind: InteractKind::CabControl,
+            };
+            return;
+        }
+        if let Ok(dh) = rq.door_handles_q.get(cur) {
+            let lbl = match dh.kind {
+                HingeKind::DoorFL => "Driver Door Handle",
+                HingeKind::DoorFR => "Passenger Door Handle",
+                HingeKind::CargoDoorR => "Cargo Door Handle",
+                HingeKind::RearDoorL => "Rear Left Door Handle",
+                HingeKind::RearDoorR => "Rear Right Door Handle",
+                _ => "Door Handle",
+            };
+            let is_open = rq.hinges_q.get(dh.door_entity).is_ok_and(|h| h.is_open);
+            *target = InteractionTarget {
+                entity: Some(dh.door_entity),
+                title: lbl.to_owned(),
+                subtitle: if is_open { "E / Click: Latch & Close Door".to_owned() } else { "E / Click: Pull Handle & Open Door".to_owned() },
+                kind: InteractKind::DoorHandle,
+            };
+            return;
+        }
+        if holding_part
+            && let Ok(asm) = rq.asm_q.get(cur)
+        {
+            let title = socket_hint
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("Socket: {}", short_label(&asm.part_name)));
+            let sub = socket_hint
+                .sub
+                .clone()
+                .unwrap_or_else(|| "Hold matching part & press E / Click to install".to_owned());
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title,
+                subtitle: sub,
+                kind: InteractKind::AssemblySocket,
+            };
+            return;
+        }
+        if !sim.driving_mode
+            && let Ok(bolt) = rq.bolts_q.get(cur)
+        {
+            let req = if bolt.is_wheel_lug.is_some() {
+                "Lug Wrench + Jack".to_owned()
+            } else if bolt.is_hose_clamp {
+                "Flat Screwdriver".to_owned()
+            } else {
+                format!("{}mm Wrench/Socket", bolt.wrench_mm)
+            };
+            let parent_lbl = bolt
+                .parent_part
+                .and_then(|pe| rq.parts_q.get(pe).ok())
+                .map(|(p, _)| format!(" — {}", short_label(&p.name)))
+                .unwrap_or_default();
+            let pct = (bolt.tightness * 100.0).round() as u32;
+            let act = if pct == 0 {
+                "LOOSE (0%) · Hold LMB/E: Tighten"
+            } else if pct >= 100 {
+                "Tight (100%) · Hold Shift+LMB/E: Loosen"
+            } else {
+                "Hold LMB/E: Tighten · Shift: Loosen"
+            };
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: format!("Bolt ({req}){parent_lbl}"),
+                subtitle: format!("{} | {act}", short_label(&bolt.name)),
+                kind: InteractKind::Bolt,
+            };
+            return;
+        }
+        if let Ok(fp) = rq.fpts_q.get(cur) {
+            let (title, sub) = match fp.kind {
+                ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), format!("Oil {:.1}/{:.1} L | Hold LMB/R with Oil Canister", fluids.oil_liters, fluids.oil_max_liters)),
+                ServicePointKind::OilDrainPlug => ("Oil Pan Drain Plug".to_owned(), if fluids.oil_drain_plug_open { "OPEN — leaking! E w/ 17/19mm to close".to_owned() } else { "Closed | E w/ 17/19mm Wrench to drain".to_owned() }),
+                ServicePointKind::OilDipstick => ("Oil Dipstick".to_owned(), format!("E: Pull & read | {}", fluids.dipstick_status())),
+                ServicePointKind::RadiatorCap => ("Radiator Cap".to_owned(), format!("Coolant {:.1}/{:.1} L | Pour Coolant here", fluids.coolant_liters, fluids.coolant_max_liters)),
+                ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
+                ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
+                ServicePointKind::FuelSelectorValve => ("Fuel Tank Selector Valve".to_owned(), format!("Active: {} | E: Switch L / R / OFF", fluids.fuel_valve.label())),
+            };
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title,
+                subtitle: sub,
+                kind: InteractKind::FluidPoint,
+            };
+            return;
+        }
+        if let Ok(spill) = rq.spills_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: format!("{} Spill", spill.kind.label()),
+                subtitle: "Hold Shop Rag (Item_Rag) & Click/E to wipe clean".to_owned(),
+                kind: InteractKind::Spill,
+            };
+            return;
+        }
+        if rq.switch_q.get(cur).is_ok() {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: "Garage Light Switch".to_owned(),
+                subtitle: "E / Click: Toggle shop lamps".to_owned(),
+                kind: InteractKind::LightSwitch,
+            };
+            return;
+        }
+        if let Ok(gate) = rq.gates_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: "Steel Garage Gate".to_owned(),
+                subtitle: if gate.is_open { "E / Click: Close" } else { "E / Click: Open" }.to_owned(),
+                kind: InteractKind::Gate,
+            };
+            return;
+        }
+        if let Ok(hook) = rq.hooks_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: hook.label.to_owned(),
+                subtitle: "E / Click while holding Work Lamp to hang".to_owned(),
+                kind: InteractKind::LampHook,
+            };
+            return;
+        }
+        if let Ok(hinge) = rq.hinges_q.get(cur) {
+            let is_door = matches!(hinge.kind, HingeKind::DoorFL | HingeKind::DoorFR | HingeKind::CargoDoorR | HingeKind::RearDoorL | HingeKind::RearDoorR);
+            let is_doghouse = hinge.kind == HingeKind::EngineDoghouse;
+            let all_bolts_loose = rq.parts_q.get(cur).is_ok_and(|(p, _)| {
+                !p.required_bolts.is_empty()
+                    && p.required_bolts.iter().all(|be| rq.bolts_q.get(*be).is_ok_and(|b| b.tightness < 0.05))
+            });
+            let (tight_cnt, total_cnt, bolt_mm) = rq
+                .parts_q
+                .get(cur)
+                .map(|(p, _)| {
+                    let mut tight = 0usize;
+                    let mut mm = 13u8;
+                    for be in &p.required_bolts {
+                        if let Ok(b) = rq.bolts_q.get(*be)
+                            && b.tightness >= 0.05
+                        {
+                            tight += 1;
+                            mm = b.wrench_mm;
+                        }
+                    }
+                    (tight, p.required_bolts.len(), mm)
+                })
+                .unwrap_or((0, 0, 13));
+            let lbl = match hinge.kind {
+                HingeKind::DoorFL => "Driver Door",
+                HingeKind::DoorFR => "Passenger Door",
+                HingeKind::CargoDoorR => "Right Cargo Door",
+                HingeKind::RearDoorL => "Rear Barn Door (L)",
+                HingeKind::RearDoorR => "Rear Barn Door (R)",
+                HingeKind::EngineDoghouse => "Engine Doghouse Cover",
+                HingeKind::GloveboxLid => "Glovebox Lid",
+                HingeKind::ToolboxLid => "Toolbox Lid",
+                HingeKind::BackpackFlap => "Backpack Top Flap",
+            };
+            let sub = if (is_door || is_doghouse) && all_bolts_loose {
+                "UNBOLTED! E / Click: Remove into Hands  |  Handle: Open/Close".to_owned()
+            } else if tight_cnt > 0 {
+                format!(
+                    "{tight_cnt}/{total_cnt} fasteners still tight ({bolt_mm}mm) — glowing bolts · E: open/close"
+                )
+            } else if is_door {
+                if hinge.is_open {
+                    "Click Handle/E: Close".to_owned()
+                } else {
+                    "Click Handle/E: Open".to_owned()
+                }
+            } else if is_doghouse {
+                if hinge.is_open {
+                    "E / Click: Close  |  Unbolt 4 base bolts to remove cover".to_owned()
+                } else {
+                    "Unlatch 4 clips & E: Open  |  Unbolt 4 base bolts to remove".to_owned()
+                }
+            } else if hinge.is_open {
+                "E / Click: Close".to_owned()
+            } else {
+                "E / Click: Open".to_owned()
+            };
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: lbl.to_owned(),
+                subtitle: sub.to_owned(),
+                kind: InteractKind::Hinge,
+            };
+            return;
+        }
+        if let Ok((item, fc_opt, sc_opt)) = rq.items_q.get(cur) {
+            let mut sub = format!("{:.1} kg  |  E: Pick up", item.weight_kg);
+            if let Some(fc) = fc_opt {
+                sub = format!("{:.1}/{:.1} L {}  |  E: Pick up", fc.liters, fc.max_liters, fc.kind.label());
+            } else if let Some(sc) = sc_opt {
+                let kg: f32 = sc
+                    .stored_items
+                    .iter()
+                    .filter_map(|e| rq.items_q.get(*e).ok().map(|(p, _, _)| p.weight_kg))
+                    .sum();
+                sub = format!("{} items ({:.1}/{:.1} kg)  |  F: Pack/Unpack  |  B: Wear", sc.stored_items.len(), kg, sc.max_kg);
+            }
+            if item.kind.is_jack() || item.label.contains("Jack") {
+                sub.push_str("  |  G: Pump · Shift+G: Lower");
+            }
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: item.label.clone(),
+                subtitle: sub,
+                kind: InteractKind::Item,
+            };
+            return;
+        }
+        if let Ok(conn) = rq.conns_q.get(cur) {
+            if !can_reach_name(&conn.name) {
+                continue;
+            }
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: short_label(&conn.name),
+                subtitle: format!("{} | {}", conn.circuit, if conn.connected { "Connected (E: Unplug)" } else { "DISCONNECTED (E: Connect)" }),
+                kind: InteractKind::Connector,
+            };
+            return;
+        }
+        if !sim.driving_mode
+            && let Ok((part, cond_opt)) = rq.parts_q.get(cur)
+        {
+            if !can_reach_name(&part.name) {
+                if target.entity.is_some() {
+                    *target = InteractionTarget::default();
+                }
+                return;
+            }
+            if part.name == "Part_Body_Seat_Driver" {
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: "Driver Seat (UAZ-452)".to_owned(),
+                    subtitle: "E / Click: Sit & Drive".to_owned(),
+                    kind: InteractKind::DriverSeat,
+                };
+                return;
+            }
+            if part.name.starts_with("Part_Wheel_Rim_") {
+                let p_info = rq
+                    .tires_q
+                    .get(cur)
+                    .map(|t| {
+                        format!(
+                            "Pressure {:.0}% ({:.2}/{:.1} bar){} | Wear {:.0}% | Foot Pump or Lug Wrench",
+                            (t.pressure_bar / t.target_bar * 100.0).clamp(0.0, 100.0),
+                            t.pressure_bar,
+                            t.target_bar,
+                            if t.punctured { " [PUNCTURED]" } else { "" },
+                            t.tread_wear * 100.0,
+                        )
+                    })
+                    .unwrap_or_else(|_| "Wheel Rim".to_owned());
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: short_label(&part.name),
+                    subtitle: p_info,
+                    kind: InteractKind::Part,
+                };
+                return;
+            }
+            if part.name == "Part_UMZ417_OilFilter_Cartridge" {
+                let cond_str = cond_opt
+                    .map(|c| format!("  |  Cond {}%", c.pct()))
+                    .unwrap_or_default();
+                let action_str = if !part.installed {
+                    "E: Screw on"
+                } else {
+                    "Spin-on Filter · Tool_OilFilterWrench to unscrew"
+                };
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: "Oil Filter Cartridge (Spin-on)".to_owned(),
+                    subtitle: format!("{} | {:.1} kg | {action_str}{cond_str}", part.module.label(), part.mass_kg),
+                    kind: InteractKind::Part,
+                };
+                return;
+            }
+            if part.name == "Part_Axle_Rear" || part.name == "Part_Axle_Front" {
+                let is_front = part.name == "Part_Axle_Front";
+                let (steps, _, _) = super::inventory::axle_removal_blockers(
+                    is_front,
+                    &rq.registry,
+                    &jack,
+                    |nm| {
+                        rq.registry
+                            .parts_by_name
+                            .get(nm)
+                            .and_then(|e| rq.parts_q.get(*e).ok())
+                            .is_some_and(|(p, _)| p.installed)
+                    },
+                    |be| rq.bolts_q.get(be).is_ok_and(|b| b.tightness >= 0.05),
+                );
+                let sub = if !part.installed {
+                    "E: Install".to_owned()
+                } else if steps.is_empty() {
+                    format!("READY! E / Click: Unmount {} ({:.0} kg)", short_label(&part.name), part.mass_kg)
+                } else {
+                    format!("Blocked by: {}  (Click to X-ray)", steps.join(" · "))
+                };
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: short_label(&part.name),
+                    subtitle: sub,
+                    kind: InteractKind::Part,
+                };
+                return;
+            }
+            if let Some((hover_hint, _)) = super::inventory::structural_part_hint(&part.name) {
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: short_label(&part.name),
+                    subtitle: hover_hint.to_owned(),
+                    kind: InteractKind::Part,
+                };
+                return;
+            }
+            let cond_str = cond_opt
+                .map(|c| format!("  |  Cond {}%", c.pct()))
+                .unwrap_or_default();
+            let tot = part.required_bolts.len();
+            let tight = part
+                .required_bolts
+                .iter()
+                .filter(|be| rq.bolts_q.get(**be).is_ok_and(|b| b.tightness >= 0.05))
+                .count();
+            let action_str = if !part.installed {
+                "E: Install".to_owned()
+            } else if tot == 0 || tight == 0 {
+                "Unbolted — E/Click: Pull off".to_owned()
+            } else {
+                format!("{tight}/{tot} bolts tight (Shift+Click to unbolt)")
+            };
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: short_label(&part.name),
+                subtitle: format!("{} | {:.1} kg | {action_str}{cond_str}", part.module.label(), part.mass_kg),
+                kind: InteractKind::Part,
+            };
+            return;
+        }
+        if let Ok(parent) = parents_q.get(cur) {
+            cur = parent.parent();
+        } else {
+            break;
+        }
+    }
+
+    if target.entity.is_some() {
+        *target = InteractionTarget::default();
+    }
+}
+
+fn short_label(raw: &str) -> String {
+    raw.trim_start_matches("Part_UMZ417_")
+        .trim_start_matches("Part_Drive_")
+        .trim_start_matches("Part_Body_")
+        .trim_start_matches("Part_Elec_")
+        .trim_start_matches("Part_")
+        .trim_start_matches("Socket_Bolt_")
+        .trim_start_matches("Conn_")
+        .replace('_', " ")
+}

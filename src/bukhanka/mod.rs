@@ -1,0 +1,71 @@
+pub mod assets;
+pub mod atmos_weather;
+pub mod cab_controls;
+pub mod drivetrain;
+pub mod effects;
+pub mod engine_sim;
+pub mod environment;
+pub mod flexible_wiring;
+pub mod fluids;
+pub mod gearbox_sim;
+pub mod inventory;
+pub mod climate;
+pub mod orders;
+pub mod player;
+pub mod player_character;
+pub mod socket_behaviour;
+pub mod surface;
+pub mod suspension_physics;
+pub mod tire_physics;
+pub mod ui;
+pub mod vehicle_mass;
+pub mod wheels;
+
+use avian3d::prelude::*;
+use bevy::prelude::*;
+use bevy_kira_audio::prelude::*;
+
+/// Top-level Bukhanka simulator states.
+#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SimState {
+    #[default]
+    Walk,
+    Drive,
+    Paused,
+}
+
+/// Core plugin assembling the full UAZ-452 "Bukhanka" real-life mechanic & 4x4 simulator.
+pub struct BukhankaGamePlugin;
+
+impl Plugin for BukhankaGamePlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Time::<Fixed>::from_hz(60.0))
+            .init_state::<SimState>()
+            .init_resource::<drivetrain::DrivetrainState>()
+            .add_plugins((
+                PhysicsPlugins::default(),
+                AudioPlugin,
+                atmos_weather::AtmosWeatherPlugin,
+                assets::BukhankaAssetPlugin,
+                environment::EnvironmentPlugin,
+                surface::SurfacePlugin,
+                fluids::FluidSystemPlugin,
+                inventory::PhysicalInventoryPlugin,
+                cab_controls::CabControlsPlugin,
+                gearbox_sim::GearboxSimPlugin,
+                orders::OrdersPlugin,
+            ))
+            .add_plugins((
+                vehicle_mass::VehicleMassPlugin,
+                tire_physics::TirePhysicsPlugin,
+                suspension_physics::SuspensionPhysicsPlugin,
+                engine_sim::EngineSimPlugin,
+                flexible_wiring::FlexibleWiringPlugin,
+                effects::EffectsPlugin,
+                player::FirstPersonPlayerPlugin,
+                player_character::PlayerCharacterPlugin,
+                socket_behaviour::SocketBehaviourPlugin,
+                ui::GameUiPlugin,
+            ));
+    }
+}

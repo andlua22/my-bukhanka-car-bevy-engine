@@ -1,0 +1,2326 @@
+use avian3d::prelude::*;
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use std::collections::VecDeque;
+
+use super::assets::{
+    BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, JackArmPivot, JackPiston,
+    WheelCorner, WiringConnector, WorkshopSpawnQueue,
+};
+use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
+use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
+use super::fluids::{
+    FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
+    spawn_pour_stream,
+};
+use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
+
+/// Explicit Avian3D collision layers so dropped/held tools NEVER push or launch the player into the sky!
+#[derive(PhysicsLayer, Default, Clone, Copy, Debug)]
+pub enum SimLayer {
+    #[default]
+    World,
+    Player,
+    Item,
+    Vehicle,
+}
+
+/// Real-world physical size classification controlling one-hand carry, two-hand carry & backpack fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemSizeClass {
+    /// Fits inside `Item_Backpack_Canvas` & `Tool_Toolbox_Metal` (one-hand).
+    Small,
+    /// Medium hand carry (doesn't fit inside backpack pockets cleanly if bulky).
+    Medium,
+    /// Two-handed heavy carry — rejected by backpack! (20L jerrycan, wheels, engine block, gearbox, doors).
+    Heavy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JackKind {
+    /// Classic compact 2-ton red bottle jack (max lift 28 cm, single corner).
+    Bottle2T,
+    /// Heavy cobalt-blue 5-ton dual-stage bottle jack (max lift 38 cm, high force).
+    Bottle5T,
+    /// Rolling hydraulic garage trolley floor jack (max lift 46 cm, lifts entire axle pair!).
+    FloorTrolley,
+}
+
+impl JackKind {
+    pub fn specs(self) -> (f32, f32, f32, &'static str) {
+        // (max_lift_m, step_lift_m, max_force_N, label)
+        match self {
+            Self::Bottle2T => (0.28, 0.07, 24_000.0, "Bottle Jack (2T)"),
+            Self::Bottle5T => (0.38, 0.075, 38_000.0, "Heavy Bottle Jack (5T)"),
+            Self::FloorTrolley => (0.46, 0.09, 48_000.0, "Trolley Floor Jack (3.5T)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkshopKind {
+    Toolbox,
+    Wrench(u8),
+    Ratchet,
+    Socket(u8),
+    Screwdriver,
+    SparkPlugWrench,
+    LugWrench,
+    Hammer,
+    Pliers,
+    OilFilterWrench,
+    BottleJack(JackKind),
+    WorkLamp,
+    OilDrainPan,
+    Jerrycan20L,
+    MotorOil5L,
+    Coolant5L,
+    Funnel,
+    Rag,
+    Backpack,
+    FootPump,
+    VehiclePart,
+}
+
+impl WorkshopKind {
+    pub fn is_jack(self) -> bool {
+        matches!(self, Self::BottleJack(_))
+    }
+
+    pub fn jack_kind(self) -> Option<JackKind> {
+        match self {
+            Self::BottleJack(k) => Some(k),
+            _ => None,
+        }
+    }
+}
+
+/// Attached to every physically graspable/droppable world item (`Tool_*`, `Item_*`, detached `Part_*`).
+#[derive(Component, Debug, Clone)]
+pub struct PhysicalItem {
+    pub label: String,
+    pub kind: WorkshopKind,
+    pub weight_kg: f32,
+    pub volume_l: f32,
+    pub size: ItemSizeClass,
+    pub stowed_in: Option<Entity>,
+    pub hung_on: Option<Entity>,
+}
+
+/// Physical storage container (`Item_Backpack_Canvas`, `Tool_Toolbox_Metal`) — NO magic list menu!
+#[derive(Component, Debug, Clone)]
+pub struct StorageContainer {
+    pub max_kg: f32,
+    pub max_volume_l: f32,
+    pub stored_items: Vec<Entity>,
+    pub allow_medium: bool,
+}
+
+impl StorageContainer {
+    pub fn current_kg(&self, items: &Query<&PhysicalItem>) -> f32 {
+        self.stored_items
+            .iter()
+            .filter_map(|e| items.get(*e).ok().map(|p| p.weight_kg))
+            .sum()
+    }
+
+    pub fn current_volume(&self, items: &Query<&PhysicalItem>) -> f32 {
+        self.stored_items
+            .iter()
+            .filter_map(|e| items.get(*e).ok().map(|p| p.volume_l))
+            .sum()
+    }
+}
+
+/// Marker on the glowing point light mounted inside `Tool_WorkLamp`.
+#[derive(Component)]
+pub struct PortableWorkLampLight;
+
+/// Active hydraulic jack instance tracked in `JackState` (supports lifting multiple corners at once!).
+#[derive(Debug, Clone)]
+pub struct ActiveJack {
+    pub entity: Entity,
+    pub kind: JackKind,
+    pub placed_corner: Option<WheelCorner>,
+    /// `Some(true)` = centered under Front Axle diff (lifts FL+FR together); `Some(false)` = Rear Axle diff (RL+RR).
+    pub lift_axle_pair: Option<bool>,
+    pub lift_height: f32,
+    pub max_lift: f32,
+    pub step_lift: f32,
+    pub max_force: f32,
+}
+
+/// Multi-jack hydraulic state supporting 2T Bottle Jack, 5T Heavy Bottle Jack & Rolling Trolley Floor Jack.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct JackState {
+    pub jacks: Vec<ActiveJack>,
+}
+
+impl JackState {
+    pub fn register(&mut self, entity: Entity, kind: JackKind) {
+        if self.jacks.iter().any(|j| j.entity == entity) {
+            return;
+        }
+        let (max_lift, step_lift, max_force, _) = kind.specs();
+        self.jacks.push(ActiveJack {
+            entity,
+            kind,
+            placed_corner: None,
+            lift_axle_pair: None,
+            lift_height: 0.0,
+            max_lift,
+            step_lift,
+            max_force,
+        });
+    }
+
+    pub fn is_corner_lifted(&self, corner: WheelCorner, min_h: f32) -> bool {
+        let is_front = matches!(corner, WheelCorner::FrontLeft | WheelCorner::FrontRight);
+        self.jacks.iter().any(|j| {
+            j.lift_height >= min_h
+                && (j.placed_corner == Some(corner) || j.lift_axle_pair == Some(is_front))
+        })
+    }
+
+    pub fn max_lift_any(&self) -> f32 {
+        self.jacks
+            .iter()
+            .map(|j| j.lift_height)
+            .fold(0.0_f32, f32::max)
+    }
+
+    pub fn clear_entity(&mut self, ent: Entity) {
+        if let Some(j) = self.jacks.iter_mut().find(|j| j.entity == ent) {
+            j.placed_corner = None;
+            j.lift_axle_pair = None;
+            j.lift_height = 0.0;
+        }
+    }
+
+    pub fn lift_for_kind(&self, kind: JackKind) -> f32 {
+        self.jacks
+            .iter()
+            .filter(|j| j.kind == kind)
+            .map(|j| j.lift_height)
+            .fold(0.0_f32, f32::max)
+    }
+}
+
+/// State of the player's physical hands, worn backpack, tool animation & status feedback toast.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct HandsState {
+    pub main_hand: Option<Entity>,
+    pub worn_backpack: Option<Entity>,
+    pub carried_weight_kg: f32,
+    pub use_anim_timer: f32,
+    pub bolt_repeat_timer: f32,
+    pub pour_tilt: f32,
+    pub toast_msg: String,
+    pub toast_timer: f32,
+    /// Brief one-shot SFX requests consumed by `EffectsPlugin`.
+    pub pending_sfx: VecDeque<MechanicSfx>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MechanicSfx {
+    RatchetClick,
+    MetalDrop,
+    DoorSlam,
+    PourGlug,
+    DripPlink,
+    SwitchClick,
+    JackPump,
+    WipeRag,
+    BackpackZip,
+    ErrorBuzz,
+    GearGrind,
+    TireHiss,
+    TireThump,
+}
+
+impl HandsState {
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        self.toast_msg = msg.into();
+        self.toast_timer = 2.6;
+    }
+
+    pub fn push_sfx(&mut self, sfx: MechanicSfx) {
+        if self.pending_sfx.len() < 8 {
+            self.pending_sfx.push_back(sfx);
+        }
+    }
+}
+
+/// What the player's center-screen raycast is currently looking at.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct InteractionTarget {
+    pub entity: Option<Entity>,
+    pub title: String,
+    pub subtitle: String,
+    pub kind: InteractKind,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractKind {
+    #[default]
+    None,
+    Item,
+    Bolt,
+    Part,
+    Connector,
+    Hinge,
+    DoorHandle,
+    Gate,
+    LightSwitch,
+    LampHook,
+    FluidPoint,
+    Spill,
+    DriverSeat,
+    CabControl,
+    AssemblySocket,
+    JackPlacement,
+}
+
+/// Physical tools, rigid-body drops, two-handed weight carry, bottle jack lifting,
+/// and wearable canvas backpack (`Item_Backpack_Canvas`).
+pub struct PhysicalInventoryPlugin;
+
+impl Plugin for PhysicalInventoryPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<HandsState>()
+            .init_resource::<JackState>()
+            .init_resource::<InteractionTarget>()
+            .add_systems(
+                Update,
+                (
+                    place_workshop_props,
+                    animate_hinges_and_jack,
+                    handle_mechanic_interactions,
+                    handle_drop_pack_backpack_keys,
+                    update_carried_weight,
+                )
+                    .chain(),
+            )
+            // Lock held item transform + Avian3D Position/Rotation AFTER PhysicsSystems::Writeback
+            // and BEFORE Transform propagation so physics writeback NEVER snaps held parts back to (0,0,0)!
+            .add_systems(
+                PostUpdate,
+                sync_held_item_transform
+                    .after(PhysicsSystems::Writeback)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
+    }
+}
+
+fn classify_workshop_item(name: &str) -> (WorkshopKind, f32, f32, ItemSizeClass, Option<FluidContainer>) {
+    let label = name;
+    match label {
+        "Tool_Toolbox_Metal" => (WorkshopKind::Toolbox, 5.2, 16.0, ItemSizeClass::Medium, None),
+        "Tool_Wrench_10mm" => (WorkshopKind::Wrench(10), 0.14, 0.20, ItemSizeClass::Small, None),
+        "Tool_Wrench_13mm" => (WorkshopKind::Wrench(13), 0.20, 0.28, ItemSizeClass::Small, None),
+        "Tool_Wrench_17mm" => (WorkshopKind::Wrench(17), 0.32, 0.42, ItemSizeClass::Small, None),
+        "Tool_Wrench_19mm" => (WorkshopKind::Wrench(19), 0.42, 0.52, ItemSizeClass::Small, None),
+        "Tool_Ratchet_Handle" => (WorkshopKind::Ratchet, 0.55, 0.50, ItemSizeClass::Small, None),
+        "Tool_Socket_10mm" => (WorkshopKind::Socket(10), 0.08, 0.12, ItemSizeClass::Small, None),
+        "Tool_Socket_13mm" => (WorkshopKind::Socket(13), 0.11, 0.14, ItemSizeClass::Small, None),
+        "Tool_Socket_17mm" => (WorkshopKind::Socket(17), 0.15, 0.18, ItemSizeClass::Small, None),
+        "Tool_Socket_19mm" => (WorkshopKind::Socket(19), 0.18, 0.22, ItemSizeClass::Small, None),
+        "Tool_Screwdriver_Flat" => (WorkshopKind::Screwdriver, 0.22, 0.25, ItemSizeClass::Small, None),
+        "Tool_SparkPlugWrench" => (WorkshopKind::SparkPlugWrench, 0.48, 0.65, ItemSizeClass::Small, None),
+        "Tool_LugWrench_Cross" => (WorkshopKind::LugWrench, 2.4, 2.6, ItemSizeClass::Medium, None),
+        "Tool_Hammer" => (WorkshopKind::Hammer, 0.95, 0.85, ItemSizeClass::Medium, None),
+        "Tool_Pliers" => (WorkshopKind::Pliers, 0.34, 0.35, ItemSizeClass::Small, None),
+        "Tool_OilFilterWrench" => (WorkshopKind::OilFilterWrench, 0.52, 0.65, ItemSizeClass::Small, None),
+        "Tool_BottleJack" => (WorkshopKind::BottleJack(JackKind::Bottle2T), 6.2, 3.8, ItemSizeClass::Medium, None),
+        "Tool_BottleJack_5T" => (WorkshopKind::BottleJack(JackKind::Bottle5T), 9.4, 5.2, ItemSizeClass::Medium, None),
+        "Tool_FloorJack_Trolley" => (WorkshopKind::BottleJack(JackKind::FloorTrolley), 24.0, 14.0, ItemSizeClass::Heavy, None),
+        "Tool_WorkLamp" => (WorkshopKind::WorkLamp, 0.90, 1.4, ItemSizeClass::Medium, None),
+        "Tool_OilDrainPan" => (
+            WorkshopKind::OilDrainPan,
+            1.4,
+            8.0,
+            ItemSizeClass::Medium,
+            Some(FluidContainer {
+                kind: FluidKind::MotorOil,
+                liters: 0.0,
+                max_liters: 9.0,
+            }),
+        ),
+        "Item_Jerrycan_20L" => (
+            WorkshopKind::Jerrycan20L,
+            19.0,
+            20.0,
+            ItemSizeClass::Heavy,
+            Some(FluidContainer {
+                kind: FluidKind::Gasoline,
+                liters: 20.0,
+                max_liters: 20.0,
+            }),
+        ),
+        "Item_Canister_MotorOil_5L" => (
+            WorkshopKind::MotorOil5L,
+            4.8,
+            5.0,
+            ItemSizeClass::Medium,
+            Some(FluidContainer {
+                kind: FluidKind::MotorOil,
+                liters: 5.0,
+                max_liters: 5.0,
+            }),
+        ),
+        "Item_Canister_Coolant_5L" => (
+            WorkshopKind::Coolant5L,
+            5.2,
+            5.0,
+            ItemSizeClass::Medium,
+            Some(FluidContainer {
+                kind: FluidKind::Coolant,
+                liters: 5.0,
+                max_liters: 5.0,
+            }),
+        ),
+        "Item_Funnel" => (WorkshopKind::Funnel, 0.18, 0.6, ItemSizeClass::Small, None),
+        "Item_Rag" => (WorkshopKind::Rag, 0.16, 0.3, ItemSizeClass::Small, None),
+        "Item_Backpack_Canvas" => (WorkshopKind::Backpack, 1.2, 14.0, ItemSizeClass::Medium, None),
+        _ => (WorkshopKind::VehiclePart, 4.0, 4.0, ItemSizeClass::Heavy, None),
+    }
+}
+
+fn spawn_pose_for_item(name: &str) -> (Vec3, Quat) {
+    let wb_y = 0.94_f32;
+    match name {
+        "Tool_Toolbox_Metal" => (Vec3::new(-3.95, 0.91, -4.48), Quat::IDENTITY),
+        "Tool_Wrench_10mm" => (Vec3::new(-3.16, wb_y, -4.30), Quat::IDENTITY),
+        "Tool_Wrench_13mm" => (Vec3::new(-2.98, wb_y, -4.30), Quat::IDENTITY),
+        "Tool_Wrench_17mm" => (Vec3::new(-2.78, wb_y, -4.30), Quat::IDENTITY),
+        "Tool_Wrench_19mm" => (Vec3::new(-2.56, wb_y, -4.30), Quat::IDENTITY),
+        "Tool_Ratchet_Handle" => (Vec3::new(-3.18, wb_y + 0.02, -4.60), Quat::IDENTITY),
+        "Tool_Socket_10mm" => (Vec3::new(-2.92, wb_y + 0.02, -4.60), Quat::IDENTITY),
+        "Tool_Socket_13mm" => (Vec3::new(-2.80, wb_y + 0.02, -4.60), Quat::IDENTITY),
+        "Tool_Socket_17mm" => (Vec3::new(-2.68, wb_y + 0.02, -4.60), Quat::IDENTITY),
+        "Tool_Socket_19mm" => (Vec3::new(-2.56, wb_y + 0.02, -4.60), Quat::IDENTITY),
+        "Tool_Screwdriver_Flat" => (Vec3::new(-2.32, wb_y + 0.01, -4.32), Quat::IDENTITY),
+        "Tool_Pliers" => (Vec3::new(-2.12, wb_y + 0.01, -4.32), Quat::IDENTITY),
+        "Tool_OilFilterWrench" => (Vec3::new(-1.90, wb_y + 0.01, -4.32), Quat::IDENTITY),
+        "Tool_SparkPlugWrench" => (Vec3::new(-2.30, 1.15, -4.68), Quat::IDENTITY),
+        "Tool_Hammer" => (Vec3::new(-1.76, wb_y + 0.02, -4.62), Quat::IDENTITY),
+        "Item_Funnel" => (Vec3::new(-3.42, 0.92, -4.74), Quat::IDENTITY),
+        "Item_Rag" => (Vec3::new(-2.06, 0.92, -4.72), Quat::IDENTITY),
+        "Item_Backpack_Canvas" => (Vec3::new(-1.38, 0.05, -4.22), Quat::from_rotation_y(0.35)),
+        "Tool_BottleJack" => (Vec3::new(-1.55, 0.03, 1.12), Quat::IDENTITY),
+        "Tool_BottleJack_5T" => (Vec3::new(1.62, 0.03, -1.18), Quat::IDENTITY),
+        "Tool_FloorJack_Trolley" => (Vec3::new(-1.95, 0.02, -1.85), Quat::from_rotation_y(0.65)),
+        "Tool_LugWrench_Cross" => (Vec3::new(-2.05, 0.04, 1.18), Quat::from_rotation_y(0.4)),
+        "Tool_OilDrainPan" => (Vec3::new(-1.12, 0.03, 0.35), Quat::IDENTITY),
+        "Tool_WorkLamp" => (Vec3::new(-1.30, 0.09, -3.55), Quat::IDENTITY),
+        "Item_Jerrycan_20L" => (Vec3::new(2.25, 0.03, -3.80), Quat::from_rotation_y(-0.4)),
+        "Item_Canister_MotorOil_5L" => (Vec3::new(-2.55, 0.03, -3.82), Quat::IDENTITY),
+        "Item_Canister_Coolant_5L" => (Vec3::new(-2.95, 0.03, -3.82), Quat::IDENTITY),
+        _ => (Vec3::new(-2.0, 0.5, -2.5), Quat::IDENTITY),
+    }
+}
+
+fn collider_half_extents(size: ItemSizeClass, kind: WorkshopKind) -> Vec3 {
+    match kind {
+        WorkshopKind::Toolbox => Vec3::new(0.48, 0.22, 0.25),
+        WorkshopKind::Backpack => Vec3::new(0.36, 0.44, 0.26),
+        WorkshopKind::Jerrycan20L => Vec3::new(0.18, 0.48, 0.36),
+        WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L => Vec3::new(0.14, 0.32, 0.22),
+        WorkshopKind::OilDrainPan => Vec3::new(0.48, 0.11, 0.39),
+        WorkshopKind::BottleJack(JackKind::Bottle2T) => Vec3::new(0.13, 0.22, 0.15),
+        WorkshopKind::BottleJack(JackKind::Bottle5T) => Vec3::new(0.17, 0.26, 0.16),
+        WorkshopKind::BottleJack(JackKind::FloorTrolley) => Vec3::new(0.28, 0.22, 0.68),
+        WorkshopKind::WorkLamp => Vec3::new(0.11, 0.28, 0.11),
+        WorkshopKind::LugWrench => Vec3::new(0.38, 0.05, 0.38),
+        _ => match size {
+            ItemSizeClass::Small => Vec3::new(0.10, 0.04, 0.20),
+            ItemSizeClass::Medium => Vec3::new(0.18, 0.12, 0.26),
+            ItemSizeClass::Heavy => Vec3::new(0.35, 0.28, 0.35),
+        },
+    }
+}
+
+/// Returns `(missing_steps, blocking_bolt_entities)` for removing `Part_Axle_Front` or `Part_Axle_Rear`.
+/// Single source of truth shared by both the live crosshair prompt (`player.rs`) and click handler (`inventory.rs`).
+pub(crate) fn axle_removal_blockers(
+    is_front: bool,
+    registry: &BukhankaRegistry,
+    jack: &JackState,
+    is_part_installed: impl Fn(&str) -> bool,
+    is_bolt_tight: impl Fn(Entity) -> bool,
+) -> (Vec<String>, Vec<Entity>, bool) {
+    let mut steps = Vec::new();
+    let mut bolts = Vec::new();
+    let push_matching_bolts = |prefixes: &[&str], out: &mut Vec<Entity>| -> usize {
+        let mut added = 0;
+        for (k, &e) in &registry.sockets_by_name {
+            if prefixes.iter().any(|p| k.contains(p)) && is_bolt_tight(e) && !out.contains(&e) {
+                out.push(e);
+                added += 1;
+            }
+        }
+        added
+    };
+
+    let (wl, wr, sl, sr, ds, lug_p, shock_p, ubolt_p, ds_p, c_l, c_r) = if is_front {
+        (
+            "Part_Wheel_Rim_FL", "Part_Wheel_Rim_FR",
+            "Part_Susp_Shock_FL", "Part_Susp_Shock_FR",
+            "Part_Drive_FrontDriveshaft",
+            &["Lug_FL", "Lug_FR"][..],
+            &["Shock_FL_Bot", "Shock_FR_Bot"][..],
+            &["UBolt_Leaf_FL", "UBolt_Leaf_FR"][..],
+            &["FrontDriveshaft_Diff_"][..],
+            WheelCorner::FrontLeft, WheelCorner::FrontRight,
+        )
+    } else {
+        (
+            "Part_Wheel_Rim_RL", "Part_Wheel_Rim_RR",
+            "Part_Susp_Shock_RL", "Part_Susp_Shock_RR",
+            "Part_Drive_RearDriveshaft",
+            &["Lug_RL", "Lug_RR"][..],
+            &["Shock_RL_Bot", "Shock_RR_Bot"][..],
+            &["UBolt_Leaf_RL", "UBolt_Leaf_RR"][..],
+            &["RearDriveshaft_Diff_"][..],
+            WheelCorner::RearLeft, WheelCorner::RearRight,
+        )
+    };
+
+    let mut wheel_list = Vec::new();
+    if is_part_installed(wl) { wheel_list.push(if is_front { "FL" } else { "RL" }); }
+    if is_part_installed(wr) { wheel_list.push(if is_front { "FR" } else { "RR" }); }
+    if !wheel_list.is_empty() {
+        push_matching_bolts(lug_p, &mut bolts);
+        steps.push(format!("Wheels ({}, 21mm)", wheel_list.join("/")));
+    }
+
+    let ds_bolts = if is_part_installed(ds) {
+        push_matching_bolts(ds_p, &mut bolts)
+    } else {
+        0
+    };
+    if ds_bolts > 0 {
+        steps.push(format!("Driveshaft bolts ({ds_bolts}×17mm)"));
+    }
+
+    let mut shock_bolts = 0;
+    if is_part_installed(sl) {
+        shock_bolts += push_matching_bolts(&[shock_p[0]], &mut bolts);
+    }
+    if is_part_installed(sr) {
+        shock_bolts += push_matching_bolts(&[shock_p[1]], &mut bolts);
+    }
+    if shock_bolts > 0 {
+        steps.push(format!("Shock bottom bolts ({shock_bolts}×19mm)"));
+    }
+
+    let ubolts = push_matching_bolts(ubolt_p, &mut bolts);
+    if ubolts > 0 {
+        steps.push(format!("Leaf U-bolts ({ubolts}×19mm)"));
+    }
+
+    let supported_by_jack = jack.is_corner_lifted(c_l, 0.08) || jack.is_corner_lifted(c_r, 0.08);
+    if !supported_by_jack {
+        steps.push("Lift axle with Jack (G)".to_owned());
+    }
+
+    (steps, bolts, supported_by_jack)
+}
+
+/// Actionable UX hint for structural chassis parts that cannot be detached by hand.
+pub(crate) fn structural_part_hint(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "Part_Frame_Ladder" => Some((
+            "Structural ladder frame · Holds engine, tanks, springs, axles & body",
+            "Ladder Frame is the chassis base — unbolt attached parts (fuel tanks, exhaust, springs, drivetrain) instead.",
+        )),
+        "Part_Body_MainShell" => Some((
+            "Main body shell · Remove doors, bumpers, grille, lights, mirrors or wipers",
+            "Main Body Shell stays on frame — open/unbolt doors, bumpers, grille, lights, mirrors & wipers instead.",
+        )),
+        "Part_Body_Seat_Driver" => Some((
+            "E / Click: Sit & Drive · Shift+E (when unbolted): Remove seat",
+            "Driver Seat — E/Click to sit & drive, or unbolt & Shift+E to remove.",
+        )),
+        _ => None,
+    }
+}
+
+/// Smart per-part carry grip offset & rotation so every detached Bukhanka part
+/// (wiper, bumper, door, grille, headlight, wheel, spark plug, filter, gear) sits clearly in hand!
+fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
+    if name.contains("Bumper") {
+        (Vec3::new(0.0, -0.30, -1.18), Quat::from_euler(EulerRot::XYZ, 0.14, 0.0, 0.0))
+    } else if name.contains("FrontGrille") {
+        (Vec3::new(0.0, -0.22, -0.72), Quat::from_euler(EulerRot::XYZ, 0.12, 0.0, 0.0))
+    } else if name.contains("Wiper") {
+        (Vec3::new(0.18, -0.20, -0.48), Quat::from_euler(EulerRot::XYZ, 0.25, 0.35, -0.30))
+    } else if name.contains("Door") {
+        (Vec3::new(0.0, -0.30, -1.02), Quat::from_euler(EulerRot::XYZ, 0.08, 0.45, 0.0))
+    } else if name.contains("EngineDoghouse") {
+        (Vec3::new(0.0, -0.30, -0.88), Quat::from_euler(EulerRot::XYZ, 0.10, 0.0, 0.0))
+    } else if name.contains("Wheel_") {
+        (Vec3::new(0.0, -0.30, -0.84), Quat::from_euler(EulerRot::XYZ, 0.0, 0.25, 0.0))
+    } else if name.contains("Headlight") || name.contains("TurnSignal") || name.contains("Taillight") {
+        (Vec3::new(0.16, -0.18, -0.50), Quat::from_euler(EulerRot::XYZ, 0.18, -0.25, 0.0))
+    } else if name.contains("Mirror") || name.contains("GrabHandle") {
+        (Vec3::new(0.16, -0.18, -0.52), Quat::from_euler(EulerRot::XYZ, 0.20, 0.20, 0.0))
+    } else if name.contains("Radiator") {
+        (Vec3::new(0.0, -0.26, -0.82), Quat::IDENTITY)
+    } else if name.contains("Battery") || name.contains("Carburetor") {
+        (Vec3::new(0.0, -0.26, -0.60), Quat::IDENTITY)
+    } else if name.contains("SparkPlug") || name.contains("Wingnut") || name.contains("Rotor") {
+        (Vec3::new(0.18, -0.16, -0.40), Quat::from_euler(EulerRot::XYZ, 0.40, 0.20, 0.0))
+    } else if name.contains("AirFilter_") || name.contains("OilFilter") || name.contains("FuelFilter") {
+        (Vec3::new(0.16, -0.20, -0.52), Quat::from_euler(EulerRot::XYZ, 0.22, 0.0, 0.0))
+    } else {
+        (Vec3::new(0.08, -0.24, -0.62), Quat::IDENTITY)
+    }
+}
+
+fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
+    match kind {
+        // Hand wrenches & ratchet held naturally forward-left toward crosshair like a real mechanic!
+        WorkshopKind::Wrench(_) | WorkshopKind::Ratchet | WorkshopKind::OilFilterWrench => (
+            Vec3::new(0.24, -0.18, -0.44),
+            Quat::from_euler(EulerRot::XYZ, 0.35, -0.18, 0.15),
+        ),
+        WorkshopKind::Screwdriver | WorkshopKind::Pliers => (
+            Vec3::new(0.23, -0.17, -0.40),
+            Quat::from_euler(EulerRot::XYZ, 0.18, -0.12, 0.08),
+        ),
+        WorkshopKind::Socket(_) => (
+            Vec3::new(0.20, -0.16, -0.34),
+            Quat::from_euler(EulerRot::XYZ, 0.30, 0.25, 0.0),
+        ),
+        WorkshopKind::SparkPlugWrench => (
+            Vec3::new(0.25, -0.22, -0.46),
+            Quat::from_euler(EulerRot::XYZ, 0.25, 0.10, -0.18),
+        ),
+        WorkshopKind::Hammer => (
+            Vec3::new(0.26, -0.22, -0.45),
+            Quat::from_euler(EulerRot::XYZ, -0.85, 0.20, 0.15),
+        ),
+        WorkshopKind::LugWrench => (
+            Vec3::new(0.18, -0.24, -0.56),
+            Quat::from_euler(EulerRot::XYZ, 0.95, 0.12, 0.0),
+        ),
+        WorkshopKind::BottleJack(JackKind::Bottle2T) => (
+            Vec3::new(0.22, -0.28, -0.54),
+            Quat::from_euler(EulerRot::XYZ, 0.05, 0.45, 0.0),
+        ),
+        WorkshopKind::BottleJack(JackKind::Bottle5T) => (
+            Vec3::new(0.22, -0.32, -0.58),
+            Quat::from_euler(EulerRot::XYZ, 0.04, 0.35, 0.0),
+        ),
+        WorkshopKind::BottleJack(JackKind::FloorTrolley) => (
+            Vec3::new(0.0, -0.54, -0.96),
+            Quat::from_euler(EulerRot::XYZ, 0.08, 0.0, 0.0),
+        ),
+        WorkshopKind::WorkLamp => (
+            Vec3::new(0.30, -0.14, -0.48),
+            Quat::from_euler(EulerRot::XYZ, 0.08, 0.15, 0.0),
+        ),
+        WorkshopKind::OilDrainPan => (
+            Vec3::new(0.0, -0.33, -0.62),
+            Quat::from_euler(EulerRot::XYZ, 0.08, 0.0, 0.0),
+        ),
+        WorkshopKind::Jerrycan20L => (
+            Vec3::new(0.0, -0.30, -0.60),
+            Quat::from_euler(EulerRot::XYZ, 0.0, 0.0, 0.0),
+        ),
+        WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L => (
+            Vec3::new(0.24, -0.24, -0.52),
+            Quat::from_euler(EulerRot::XYZ, 0.0, -0.25, 0.0),
+        ),
+        WorkshopKind::Funnel => (
+            Vec3::new(0.22, -0.20, -0.44),
+            Quat::from_euler(EulerRot::XYZ, 0.15, 0.0, 0.0),
+        ),
+        WorkshopKind::Rag => (
+            Vec3::new(0.22, -0.20, -0.38),
+            Quat::from_euler(EulerRot::XYZ, 0.25, 0.35, 0.0),
+        ),
+        WorkshopKind::Toolbox | WorkshopKind::Backpack => (
+            Vec3::new(0.0, -0.32, -0.62),
+            Quat::from_euler(EulerRot::XYZ, 0.0, 0.15, 0.0),
+        ),
+        WorkshopKind::FootPump => (
+            Vec3::new(0.20, -0.28, -0.54),
+            Quat::from_euler(EulerRot::XYZ, 0.12, 0.25, 0.0),
+        ),
+        WorkshopKind::VehiclePart => (
+            Vec3::new(0.0, -0.30, -0.68),
+            Quat::IDENTITY,
+        ),
+    }
+}
+
+fn place_workshop_props(
+    mut commands: Commands,
+    mut queue: ResMut<WorkshopSpawnQueue>,
+    mut jack: ResMut<JackState>,
+) {
+    if queue.entities.is_empty() {
+        return;
+    }
+    let items: Vec<(String, Entity)> = queue.entities.drain(..).collect();
+    for (name, ent) in items {
+        let (kind, mass, vol, size, fluid_opt) = classify_workshop_item(&name);
+        let (pos, rot) = spawn_pose_for_item(&name);
+        let col_sz = collider_half_extents(size, kind);
+        let pretty = name
+            .trim_start_matches("Tool_")
+            .trim_start_matches("Item_")
+            .replace('_', " ");
+
+        // Unparent from GLB scene root so each item is an independent world-space RigidBody!
+        commands.entity(ent).remove::<ChildOf>().insert((
+            Name::new(name.clone()),
+            Transform::from_translation(pos).with_rotation(rot),
+            PhysicalItem {
+                label: pretty,
+                kind,
+                weight_kg: mass,
+                volume_l: vol,
+                size,
+                stowed_in: None,
+                hung_on: None,
+            },
+            RigidBody::Dynamic,
+            Collider::cuboid(col_sz.x, col_sz.y, col_sz.z),
+            // Items collide with World & other Items, NEVER pushing/launching the Player!
+            CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+            Mass(mass),
+            Friction::new(0.85),
+            Restitution::new(0.05),
+            LinearDamping(3.0),
+            AngularDamping(4.0),
+        ));
+
+        if let Some(fc) = fluid_opt {
+            commands.entity(ent).insert(fc);
+        }
+        if kind == WorkshopKind::OilDrainPan {
+            commands.entity(ent).insert(OilDrainPanMarker);
+        }
+        if let Some(jk) = kind.jack_kind() {
+            jack.register(ent, jk);
+        }
+        if kind == WorkshopKind::Backpack {
+            commands.entity(ent).insert(StorageContainer {
+                max_kg: 12.0,
+                max_volume_l: 14.0,
+                stored_items: Vec::new(),
+                allow_medium: false,
+            });
+        }
+        if kind == WorkshopKind::Toolbox {
+            commands.entity(ent).insert(StorageContainer {
+                max_kg: 18.0,
+                max_volume_l: 16.0,
+                stored_items: Vec::new(),
+                allow_medium: true,
+            });
+        }
+        if kind == WorkshopKind::WorkLamp {
+            let light = commands
+                .spawn((
+                    PortableWorkLampLight,
+                    PointLight {
+                        color: Color::srgb(1.0, 0.85, 0.56),
+                        intensity: 280_000.0,
+                        range: 16.0,
+                        radius: 0.09,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.16, 0.0),
+                ))
+                .id();
+            commands.entity(ent).add_child(light);
+        }
+    }
+}
+
+fn sync_held_item_transform(
+    time: Res<Time>,
+    mut hands: ResMut<HandsState>,
+    cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
+    items_q: Query<&PhysicalItem>,
+    mut tf_q: Query<(
+        &mut Transform,
+        Option<&mut Position>,
+        Option<&mut Rotation>,
+        Option<&mut LinearVelocity>,
+        Option<&mut AngularVelocity>,
+    )>,
+) {
+    let dt = time.delta_secs();
+    if hands.toast_timer > 0.0 {
+        hands.toast_timer = (hands.toast_timer - dt).max(0.0);
+    }
+    if hands.use_anim_timer > 0.0 {
+        hands.use_anim_timer = (hands.use_anim_timer - dt).max(0.0);
+    }
+
+    let Some(held_ent) = hands.main_hand else {
+        return;
+    };
+    let Ok(cam_gtf) = cam_q.single() else {
+        return;
+    };
+    let Ok(item) = items_q.get(held_ent) else {
+        hands.main_hand = None;
+        return;
+    };
+
+    let t = time.elapsed_secs();
+    let heavy_mul = (item.weight_kg / 18.0).clamp(0.15, 1.35);
+    let sway_x = (t * 2.2).sin() * 0.005 * heavy_mul;
+    let sway_y = (t * 4.4).cos() * 0.004 * heavy_mul;
+
+    let (base_offset, base_rot) = if item.kind == WorkshopKind::VehiclePart {
+        held_pose_for_part(&item.label)
+    } else {
+        held_pose_for(item.kind)
+    };
+    let target_offset = base_offset + Vec3::new(sway_x, sway_y, 0.0);
+
+    // Wrench turning / screwdriver / rag wiping / fluid pouring animation!
+    let turn_angle = if hands.use_anim_timer > 0.0 {
+        (hands.use_anim_timer * std::f32::consts::TAU * 2.4).sin() * 0.65
+    } else {
+        0.0
+    };
+    let pour_rot = Quat::from_rotation_x(-hands.pour_tilt * 1.25);
+
+    let cam_tf = cam_gtf.compute_transform();
+    let want_pos = cam_tf.transform_point(target_offset);
+    let want_rot = cam_tf.rotation * pour_rot * Quat::from_rotation_z(turn_angle) * base_rot;
+
+    // Sync BOTH Transform AND Avian3D Position/Rotation so physics NEVER overwrites the held item!
+    if let Ok((mut tf, pos_opt, rot_opt, lv_opt, av_opt)) = tf_q.get_mut(held_ent) {
+        tf.translation = want_pos;
+        tf.rotation = want_rot;
+        if let Some(mut p) = pos_opt {
+            p.0 = want_pos;
+        }
+        if let Some(mut r) = rot_opt {
+            r.0 = want_rot;
+        }
+        if let Some(mut lv) = lv_opt {
+            lv.0 = Vec3::ZERO;
+        }
+        if let Some(mut av) = av_opt {
+            av.0 = Vec3::ZERO;
+        }
+    }
+}
+
+/// Vertical lift of the unlatched engine doghouse cover (it is lifted straight up, not tilted).
+const ENGINE_DOGHOUSE_LIFT_M: f32 = 0.40;
+
+fn animate_hinges_and_jack(
+    time: Res<Time>,
+    jack: Res<JackState>,
+    mut hinges: Query<(&mut HingePart, &mut Transform)>,
+    mut pistons: Query<(&JackPiston, &ChildOf, &mut Transform), Without<HingePart>>,
+    mut arms: Query<(&JackArmPivot, &ChildOf, &mut Transform), (Without<HingePart>, Without<JackPiston>)>,
+) {
+    let dt = time.delta_secs();
+    for (mut h, mut tf) in &mut hinges {
+        let target = if h.is_open { 1.0 } else { 0.0 };
+        if (h.progress - target).abs() > 0.002 {
+            let prev_progress = h.progress;
+            h.progress = (h.progress + (target - h.progress) * (dt * 5.2).min(1.0)).clamp(0.0, 1.0);
+            if h.kind == HingeKind::EngineDoghouse {
+                // The cover now also encloses the radiator box + hoses (it extends ~0.28 m ahead of the old
+                // hinge line), so a tilt would swing the front wall into the dash/radiator. Lift it straight up.
+                tf.translation.y += (h.progress - prev_progress) * ENGINE_DOGHOUSE_LIFT_M;
+            } else {
+                let rot_delta = Quat::from_axis_angle(h.axis, h.open_angle_rad * h.progress);
+                tf.rotation = h.closed_rotation * rot_delta;
+            }
+        }
+    }
+
+    for (p, parent, mut tf) in &mut pistons {
+        let lift = jack
+            .jacks
+            .iter()
+            .find(|j| j.entity == parent.parent())
+            .map(|j| j.lift_height)
+            .unwrap_or_else(|| jack.lift_for_kind(p.jack_kind));
+        tf.translation.y = p.base_y + lift * 0.72;
+    }
+
+    for (a, parent, mut tf) in &mut arms {
+        let frac = jack
+            .jacks
+            .iter()
+            .find(|j| j.entity == parent.parent())
+            .map(|j| (j.lift_height / j.max_lift).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let target = a.closed_rotation * Quat::from_rotation_x(a.max_angle_rad * frac);
+        tf.rotation = tf.rotation.slerp(target, (dt * 8.0).min(1.0));
+    }
+    // Dynamic Bukhanka chassis lift under every active jack is applied physically
+    // via `forces.apply_force_at_point` in `SuspensionPhysicsPlugin`!
+}
+
+#[derive(SystemParam)]
+struct MechQueries<'w, 's> {
+    jack_preview: Res<'w, super::socket_behaviour::JackPreviewState>,
+    jack_pad_hint: ResMut<'w, super::socket_behaviour::JackPadHintState>,
+    bolt_warn: ResMut<'w, super::socket_behaviour::RemainingBoltsHighlight>,
+    items_q: Query<'w, 's, (&'static mut PhysicalItem, Option<&'static mut FluidContainer>, Option<&'static mut Visibility>, Option<&'static mut Transform>)>,
+    bolts_q: Query<'w, 's, (&'static mut BoltSocket, Option<&'static Children>)>,
+    bolt_tf_q: Query<'w, 's, &'static mut Transform, (Without<PhysicalItem>, Without<SpillDecal>)>,
+    conns_q: Query<'w, 's, &'static mut WiringConnector>,
+    hinges_q: Query<'w, 's, &'static mut HingePart>,
+    gates_q: Query<'w, 's, &'static mut GarageGate>,
+    hooks_q: Query<'w, 's, (&'static mut WorkLampHook, &'static GlobalTransform)>,
+    spills_q: Query<'w, 's, (Entity, &'static mut SpillDecal, &'static mut Transform), (Without<PhysicalItem>, Without<BoltSocket>)>,
+    parts_q: Query<'w, 's, &'static mut DetachablePart>,
+    tires_q: Query<'w, 's, &'static mut super::tire_physics::TireState>,
+    ctrls_q: Query<'w, 's, &'static CabControl>,
+    asm_q: Query<'w, 's, &'static PartAssemblySocket>,
+}
+
+fn sync_bolt_mesh_transform(
+    bolt: &BoltSocket,
+    bolt_tf_q: &mut Query<&mut Transform, (Without<PhysicalItem>, Without<SpillDecal>)>,
+) {
+    let Some(b_ent) = bolt.bolt_entity else {
+        return;
+    };
+    if let Ok(mut btf) = bolt_tf_q.get_mut(b_ent) {
+        let loose_frac = (1.0 - bolt.tightness).clamp(0.0, 1.0);
+        // Back bolt out smoothly along its verified local +Y extraction axis (2.2 cm full travel)
+        // and rotate deterministically by 2.5 turns with zero quaternion drift!
+        btf.translation = bolt.rest_local_pos + Vec3::Y * (loose_frac * 0.022);
+        btf.rotation = bolt.rest_local_rot * Quat::from_rotation_y(loose_frac * std::f32::consts::TAU * 2.5);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bolt_turn(
+    bolt_ent: Entity,
+    held_kind: Option<WorkshopKind>,
+    loosening: bool,
+    from_hold: bool,
+    jack: &JackState,
+    hands: &mut HandsState,
+    mq: &mut MechQueries,
+) -> bool {
+    let Ok((mut bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
+        return false;
+    };
+    if let Some(corner) = bolt.is_wheel_lug {
+        if !jack.is_corner_lifted(corner, 0.14) {
+            if !from_hold {
+                mq.jack_pad_hint.trigger(corner, 5.0);
+                hands.notify("Axle on ground! Place a Bottle Jack (2T/5T) or Trolley Jack on the glowing GREEN pad & pump (G)!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+            return false;
+        }
+        if held_kind != Some(WorkshopKind::LugWrench) {
+            if !from_hold {
+                hands.notify("Requires Cross Lug Wrench (Tool_LugWrench_Cross)!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+            return false;
+        }
+    } else if bolt.is_hose_clamp {
+        if held_kind != Some(WorkshopKind::Screwdriver) {
+            if !from_hold {
+                hands.notify("Requires Flat Screwdriver for hose clamp!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+            return false;
+        }
+    } else {
+        let tool_ok = matches!(
+            held_kind,
+            Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
+        ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13);
+        if !tool_ok {
+            if !from_hold {
+                hands.notify(format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+            return false;
+        }
+    }
+
+    let step = 0.25_f32;
+    let prev = bolt.tightness;
+    let next = if loosening {
+        (prev - step).max(0.0)
+    } else {
+        (prev + step).min(1.0)
+    };
+    if (next - prev).abs() < 0.001 {
+        if !from_hold {
+            hands.notify(if loosening {
+                "Bolt already loose (0%) — unbolt remaining or pull part off!"
+            } else {
+                "Bolt fully tightened (100%)!"
+            });
+            hands.push_sfx(MechanicSfx::SwitchClick);
+        }
+        return false;
+    }
+
+    bolt.tightness = next;
+    sync_bolt_mesh_transform(&bolt, &mut mq.bolt_tf_q);
+    hands.use_anim_timer = 0.26;
+    hands.push_sfx(MechanicSfx::RatchetClick);
+    hands.notify(format!(
+        "{} {}mm  |  Tightness {:.0}%",
+        if loosening { "Loosened" } else { "Tightened" },
+        bolt.wrench_mm,
+        bolt.tightness * 100.0
+    ));
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_mechanic_interactions(
+    mut commands: Commands,
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    capture: Res<super::player::LookCaptureState>,
+    target: Res<InteractionTarget>,
+    mut hands: ResMut<HandsState>,
+    mut jack: ResMut<JackState>,
+    mut lights: ResMut<GarageLightsState>,
+    mut fluids: ResMut<VehicleFluids>,
+    mut engine: ResMut<super::engine_sim::EngineSimState>,
+    mut cab: ResMut<CabControlsState>,
+    registry: Res<BukhankaRegistry>,
+    cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
+    fluid_assets: Option<Res<FluidAssets>>,
+    mut mq: MechQueries,
+) {
+    if !capture.captured {
+        hands.pour_tilt = (hands.pour_tilt - time.delta_secs() * 5.0).max(0.0);
+        fluids.pouring_active = false;
+        return;
+    }
+
+    let dt = time.delta_secs();
+    let interact_tap = mouse.just_pressed(MouseButton::Left)
+        || (!engine.driving_mode && keys.just_pressed(KeyCode::KeyE));
+    let interact_hold = !engine.driving_mode && (keys.pressed(KeyCode::KeyR) || mouse.pressed(MouseButton::Left));
+
+    // Allow clicking CabControls, Hinges & FuelValve while seated in the driver seat!
+    if engine.driving_mode {
+        hands.pour_tilt = (hands.pour_tilt - dt * 5.0).max(0.0);
+        fluids.pouring_active = false;
+        if interact_tap
+            && let Some(t_ent) = target.entity
+        {
+            match target.kind {
+                InteractKind::CabControl => {
+                    if let Ok(ctrl) = mq.ctrls_q.get(t_ent) {
+                        trigger_cab_control(
+                            ctrl.kind,
+                            &mut cab,
+                            &mut engine,
+                            &mut fluids,
+                            &mut hands,
+                            keys.pressed(KeyCode::ShiftLeft),
+                        );
+                    }
+                }
+                InteractKind::Hinge => {
+                    if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
+                        if h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched() {
+                            let rem = cab.latched_count();
+                            hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+                            hands.push_sfx(MechanicSfx::ErrorBuzz);
+                        } else {
+                            h.is_open = !h.is_open;
+                            hands.push_sfx(MechanicSfx::DoorSlam);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    // Continuous fluid pouring when holding Left Click / R while holding a fluid canister!
+    let mut did_pour = false;
+    if interact_hold
+        && let Some(held_ent) = hands.main_hand
+        && let Ok((item, Some(mut cont), _, _)) = mq.items_q.get_mut(held_ent)
+        && matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)
+        && cont.liters > 0.01
+    {
+        did_pour = true;
+        hands.pour_tilt = (hands.pour_tilt + dt * 5.0).min(1.0);
+        let rate = if item.kind == WorkshopKind::Jerrycan20L { 0.85 } else { 0.45 };
+        let poured = (rate * dt).min(cont.liters);
+        cont.liters -= poured;
+        fluids.pouring_active = true;
+        fluids.active_pour_kind = Some(cont.kind);
+
+        // Route into matching open filler if looking at it, else emit gravity stream!
+        let mut caught_by_filler = false;
+        if target.kind == InteractKind::FluidPoint {
+            match (cont.kind, target.title.as_str()) {
+                (FluidKind::MotorOil, s) if s.contains("Oil Filler") => {
+                    fluids.oil_liters = (fluids.oil_liters + poured).min(fluids.oil_max_liters);
+                    caught_by_filler = true;
+                }
+                (FluidKind::Coolant, s) if s.contains("Radiator") => {
+                    fluids.coolant_liters = (fluids.coolant_liters + poured).min(fluids.coolant_max_liters);
+                    caught_by_filler = true;
+                }
+                (FluidKind::Gasoline, s) if s.contains("Left Fuel") => {
+                    fluids.fuel_left_liters = (fluids.fuel_left_liters + poured).min(fluids.fuel_tank_max);
+                    caught_by_filler = true;
+                }
+                (FluidKind::Gasoline, s) if s.contains("Right Fuel") => {
+                    fluids.fuel_right_liters = (fluids.fuel_right_liters + poured).min(fluids.fuel_tank_max);
+                    caught_by_filler = true;
+                }
+                _ => {}
+            }
+        }
+        if let Ok(cam_gtf) = cam_q.single() {
+            let origin = cam_gtf.transform_point(Vec3::new(0.14, -0.18, -0.68));
+            let fwd = cam_gtf.forward().as_vec3();
+            let vol = if caught_by_filler { 0.0 } else { poured };
+            if vol > 0.0 || (time.elapsed_secs() * 14.0).fract() < 0.35 {
+                spawn_pour_stream(&mut commands, fluid_assets.as_ref(), cont.kind, origin, fwd, vol);
+            }
+        }
+        fluids.drip_sound_accum += dt;
+        if fluids.drip_sound_accum > 0.32 {
+            fluids.drip_sound_accum = 0.0;
+            hands.push_sfx(MechanicSfx::PourGlug);
+        }
+    }
+    if !did_pour {
+        hands.pour_tilt = (hands.pour_tilt - dt * 5.0).max(0.0);
+        fluids.pouring_active = false;
+    }
+
+    // Pump (`G`) or lower (`Shift+G`) the nearest placed hydraulic jack (2T Bottle, 5T Bottle, or Trolley Floor Jack)!
+    if keys.just_pressed(KeyCode::KeyG)
+        && let Ok(cam_gtf) = cam_q.single()
+    {
+        let cam_pos = cam_gtf.translation();
+        let lowering = keys.pressed(KeyCode::ShiftLeft);
+        // Find nearest placed jack within 3.2 m (or explicitly aimed at).
+        let nearest_idx = jack
+            .jacks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, aj)| {
+                let (_, _, _, Some(jtf)) = mq.items_q.get(aj.entity).ok()? else {
+                    return None;
+                };
+                let d = cam_pos.distance(jtf.translation);
+                if target.entity == Some(aj.entity) || d < 3.2 {
+                    Some((idx, d, jtf.translation))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+
+        if let Some((idx, _, p_world)) = nearest_idx {
+            let aj = &mut jack.jacks[idx];
+            if lowering {
+                aj.lift_height = (aj.lift_height - aj.step_lift).max(0.0);
+                if aj.lift_height <= 0.005 {
+                    aj.lift_height = 0.0;
+                    aj.placed_corner = None;
+                    aj.lift_axle_pair = None;
+                    hands.notify(format!("{} lowered onto ground.", aj.kind.specs().3));
+                    hands.push_sfx(MechanicSfx::DoorSlam);
+                } else {
+                    hands.notify(format!("{} lowered to {:.0} cm", aj.kind.specs().3, aj.lift_height * 100.0));
+                    hands.push_sfx(MechanicSfx::SwitchClick);
+                }
+            } else if aj.lift_height < aj.max_lift - 0.005 {
+                aj.lift_height = (aj.lift_height + aj.step_lift).min(aj.max_lift);
+                let p_local = Vec2::new(p_world.x - engine.veh_pos.x, p_world.z - engine.veh_pos.z);
+                if aj.kind == JackKind::FloorTrolley && p_local.x.abs() < 0.38 && (0.78..=1.55).contains(&p_local.y.abs()) {
+                    let is_front = p_local.y >= 0.0;
+                    aj.lift_axle_pair = Some(is_front);
+                    aj.placed_corner = None;
+                    hands.notify(format!(
+                        "{} pumped: {} Axle lifted {:.0} cm (both wheels!)",
+                        aj.kind.specs().3,
+                        if is_front { "Front" } else { "Rear" },
+                        aj.lift_height * 100.0
+                    ));
+                    hands.push_sfx(MechanicSfx::JackPump);
+                } else {
+                    let corners = [
+                        (WheelCorner::FrontLeft, Vec2::new(-0.72, 1.15)),
+                        (WheelCorner::FrontRight, Vec2::new(0.72, 1.15)),
+                        (WheelCorner::RearLeft, Vec2::new(-0.72, -1.15)),
+                        (WheelCorner::RearRight, Vec2::new(0.72, -1.15)),
+                    ];
+                    let nearest_c = corners
+                        .into_iter()
+                        .min_by(|a, b| (a.1 - p_local).length().total_cmp(&(b.1 - p_local).length()));
+                    if let Some((corner, cp)) = nearest_c
+                        && (cp - p_local).length() < 1.35
+                    {
+                        aj.placed_corner = Some(corner);
+                        aj.lift_axle_pair = None;
+                        hands.notify(format!(
+                            "{} pumped: {:?} lifted {:.0} cm (Shift+G: lower)",
+                            aj.kind.specs().3,
+                            corner,
+                            aj.lift_height * 100.0
+                        ));
+                        hands.push_sfx(MechanicSfx::JackPump);
+                    } else {
+                        hands.notify("Place Jack on a GREEN axle/frame zone first!");
+                        hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    }
+                }
+            } else {
+                hands.notify(format!("{} at max lift ({:.0} cm) — Shift+G to lower!", aj.kind.specs().3, aj.max_lift * 100.0));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+            return;
+        }
+    }
+
+    // Continuous hold-to-turn on bolts (LMB / E / R; hold ShiftLeft or ShiftRight to loosen)!
+    let held_kind_now = hands
+        .main_hand
+        .and_then(|e| mq.items_q.get(e).ok().map(|(p, _, _, _)| p.kind));
+    let loosening_now = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let bolt_hold = !engine.driving_mode
+        && (mouse.pressed(MouseButton::Left) || keys.pressed(KeyCode::KeyE) || keys.pressed(KeyCode::KeyR));
+    if target.kind == InteractKind::Bolt && let Some(b_ent) = target.entity {
+        let tap_bolt = interact_tap || keys.just_pressed(KeyCode::KeyR);
+        if tap_bolt {
+            let turned = apply_bolt_turn(b_ent, held_kind_now, loosening_now, false, &jack, &mut hands, &mut mq);
+            hands.bolt_repeat_timer = if turned { 0.24 } else { 0.40 };
+            return;
+        } else if bolt_hold {
+            hands.bolt_repeat_timer -= dt;
+            if hands.bolt_repeat_timer <= 0.0 {
+                let turned = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &jack, &mut hands, &mut mq);
+                hands.bolt_repeat_timer = if turned { 0.17 } else { 0.35 };
+            }
+            return;
+        } else {
+            hands.bolt_repeat_timer = 0.0;
+        }
+    } else {
+        hands.bolt_repeat_timer = 0.0;
+    }
+
+    if !interact_tap {
+        return;
+    }
+
+    // Place held hydraulic Jack straight onto the floor when aiming at a GREEN or RED placement ghost!
+    if target.kind == InteractKind::JackPlacement
+        && let Some(held_ent) = hands.main_hand
+        && let Ok((p, _, _, _)) = mq.items_q.get(held_ent)
+        && let Some(jk) = p.kind.jack_kind()
+    {
+        if !mq.jack_preview.valid {
+            hands.notify(mq.jack_preview.reason.clone());
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
+            return;
+        }
+        commands.entity(held_ent).remove::<Sensor>().insert((
+            RigidBody::Dynamic,
+            Position(mq.jack_preview.world_pos),
+            Rotation(mq.jack_preview.world_rot),
+            CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+        ));
+        if let Ok((_, _, vis_opt, tf_opt)) = mq.items_q.get_mut(held_ent) {
+            if let Some(mut v) = vis_opt {
+                *v = Visibility::Visible;
+            }
+            if let Some(mut tf) = tf_opt {
+                tf.translation = mq.jack_preview.world_pos;
+                tf.rotation = mq.jack_preview.world_rot;
+            }
+        }
+        jack.register(held_ent, jk);
+        if let Some(aj) = jack.jacks.iter_mut().find(|j| j.entity == held_ent) {
+            aj.placed_corner = mq.jack_preview.corner;
+            aj.lift_axle_pair = mq.jack_preview.lift_axle_pair;
+            aj.lift_height = 0.0;
+        }
+        hands.main_hand = None;
+        hands.push_sfx(MechanicSfx::MetalDrop);
+        hands.notify(format!(
+            "Placed {} at {} — G: pump · Shift+G: lower!",
+            jk.specs().3,
+            mq.jack_preview.zone_label
+        ));
+        return;
+    }
+
+    let Some(t_ent) = target.entity else {
+        return;
+    };
+
+    let held_kind = hands
+        .main_hand
+        .and_then(|e| mq.items_q.get(e).ok().map(|(p, _, _, _)| p.kind));
+
+    match target.kind {
+        InteractKind::Item => {
+            // Toggle Toolbox lid / Backpack flap if clicking directly while empty-handed or holding non-storable.
+            if let Ok(mut hinge) = mq.hinges_q.get_mut(t_ent) {
+                hinge.is_open = !hinge.is_open;
+                hands.push_sfx(MechanicSfx::BackpackZip);
+                return;
+            }
+            if hands.main_hand.is_some() {
+                hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
+            // Pick up physical item into hand!
+            if let Ok((mut item, _, vis_opt, _)) = mq.items_q.get_mut(t_ent) {
+                item.stowed_in = None;
+                if let Some(hook_ent) = item.hung_on.take()
+                    && let Ok((mut h, _)) = mq.hooks_q.get_mut(hook_ent)
+                {
+                    h.occupied = None;
+                }
+                if item.kind.is_jack() {
+                    jack.clear_entity(t_ent);
+                }
+                if let Some(mut vis) = vis_opt {
+                    *vis = Visibility::Visible;
+                }
+                // Make held item a non-colliding Sensor AND disable sleeping so physics holds it strictly in hand!
+                commands.entity(t_ent).insert((
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                ));
+                hands.main_hand = Some(t_ent);
+                let clean_lbl = item
+                    .label
+                    .trim_start_matches("Part_Body_")
+                    .trim_start_matches("Part_UMZ417_")
+                    .trim_start_matches("Part_Drive_")
+                    .trim_start_matches("Part_Elec_")
+                    .trim_start_matches("Part_")
+                    .replace('_', " ");
+                hands.notify(format!("Picked up {clean_lbl} ({:.1} kg) — Q: Place anywhere", item.weight_kg));
+            }
+        }
+        InteractKind::LightSwitch => {
+            lights.on = !lights.on;
+            hands.push_sfx(MechanicSfx::SwitchClick);
+            hands.notify(if lights.on { "Shop lamps ON" } else { "Shop lamps OFF" });
+        }
+        InteractKind::Gate => {
+            if let Ok(mut g) = mq.gates_q.get_mut(t_ent) {
+                g.is_open = !g.is_open;
+                hands.push_sfx(MechanicSfx::DoorSlam);
+                hands.notify(if g.is_open { "Garage gate opened" } else { "Garage gate closed" });
+            }
+        }
+        InteractKind::DoorHandle => {
+            if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
+                h.is_open = !h.is_open;
+                hands.push_sfx(MechanicSfx::SwitchClick);
+            }
+        }
+        InteractKind::Hinge => {
+            // If ALL bolts on this door / engine doghouse / glovebox are unbolted, clicking its body
+            // physically detaches the ENTIRE panel straight into your hands!
+            let detach_info = mq.parts_q.get(t_ent).ok().and_then(|p| {
+                let is_detachable_hinge = p.installed
+                    && (p.name.starts_with("Part_Body_Door_")
+                        || p.name.starts_with("Part_Body_CargoDoor")
+                        || p.name.starts_with("Part_Body_RearDoor")
+                        || p.name == "Part_Body_EngineDoghouse"
+                        || p.name == "Part_Body_GloveboxLid");
+                let all_loose = !p.required_bolts.is_empty()
+                    && p.required_bolts
+                        .iter()
+                        .all(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness < 0.05));
+                if is_detachable_hinge && all_loose {
+                    Some((p.name.clone(), p.mass_kg, p.mount_parent, p.mount_local_tf, p.required_bolts.clone()))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((name, mass_kg, mount_parent, mount_local_tf, req_bolts)) = detach_info {
+                if name == "Part_Body_EngineDoghouse" && !cab.all_doghouse_unlatched() {
+                    let rem = cab.latched_count();
+                    hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                if hands.main_hand.is_some() {
+                    hands.notify("Hands full! Place/Drop (Q) current item to pull this panel off.");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
+                    p.installed = false;
+                }
+                for b_ent in req_bolts {
+                    commands.entity(b_ent).insert((
+                        Visibility::Hidden,
+                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    ));
+                }
+                let init_tf = cam_q
+                    .single()
+                    .map(|g| {
+                        let ctf = g.compute_transform();
+                        let (bo, br) = held_pose_for_part(&name);
+                        Transform::from_translation(ctf.transform_point(bo))
+                            .with_rotation(ctf.rotation * br)
+                    })
+                    .unwrap_or(Transform::IDENTITY);
+                let (_cat, half, _snap_r) = super::socket_behaviour::part_socket_spec(&name);
+                let col_sz = half.clamp(Vec3::splat(0.05), Vec3::new(0.95, 0.65, 0.55));
+                commands.entity(t_ent).remove::<ChildOf>();
+                commands.entity(t_ent).insert((
+                    init_tf,
+                    Position(init_tf.translation),
+                    Rotation(init_tf.rotation),
+                    LinearVelocity::ZERO,
+                    AngularVelocity::ZERO,
+                    PhysicalItem {
+                        label: name.clone(),
+                        kind: WorkshopKind::VehiclePart,
+                        weight_kg: mass_kg,
+                        volume_l: (mass_kg * 0.55).clamp(0.4, 24.0),
+                        size: ItemSizeClass::Heavy,
+                        stowed_in: None,
+                        hung_on: None,
+                    },
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    Mass(mass_kg.max(1.0)),
+                ));
+                commands.entity(t_ent).insert((
+                    Friction::new(0.85),
+                    Restitution::new(0.05),
+                    LinearDamping(3.0),
+                    AngularDamping(4.0),
+                    Collider::cuboid(col_sz.x * 2.0, col_sz.y * 2.0, col_sz.z * 2.0),
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    Visibility::Visible,
+                ));
+                spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
+                hands.main_hand = Some(t_ent);
+                hands.push_sfx(MechanicSfx::MetalDrop);
+                hands.notify(format!("Removed {} into hands! Q: Place anywhere  ·  Green socket: Reinstall", name.trim_start_matches("Part_Body_").replace('_', " ")));
+                return;
+            }
+
+            if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
+                // Aiming at or clicking a bolted door/doghouse/glovebox ALWAYS lights up its hinge
+                // fasteners: a panel that silently refuses to come off is unusable in a sim.
+                if let Ok(p) = mq.parts_q.get(t_ent)
+                    && p.installed
+                    && !p.required_bolts.is_empty()
+                {
+                    let tight: Vec<Entity> = p
+                        .required_bolts
+                        .iter()
+                        .copied()
+                        .filter(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness >= 0.05))
+                        .collect();
+                    if !tight.is_empty() {
+                        let rem = tight.len();
+                        let tot = p.required_bolts.len();
+                        let mm = tight
+                            .first()
+                            .and_then(|be| mq.bolts_q.get(*be).ok())
+                            .map(|(b, _)| b.wrench_mm)
+                            .unwrap_or(13);
+                        mq.bolt_warn.trigger(tight, 6.0);
+                        hands.notify(format!(
+                            "{rem}/{tot} hinge fasteners still tight — {mm}mm wrench (glowing amber). Unbolt them all, then E to lift the panel off!"
+                        ));
+                        hands.push_sfx(MechanicSfx::RatchetClick);
+                        if !h.is_open {
+                            h.is_open = true;
+                            hands.push_sfx(MechanicSfx::DoorSlam);
+                        }
+                        return;
+                    }
+                }
+                if h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched() {
+                    let rem = cab.latched_count();
+                    hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                } else {
+                    h.is_open = !h.is_open;
+                    hands.push_sfx(MechanicSfx::DoorSlam);
+                }
+            }
+        }
+        InteractKind::CabControl => {
+            if let Ok(ctrl) = mq.ctrls_q.get(t_ent) {
+                trigger_cab_control(
+                    ctrl.kind,
+                    &mut cab,
+                    &mut engine,
+                    &mut fluids,
+                    &mut hands,
+                    keys.pressed(KeyCode::ShiftLeft),
+                );
+            }
+        }
+        InteractKind::AssemblySocket => {
+            // Allow swapping a fresh Spare Wheel directly onto an unbolted wheel socket!
+            if let Ok(asm) = mq.asm_q.get(t_ent)
+                && asm.part_name.starts_with("Part_Wheel_Rim_")
+                && let Some(held_ent) = hands.main_hand
+                && mq.parts_q.get(held_ent).is_ok_and(|p| p.name == "Part_Wheel_Spare")
+            {
+                let rim_ent = asm.part_entity;
+                let mount_tf = asm.mount_local_tf;
+                let mount_parent = asm.mount_parent;
+                commands.entity(rim_ent).insert((mount_tf, Visibility::Inherited, RigidBody::Static));
+                if let Some(parent) = mount_parent {
+                    commands.entity(parent).add_child(rim_ent);
+                }
+                if let Ok(mut p) = mq.parts_q.get_mut(rim_ent) {
+                    p.installed = true;
+                }
+                if let Ok(mut t) = mq.tires_q.get_mut(rim_ent) {
+                    t.punctured = false;
+                    t.leak_rate_bar_s = 0.0;
+                    t.pressure_bar = t.target_bar;
+                    t.tread_wear = 0.02;
+                    t.recompute_grip();
+                }
+                commands.entity(held_ent).insert(Visibility::Hidden);
+                commands.entity(t_ent).despawn();
+                hands.main_hand = None;
+                hands.push_sfx(MechanicSfx::MetalDrop);
+                hands.notify("Swapped in Spare Wheel (2.2 bar fresh tire)! Bolt 5 lug nuts.");
+                return;
+            }
+            let Ok(asm) = mq.asm_q.get(t_ent) else {
+                return;
+            };
+            if hands.main_hand != Some(asm.part_entity) {
+                hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
+            let part_ent = asm.part_entity;
+            let mount_tf = asm.mount_local_tf;
+            let mount_parent = asm.mount_parent;
+            let part_label = asm.part_name.replace('_', " ");
+            let mut cur_child_bolts: Vec<Entity> = Vec::new();
+            if let Ok(req_bolts) = mq.parts_q.get(part_ent).map(|p| p.required_bolts.clone()) {
+                cur_child_bolts = req_bolts;
+            }
+            commands.entity(part_ent).remove::<(
+                PhysicalItem,
+                RigidBody,
+                SleepingDisabled,
+                Position,
+                Rotation,
+                LinearVelocity,
+                AngularVelocity,
+                Mass,
+                Friction,
+                Restitution,
+                LinearDamping,
+                AngularDamping,
+            )>();
+            commands.entity(part_ent).insert((
+                mount_tf,
+                Visibility::Inherited,
+                Sensor,
+                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+            ));
+            if let Some(parent) = mount_parent {
+                commands.entity(parent).add_child(part_ent);
+            }
+            // Restore bolt sockets on the reinstalled part (finger-loose 0.0 so player tightens them!)
+            // Keep internal differential cover/pinion bolts intact on live axles.
+            let is_axle = part_label.starts_with("Part_Axle_");
+            for b_ent in cur_child_bolts {
+                if let Ok((mut b, _)) = mq.bolts_q.get_mut(b_ent) {
+                    if !is_axle {
+                        b.tightness = 0.0;
+                        sync_bolt_mesh_transform(&b, &mut mq.bolt_tf_q);
+                    }
+                }
+                commands.entity(b_ent).insert((
+                    Visibility::Inherited,
+                    Sensor,
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                ));
+            }
+            if let Ok(mut p) = mq.parts_q.get_mut(part_ent) {
+                p.installed = true;
+            }
+            commands.entity(t_ent).despawn();
+            hands.main_hand = None;
+            hands.push_sfx(MechanicSfx::MetalDrop);
+            hands.notify(format!("Installed {}! Tighten its bolts.", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
+        }
+        InteractKind::DriverSeat => {
+            // Shift+E/Click on an unbolted driver seat pulls it out into hands; normal E/Click sits to drive!
+            let shift_held = keys.pressed(KeyCode::ShiftLeft);
+            if shift_held
+                && let Ok(p) = mq.parts_q.get(t_ent)
+                && p.installed
+                && !p.required_bolts.is_empty()
+            {
+                let tight: Vec<Entity> = p
+                    .required_bolts
+                    .iter()
+                    .copied()
+                    .filter(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness >= 0.05))
+                    .collect();
+                if !tight.is_empty() {
+                    let rem = tight.len();
+                    let tot = p.required_bolts.len();
+                    mq.bolt_warn.trigger(tight, 5.0);
+                    hands.notify(format!("Unbolt {rem}/{tot} seat fasteners first (Shift + Click)!"));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                if hands.main_hand.is_none() {
+                    let (name, mass_kg, mount_parent, mount_local_tf, req_bolts) = (
+                        p.name.clone(),
+                        p.mass_kg,
+                        p.mount_parent,
+                        p.mount_local_tf,
+                        p.required_bolts.clone(),
+                    );
+                    if let Ok(mut pm) = mq.parts_q.get_mut(t_ent) {
+                        pm.installed = false;
+                    }
+                    for b_ent in req_bolts {
+                        commands.entity(b_ent).insert((Visibility::Hidden, CollisionLayers::new(SimLayer::Item, LayerMask::NONE)));
+                    }
+                    commands.entity(t_ent).remove::<ChildOf>().insert((
+                        PhysicalItem {
+                            label: name.clone(),
+                            kind: WorkshopKind::VehiclePart,
+                            weight_kg: mass_kg,
+                            volume_l: 14.0,
+                            size: ItemSizeClass::Heavy,
+                            stowed_in: None,
+                            hung_on: None,
+                        },
+                        RigidBody::Kinematic,
+                        Sensor,
+                        SleepingDisabled,
+                        Collider::cuboid(0.45, 0.72, 0.52),
+                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                        Visibility::Visible,
+                    ));
+                    spawn_assembly_socket(&mut commands, t_ent, name, mount_parent, mount_local_tf);
+                    hands.main_hand = Some(t_ent);
+                    hands.push_sfx(MechanicSfx::MetalDrop);
+                    hands.notify("Removed Driver Seat into hands!");
+                    return;
+                }
+            }
+            engine.driving_mode = true;
+            engine.cab_toggle_cooldown = 0.40;
+            hands.notify("In Cab!  I: Ignition  Hold X: Starter  Q/E: Gear  Space: Brake  WASD: Drive  F: Exit");
+        }
+        InteractKind::LampHook => {
+            if let Some(held_ent) = hands.main_hand
+                && held_kind == Some(WorkshopKind::WorkLamp)
+                && let Ok((mut hook, hgtf)) = mq.hooks_q.get_mut(t_ent)
+                && hook.occupied.is_none()
+            {
+                let hpos = hgtf.translation() - Vec3::new(0.0, 0.24, 0.0);
+                if let Ok((mut item, _, _, tf_opt)) = mq.items_q.get_mut(held_ent) {
+                    item.hung_on = Some(t_ent);
+                    hook.occupied = Some(held_ent);
+                    commands.entity(held_ent).insert((
+                        RigidBody::Kinematic,
+                        Position(hpos),
+                        Rotation(Quat::IDENTITY),
+                        Sensor,
+                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    ));
+                    if let Some(mut tf) = tf_opt {
+                        tf.translation = hpos;
+                        tf.rotation = Quat::IDENTITY;
+                    }
+                    hands.main_hand = None;
+                    hands.notify(format!("Hung Work Lamp on {}", hook.label));
+                    hands.push_sfx(MechanicSfx::MetalDrop);
+                }
+            } else {
+                hands.notify("Hold Work Lamp to hang on this hook.");
+            }
+        }
+        InteractKind::Bolt => {
+            // Handled above with continuous hold-to-turn & thread extraction.
+        }
+        InteractKind::Connector => {
+            if let Ok(mut conn) = mq.conns_q.get_mut(t_ent) {
+                conn.connected = !conn.connected;
+                hands.push_sfx(MechanicSfx::SwitchClick);
+                hands.notify(format!(
+                    "{}: {}",
+                    conn.name.trim_start_matches("Conn_"),
+                    if conn.connected { "Connected" } else { "Disconnected" }
+                ));
+            }
+        }
+        InteractKind::FluidPoint => {
+            if target.title.contains("Drain Plug") {
+                if held_kind == Some(WorkshopKind::Wrench(17)) || held_kind == Some(WorkshopKind::Wrench(19)) {
+                    fluids.oil_drain_plug_open = !fluids.oil_drain_plug_open;
+                    hands.use_anim_timer = 0.35;
+                    hands.push_sfx(MechanicSfx::RatchetClick);
+                    hands.notify(if fluids.oil_drain_plug_open {
+                        "Oil drain plug OPEN! Slide Oil Drain Pan underneath!"
+                    } else {
+                        "Oil drain plug tightened closed."
+                    });
+                } else {
+                    hands.notify("Use 17mm or 19mm Wrench on oil drain plug.");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                }
+            } else if target.title.contains("Dipstick") {
+                fluids.dipstick_pulled_timer = 4.5;
+                fluids.dipstick_last_reading = fluids.dipstick_status();
+                hands.notify(format!("Dipstick oil level: {}", fluids.dipstick_last_reading));
+                hands.push_sfx(MechanicSfx::SwitchClick);
+            } else if target.title.contains("Valve") {
+                fluids.fuel_valve = fluids.fuel_valve.next();
+                hands.push_sfx(MechanicSfx::SwitchClick);
+                hands.notify(format!("Fuel tank selector -> {}", fluids.fuel_valve.label()));
+            } else if target.title.contains("Oil Filler") || target.title.contains("Radiator") || target.title.contains("Fuel Tank") {
+                if held_kind == Some(WorkshopKind::Funnel) {
+                    hands.notify("Funnel positioned! Swap to Oil/Coolant/Jerrycan and hold LMB/R to pour.");
+                } else {
+                    hands.notify("Hold matching canister and hold Left Click / R to pour!");
+                }
+            }
+        }
+        InteractKind::Spill => {
+            if held_kind == Some(WorkshopKind::Rag) {
+                if let Ok((se, mut spill, mut stf)) = mq.spills_q.get_mut(t_ent) {
+                    spill.radius -= 0.14;
+                    hands.use_anim_timer = 0.28;
+                    hands.push_sfx(MechanicSfx::WipeRag);
+                    if spill.radius <= 0.06 {
+                        commands.entity(se).despawn();
+                        hands.notify("Spill wiped clean with shop rag!");
+                    } else {
+                        stf.scale = Vec3::new(spill.radius, 1.0, spill.radius);
+                        hands.notify("Wiping spill...");
+                    }
+                }
+            } else {
+                hands.notify("Hold Shop Rag (Item_Rag) to wipe this spill!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+        }
+        InteractKind::Part => {
+            let Ok((name, mass_kg, mount_parent, mount_local_tf, installed, req_bolts_len, all_loose)) =
+                mq.parts_q.get(t_ent).map(|p| {
+                    let loose = p
+                        .required_bolts
+                        .iter()
+                        .all(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness < 0.05));
+                    (
+                        p.name.clone(),
+                        p.mass_kg,
+                        p.mount_parent,
+                        p.mount_local_tf,
+                        p.installed,
+                        p.required_bolts.len(),
+                        loose,
+                    )
+                })
+            else {
+                return;
+            };
+            if hands.main_hand == Some(t_ent) {
+                return;
+            }
+            if name.contains("SparkPlug") && held_kind != Some(WorkshopKind::SparkPlugWrench) {
+                hands.notify("Requires Spark Plug Wrench (Tool_SparkPlugWrench)!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
+            if name == "Part_UMZ417_OilFilter_Cartridge"
+                && installed
+                && held_kind != Some(WorkshopKind::OilFilterWrench)
+            {
+                hands.notify("Requires Oil Filter Wrench (Tool_OilFilterWrench) to unscrew cartridge!");
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
+            // Repair / patch & pump a wheel tire directly with the physical Foot Pump!
+            if (name.starts_with("Part_Wheel_Rim_") || name.starts_with("Part_Wheel_Tire_"))
+                && held_kind == Some(WorkshopKind::FootPump)
+            {
+                let rim_ent = if name.starts_with("Part_Wheel_Tire_") {
+                    let rim_nm = name.replace("Part_Wheel_Tire_", "Part_Wheel_Rim_");
+                    registry.parts_by_name.get(&rim_nm).copied().unwrap_or(t_ent)
+                } else {
+                    t_ent
+                };
+                if let Ok(mut tire) = mq.tires_q.get_mut(rim_ent) {
+                    super::tire_physics::pump_or_repair_tire(&mut tire, &mut hands);
+                }
+                return;
+            }
+            if installed {
+                // Check physical disassembly interlocks (AirFilter Wingnut/Lid, Distributor Cap, Gearbox TopCover & bolts)!
+                let ro_parts = mq.parts_q.as_readonly();
+                let ro_bolts = mq.bolts_q.as_readonly();
+                let req_bolts_vec = mq
+                    .parts_q
+                    .get(t_ent)
+                    .map(|p| p.required_bolts.clone())
+                    .unwrap_or_default();
+                if let Err(msg) = check_removal_interlock(&name, &ro_parts, &ro_bolts, &registry) {
+                    let tight = super::gearbox_sim::blocking_bolts_for_part(&name, &req_bolts_vec, &ro_bolts, &registry);
+                    if !tight.is_empty() {
+                        mq.bolt_warn.trigger(tight, 5.0);
+                    }
+                    hands.notify(msg);
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                if !all_loose
+                    && !name.contains("SparkPlug")
+                    && !name.contains("Wiper")
+                    && name != "Part_Axle_Rear"
+                    && name != "Part_Axle_Front"
+                {
+                    let tight = super::gearbox_sim::blocking_bolts_for_part(&name, &req_bolts_vec, &ro_bolts, &registry);
+                    let rem = tight.len();
+                    mq.bolt_warn.trigger(tight, 5.0);
+                    hands.notify(format!("Unbolt {rem}/{req_bolts_len} remaining fasteners first (Shift + Click)!"));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                // Live solid axles (`Part_Axle_Rear` / `Part_Axle_Front`) CAN now be removed once
+                // wheels, U-bolts, shock bottom bolts, driveshaft diff bolts are loose/off and a jack supports the van!
+                let is_axle_drop = name == "Part_Axle_Rear" || name == "Part_Axle_Front";
+                if is_axle_drop {
+                    let is_front = name == "Part_Axle_Front";
+                    let (steps, tight_bolts, supported) = axle_removal_blockers(
+                        is_front,
+                        &registry,
+                        &jack,
+                        |nm| {
+                            registry
+                                .parts_by_name
+                                .get(nm)
+                                .and_then(|e| ro_parts.get(*e).ok())
+                                .is_some_and(|p| p.installed)
+                        },
+                        |be| ro_bolts.get(be).is_ok_and(|(b, _)| b.tightness >= 0.05),
+                    );
+                    if !steps.is_empty() {
+                        if !tight_bolts.is_empty() {
+                            mq.bolt_warn.trigger(tight_bolts, 6.5);
+                        }
+                        if !supported {
+                            mq.jack_pad_hint.trigger(
+                                if is_front { WheelCorner::FrontLeft } else { WheelCorner::RearLeft },
+                                5.0,
+                            );
+                        }
+                        let label = if is_front { "Front Axle" } else { "Rear Axle" };
+                        hands.notify(format!("{label} blocked by: {}", steps.join(" · ")));
+                        hands.push_sfx(MechanicSfx::ErrorBuzz);
+                        return;
+                    }
+                }
+                if let Some((_, click_hint)) = structural_part_hint(&name) {
+                    hands.notify(click_hint);
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                let tool_unscrew_drop = (name.contains("SparkPlug")
+                    && held_kind == Some(WorkshopKind::SparkPlugWrench))
+                    || (name == "Part_UMZ417_OilFilter_Cartridge"
+                        && held_kind == Some(WorkshopKind::OilFilterWrench));
+                if hands.main_hand.is_some() && !tool_unscrew_drop && !is_axle_drop {
+                    hands.notify("Hands full! Drop (Q) current item before removing this part.");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
+                    p.installed = false;
+                }
+                // Hide & deactivate bolt sockets attached to this detached part so floating bolts don't hover in your face!
+                // Keep internal differential cover/pinion bolts visible on detached solid axles.
+                if !is_axle_drop {
+                    let req_bolts = mq.parts_q.get(t_ent).map(|p| p.required_bolts.clone()).unwrap_or_default();
+                    for b_ent in req_bolts {
+                        commands.entity(b_ent).insert((
+                            Visibility::Hidden,
+                            CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                        ));
+                    }
+                }
+                // Snap initial world position right into the camera's front on the VERY same tick!
+                let init_tf = cam_q
+                    .single()
+                    .map(|g| {
+                        let ctf = g.compute_transform();
+                        let (bo, br) = held_pose_for_part(&name);
+                        Transform::from_translation(ctf.transform_point(bo))
+                            .with_rotation(ctf.rotation * br)
+                    })
+                    .unwrap_or(Transform::IDENTITY);
+                let size = if mass_kg < 2.0 {
+                    ItemSizeClass::Small
+                } else if mass_kg < 10.0 {
+                    ItemSizeClass::Medium
+                } else {
+                    ItemSizeClass::Heavy
+                };
+                let (_cat, half, _snap_r) = super::socket_behaviour::part_socket_spec(&name);
+                let col_sz = half.clamp(Vec3::splat(0.05), Vec3::new(0.95, 0.65, 0.55));
+                commands.entity(t_ent).remove::<ChildOf>();
+                commands.entity(t_ent).insert((
+                    init_tf,
+                    Position(init_tf.translation),
+                    Rotation(init_tf.rotation),
+                    LinearVelocity::ZERO,
+                    AngularVelocity::ZERO,
+                    PhysicalItem {
+                        // Keep full Part_* name so `held_pose_for_part` matches accurately & HUD shows clean name!
+                        label: name.clone(),
+                        kind: WorkshopKind::VehiclePart,
+                        weight_kg: mass_kg,
+                        volume_l: (mass_kg * 0.55).clamp(0.15, 18.0),
+                        size,
+                        stowed_in: None,
+                        hung_on: None,
+                    },
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    Mass(mass_kg.max(0.25)),
+                ));
+                commands.entity(t_ent).insert((
+                    Friction::new(0.85),
+                    Restitution::new(0.05),
+                    LinearDamping(3.0),
+                    AngularDamping(4.0),
+                    Collider::cuboid(col_sz.x * 2.0, col_sz.y * 2.0, col_sz.z * 2.0),
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    Visibility::Visible,
+                ));
+                spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
+                let clean_nm = name
+                    .trim_start_matches("Part_Body_")
+                    .trim_start_matches("Part_UMZ417_")
+                    .trim_start_matches("Part_Drive_")
+                    .replace('_', " ");
+                if is_axle_drop {
+                    let veh_rot = Quat::from_rotation_y(engine.veh_yaw)
+                        * Quat::from_euler(EulerRot::XYZ, engine.veh_pitch, 0.0, engine.veh_roll);
+                    let axle_pos = (engine.veh_pos + veh_rot * mount_local_tf.translation - Vec3::Y * 0.08)
+                        .max(Vec3::new(-999.0, 0.22, -999.0));
+                    let axle_tf = Transform::from_translation(axle_pos).with_rotation(veh_rot);
+                    commands.entity(t_ent).remove::<(Sensor, SleepingDisabled)>().insert((
+                        RigidBody::Dynamic,
+                        axle_tf,
+                        Position(axle_pos),
+                        Rotation(veh_rot),
+                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                    ));
+                    hands.push_sfx(MechanicSfx::DoorSlam);
+                    hands.notify(format!("Unmounted {clean_nm} ({mass_kg:.0} kg) — dropped onto floor! Green socket reinstalls."));
+                } else if tool_unscrew_drop {
+                    let drop_tf = cam_q
+                        .single()
+                        .map(|g| {
+                            let ctf = g.compute_transform();
+                            Transform::from_translation(ctf.transform_point(Vec3::new(0.18, -0.22, -0.72)))
+                                .with_rotation(ctf.rotation)
+                        })
+                        .unwrap_or(init_tf);
+                    commands.entity(t_ent).remove::<(Sensor, SleepingDisabled)>().insert((
+                        RigidBody::Dynamic,
+                        drop_tf,
+                        Position(drop_tf.translation),
+                        Rotation(drop_tf.rotation),
+                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                    ));
+                    hands.use_anim_timer = 0.35;
+                    hands.push_sfx(MechanicSfx::RatchetClick);
+                    hands.notify(format!("Unscrewed {clean_nm} — dropped in front of you (wrench kept in hand)!"));
+                } else {
+                    hands.main_hand = Some(t_ent);
+                    hands.push_sfx(MechanicSfx::MetalDrop);
+                    hands.notify(format!(
+                        "Holding {clean_nm}! Q: Place anywhere  ·  Glowing green socket: Reinstall"
+                    ));
+                }
+            } else {
+                if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
+                    p.installed = true;
+                }
+                hands.push_sfx(MechanicSfx::MetalDrop);
+                hands.notify(format!("{} installed!", name.replace('_', " ")));
+            }
+        }
+        InteractKind::None | InteractKind::JackPlacement => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_drop_pack_backpack_keys(
+    mut commands: Commands,
+    spatial_query: SpatialQuery,
+    keys: Res<ButtonInput<KeyCode>>,
+    capture: Res<super::player::LookCaptureState>,
+    mut engine: ResMut<super::engine_sim::EngineSimState>,
+    registry: Res<BukhankaRegistry>,
+    gtf_q: Query<&GlobalTransform>,
+    target: Res<InteractionTarget>,
+    mut hands: ResMut<HandsState>,
+    cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
+    player_q: Query<(Entity, &GlobalTransform), With<super::player::FirstPersonPlayer>>,
+    mut items_q: Query<(
+        &mut PhysicalItem,
+        Option<&mut StorageContainer>,
+        &mut Visibility,
+        &mut Transform,
+        Option<&mut LinearVelocity>,
+        Option<&mut AngularVelocity>,
+    )>,
+    mut hinges_q: Query<&mut HingePart>,
+    children_q: Query<&Children>,
+    place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
+) {
+    if !capture.captured || engine.driving_mode {
+        return;
+    }
+
+    // F: Instant enter cab when standing near the left driver door (+X) or seat (classic My Summer/Winter Car feel!)
+    // Guarded by cab_toggle_cooldown so exiting with F NEVER immediately re-enters on the same frame!
+    if keys.just_pressed(KeyCode::KeyF)
+        && engine.cab_toggle_cooldown <= 0.0
+        && target.kind != InteractKind::Item
+        && let Some(root_ent) = registry.root
+        && let Ok(rgtf) = gtf_q.get(root_ent)
+        && let Ok(cam_gtf) = cam_q.single()
+    {
+        let rtf = rgtf.compute_transform();
+        let door_world = rtf.transform_point(Vec3::new(0.95, 1.15, 1.15));
+        let seat_world = rtf.transform_point(engine.driver_cam_pos);
+        let ppos = cam_gtf.translation();
+        if ppos.distance(door_world) < 3.4 || ppos.distance(seat_world) < 3.0 {
+            engine.driving_mode = true;
+            engine.cab_toggle_cooldown = 0.40;
+            hands.notify("In Cab!  [I] Ignition  [Hold X] Starter  [Q/E] Gear  [Space] Handbrake  [WASD] Drive  [F] Exit");
+            return;
+        }
+    }
+
+    // Q: Place held item/part ANYWHERE cleanly onto the aimed surface (floor, workbench, cargo bay, ground!)
+    // Shift+Q: Toss it gently forward. Always sync BOTH Transform AND Avian3D Position/Rotation!
+    if keys.just_pressed(KeyCode::KeyQ)
+        && let Some(held_ent) = hands.main_hand.take()
+        && let Ok(cam_gtf) = cam_q.single()
+    {
+        let origin = cam_gtf.translation();
+        let fwd = cam_gtf.forward().as_vec3();
+        let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
+        let tossing = keys.pressed(KeyCode::ShiftLeft);
+        let (drop_pos, drop_rot, toss_vel) = if !tossing && place_preview.active {
+            (place_preview.world_pos, place_preview.world_rot, Vec3::ZERO)
+        } else {
+            let mut excl = vec![held_ent];
+            let mut min_drop_y = origin.y - 0.90;
+            if let Ok((pe, pgtf)) = player_q.single() {
+                excl.push(pe);
+                min_drop_y = pgtf.translation().y - 0.35;
+            }
+            let drop_dist = spatial_query
+                .cast_ray(
+                    origin,
+                    Dir3::new(fwd).unwrap_or(Dir3::NEG_Z),
+                    1.25,
+                    true,
+                    &SpatialQueryFilter::from_mask([SimLayer::World]).with_excluded_entities(excl),
+                )
+                .map(|h| (h.distance - 0.18).clamp(0.45, 1.05))
+                .unwrap_or(1.05);
+            let mut p = origin + fwd * drop_dist;
+            let horiz = Vec3::new(p.x - origin.x, 0.0, p.z - origin.z);
+            if horiz.length() < 0.68 {
+                p.x = origin.x + fwd_flat.x * 0.78;
+                p.z = origin.z + fwd_flat.z * 0.78;
+            }
+            p.y = p.y.max(min_drop_y);
+            let yaw = (-fwd_flat.x).atan2(-fwd_flat.z);
+            let v = if tossing {
+                fwd * 3.4 + Vec3::new(0.0, 0.8, 0.0)
+            } else {
+                fwd_flat * 0.25
+            };
+            (p, Quat::from_rotation_y(yaw), v)
+        };
+
+        if let Ok((item, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(held_ent) {
+            commands.entity(held_ent).remove::<(Sensor, SleepingDisabled)>().insert((
+                RigidBody::Dynamic,
+                Position(drop_pos),
+                Rotation(drop_rot),
+                CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+            ));
+            *vis = Visibility::Visible;
+            tf.translation = drop_pos;
+            tf.rotation = drop_rot;
+            if let Some(mut lv) = lv_opt {
+                lv.0 = toss_vel;
+            }
+            if let Some(mut av) = av_opt {
+                av.0 = Vec3::ZERO;
+            }
+            hands.push_sfx(MechanicSfx::MetalDrop);
+            let clean = item
+                .label
+                .trim_start_matches("Part_Body_")
+                .trim_start_matches("Part_UMZ417_")
+                .trim_start_matches("Part_Drive_")
+                .trim_start_matches("Part_Elec_")
+                .trim_start_matches("Part_")
+                .replace('_', " ");
+            hands.notify(if !tossing && place_preview.active {
+                format!("Placed {clean}")
+            } else {
+                format!("Dropped {clean}")
+            });
+        }
+        return;
+    }
+
+    // B: Wear / remove `Item_Backpack_Canvas`!
+    if keys.just_pressed(KeyCode::KeyB) {
+        if let Some(bp_ent) = hands.worn_backpack.take() {
+            // Set backpack down safely ahead of player and open its flap!
+            if let Ok(cam_gtf) = cam_q.single() {
+                let fwd = cam_gtf.forward().as_vec3();
+                let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
+                let place_pos = cam_gtf.translation() + fwd_flat * 0.95 - Vec3::new(0.0, 0.55, 0.0);
+                if let Ok((_, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(bp_ent) {
+                    commands.entity(bp_ent).remove::<(Sensor, SleepingDisabled)>().insert((
+                        RigidBody::Dynamic,
+                        Position(place_pos),
+                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                    ));
+                    *vis = Visibility::Visible;
+                    tf.translation = place_pos;
+                    if let Some(mut lv) = lv_opt {
+                        lv.0 = Vec3::ZERO;
+                    }
+                    if let Some(mut av) = av_opt {
+                        av.0 = Vec3::ZERO;
+                    }
+                }
+                if let Ok(chs) = children_q.get(bp_ent) {
+                    for ch in chs.iter() {
+                        if let Ok(mut hinge) = hinges_q.get_mut(ch) {
+                            hinge.is_open = true;
+                        }
+                    }
+                }
+                hands.push_sfx(MechanicSfx::BackpackZip);
+                hands.notify("Placed Canvas Backpack down (open flap to pack/unpack items with F).");
+            }
+        } else if let Some(held_ent) = hands.main_hand
+            && let Ok((item, _, mut vis, _, _, _)) = items_q.get_mut(held_ent)
+            && item.kind == WorkshopKind::Backpack
+        {
+            commands.entity(held_ent).insert((
+                RigidBody::Kinematic,
+                Sensor,
+                SleepingDisabled,
+                CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+            ));
+            *vis = Visibility::Hidden;
+            hands.worn_backpack = Some(held_ent);
+            hands.main_hand = None;
+            hands.push_sfx(MechanicSfx::BackpackZip);
+            hands.notify("Backpack equipped on back!");
+        } else {
+            if let Some(t_ent) = target.entity
+                && let Ok((item, _, mut vis, _, _, _)) = items_q.get_mut(t_ent)
+                && item.kind == WorkshopKind::Backpack
+            {
+                commands.entity(t_ent).insert((
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                ));
+                *vis = Visibility::Hidden;
+                hands.worn_backpack = Some(t_ent);
+                hands.push_sfx(MechanicSfx::BackpackZip);
+                hands.notify("Backpack equipped on back!");
+            } else {
+                hands.notify("Look at or hold Item_Backpack_Canvas to wear it (B).");
+            }
+        }
+        return;
+    }
+
+    // F: Pack held Small item into nearby open Backpack or Toolbox — rejects Heavy/bulky items!
+    if keys.just_pressed(KeyCode::KeyF) {
+        let Some(held_ent) = hands.main_hand else {
+            if let Some(t_ent) = target.entity {
+                let popped = if let Ok((_, Some(mut cont), _, _, _, _)) = items_q.get_mut(t_ent) {
+                    cont.stored_items.pop()
+                } else {
+                    None
+                };
+                if let Some(pop_ent) = popped
+                    && let Ok((mut item, _, mut vis, _, _, _)) = items_q.get_mut(pop_ent)
+                {
+                    item.stowed_in = None;
+                    commands.entity(pop_ent).insert((
+                        RigidBody::Kinematic,
+                        Sensor,
+                        SleepingDisabled,
+                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    ));
+                    *vis = Visibility::Visible;
+                    hands.main_hand = Some(pop_ent);
+                    hands.push_sfx(MechanicSfx::BackpackZip);
+                    hands.notify(format!("Unpacked {}", item.label));
+                }
+            }
+            return;
+        };
+
+        let target_is_container = target
+            .entity
+            .is_some_and(|te| items_q.get(te).is_ok_and(|(_, sc, _, _, _, _)| sc.is_some()));
+        let Some(bag_ent) = hands
+            .worn_backpack
+            .or_else(|| target.entity.filter(|_| target_is_container))
+        else {
+            hands.notify("Equip backpack (B) or look at open Toolbox/Backpack to pack (F).");
+            return;
+        };
+        if held_ent == bag_ent {
+            return;
+        }
+        let Ok((item_ro, _, _, _, _, _)) = items_q.get(held_ent) else {
+            return;
+        };
+        let item_size = item_ro.size;
+        let item_kg = item_ro.weight_kg;
+        let item_vol = item_ro.volume_l;
+        let item_label = item_ro.label.clone();
+
+        let check = if let Ok((_, Some(cont), _, _, _, _)) = items_q.get(bag_ent) {
+            let stored = cont.stored_items.clone();
+            Some((cont.allow_medium, cont.max_kg, cont.max_volume_l, stored))
+        } else {
+            None
+        };
+        let fits = if let Some((allow_medium, max_kg, max_volume_l, stored)) = check {
+            let size_ok = match item_size {
+                ItemSizeClass::Small => true,
+                ItemSizeClass::Medium => allow_medium,
+                ItemSizeClass::Heavy => false,
+            };
+            if !size_ok {
+                hands.notify(format!("{item_label} is too bulky/heavy for storage! Carry by hand or load in cargo bay."));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                false
+            } else {
+                let cur_kg: f32 = stored
+                    .iter()
+                    .filter_map(|e| items_q.get(*e).ok().map(|(p, _, _, _, _, _)| p.weight_kg))
+                    .sum();
+                let cur_vol: f32 = stored
+                    .iter()
+                    .filter_map(|e| items_q.get(*e).ok().map(|(p, _, _, _, _, _)| p.volume_l))
+                    .sum();
+                if cur_kg + item_kg > max_kg {
+                    hands.notify(format!("Overweight! ({:.1}/{:.1} kg max)", cur_kg + item_kg, max_kg));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    false
+                } else if cur_vol + item_vol > max_volume_l {
+                    hands.notify(format!("Not enough volume! ({:.1}/{:.1} L max)", cur_vol + item_vol, max_volume_l));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    false
+                } else {
+                    true
+                }
+            }
+        } else {
+            false
+        };
+
+        if fits {
+            if let Ok((_, Some(mut cont), _, _, _, _)) = items_q.get_mut(bag_ent) {
+                cont.stored_items.push(held_ent);
+            }
+            if let Ok((mut item, _, mut vis, _, _, _)) = items_q.get_mut(held_ent) {
+                item.stowed_in = Some(bag_ent);
+                commands.entity(held_ent).insert((
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                ));
+                *vis = Visibility::Hidden;
+            }
+            hands.main_hand = None;
+            hands.push_sfx(MechanicSfx::BackpackZip);
+            hands.notify(format!("Packed {item_label}"));
+        }
+    }
+}
+
+fn update_carried_weight(
+    mut hands: ResMut<HandsState>,
+    items_q: Query<&PhysicalItem>,
+    conts_q: Query<&StorageContainer>,
+) {
+    let hand_kg = hands
+        .main_hand
+        .and_then(|e| items_q.get(e).ok().map(|p| p.weight_kg))
+        .unwrap_or(0.0);
+    let bag_kg = hands
+        .worn_backpack
+        .and_then(|be| {
+            let base = items_q.get(be).ok().map(|p| p.weight_kg).unwrap_or(0.0);
+            let inside = conts_q.get(be).ok().map(|c| c.current_kg(&items_q)).unwrap_or(0.0);
+            Some(base + inside)
+        })
+        .unwrap_or(0.0);
+    hands.carried_weight_kg = hand_kg + bag_kg;
+}

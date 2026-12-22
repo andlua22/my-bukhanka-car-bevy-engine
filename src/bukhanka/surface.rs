@@ -1,0 +1,193 @@
+//! Ground surfaces: what the tires are actually rolling on.
+//!
+//! Before this module grip was a hand-tuned `1.0 - mud * 0.58` fudge, so the van behaved the same
+//! on the garage slab, the dirt track and a snow drift. Every surface now contributes its own
+//! friction coefficient and rolling resistance, and winter actually means something.
+
+use bevy::prelude::*;
+use bevy_atmos::weather::Weather;
+
+use super::environment::MudPatchZones;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// Dry concrete / asphalt (garage slab, apron).
+    Asphalt,
+    /// Rain-soaked asphalt.
+    WetAsphalt,
+    /// Packed dirt track with wheel ruts.
+    Dirt,
+    /// Winter grass / field.
+    Grass,
+    /// Soft mud patch.
+    Mud,
+    /// Snow compressed by traffic.
+    PackedSnow,
+    /// Fresh, deep snow.
+    DeepSnow,
+    /// Black ice.
+    Ice,
+}
+
+impl Surface {
+    /// Peak friction coefficient between a road tire and this surface.
+    pub fn mu(self) -> f32 {
+        match self {
+            Self::Asphalt => 1.05,
+            Self::WetAsphalt => 0.78,
+            Self::Dirt => 0.72,
+            Self::Grass => 0.60,
+            Self::Mud => 0.42,
+            Self::PackedSnow => 0.34,
+            Self::DeepSnow => 0.26,
+            Self::Ice => 0.11,
+        }
+    }
+
+    /// Rolling resistance multiplier (how much the surface drags the wheel down).
+    pub fn rolling_resistance(self) -> f32 {
+        match self {
+            Self::Asphalt => 1.0,
+            Self::WetAsphalt => 1.1,
+            Self::Dirt => 1.35,
+            Self::Grass => 1.6,
+            Self::Mud => 2.4,
+            Self::PackedSnow => 1.5,
+            Self::DeepSnow => 2.6,
+            Self::Ice => 1.05,
+        }
+    }
+
+    pub fn label_uk(self) -> &'static str {
+        match self {
+            Self::Asphalt => "асфальт",
+            Self::WetAsphalt => "мокрий асфальт",
+            Self::Dirt => "ґрунт",
+            Self::Grass => "трава",
+            Self::Mud => "багно",
+            Self::PackedSnow => "укатаний сніг",
+            Self::DeepSnow => "глибокий сніг",
+            Self::Ice => "лід",
+        }
+    }
+
+    pub fn is_slippery(self) -> bool {
+        matches!(self, Self::PackedSnow | Self::DeepSnow | Self::Ice)
+    }
+}
+
+/// Live environment for the tire model: how wet and how snow-covered the yard currently is.
+#[derive(Resource, Debug, Clone)]
+pub struct SurfaceState {
+    pub wetness: f32,
+    /// Snow depth on open ground, metres.
+    pub snow_depth: f32,
+    /// Ambient air temperature, °C (winter yard, heated garage is not modelled separately).
+    pub air_temp_c: f32,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self {
+            wetness: 0.0,
+            snow_depth: 0.12,
+            air_temp_c: -6.0,
+        }
+    }
+}
+
+pub struct SurfacePlugin;
+
+impl Plugin for SurfacePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SurfaceState>()
+            .add_systems(Update, accumulate_snow_from_weather);
+    }
+}
+
+/// Snow falls when the weather says so and melts when it does not; rain washes it away faster.
+fn accumulate_snow_from_weather(time: Res<Time>, weather: Res<Weather>, mut state: ResMut<SurfaceState>) {
+    let dt = time.delta_secs().min(0.1);
+    state.wetness = weather.wetness.clamp(0.0, 1.0);
+    if weather.snow > 0.05 {
+        state.snow_depth = (state.snow_depth + weather.snow * dt * 0.004).min(0.40);
+        state.air_temp_c = -8.0;
+    } else if weather.rain > 0.3 {
+        state.snow_depth = (state.snow_depth - dt * 0.0025).max(0.0);
+        state.air_temp_c = 2.0;
+    } else {
+        // Gentle settling/thawing towards a thin winter crust.
+        let target = 0.06;
+        let step = (dt * 0.0015).min(1.0);
+        state.snow_depth += (target - state.snow_depth) * step;
+        state.air_temp_c = -4.0;
+    }
+}
+
+/// Black-ice patches on the curves and the entry of the main straight: (x, z, radius).
+const ICE_PATCHES: &[(f32, f32, f32)] = &[
+    (-9.0, 24.0, 3.2),
+    (7.5, 37.0, 2.8),
+    (-3.0, 52.0, 3.4),
+];
+
+/// Road centre line, identical to `environment::terrain_height_at`.
+fn road_center_x(z: f32) -> f32 {
+    ((z - 12.0).max(0.0) * 0.055).sin() * 6.5
+}
+
+/// What is under the wheel at this world position.
+pub fn sample(x: f32, z: f32, state: &SurfaceState, mud: &MudPatchZones) -> Surface {
+    // Heated garage slab and apron stay dry asphalt no matter the weather outside.
+    let indoors = x.abs() < 6.4 && z > -6.6 && z < 12.2;
+    if indoors {
+        return if state.wetness > 0.7 {
+            Surface::WetAsphalt
+        } else {
+            Surface::Asphalt
+        };
+    }
+
+    for &(ix, iz, r) in ICE_PATCHES {
+        if Vec2::new(x - ix, z - iz).length() < r {
+            return Surface::Ice;
+        }
+    }
+
+    let in_mud = mud
+        .zones
+        .iter()
+        .any(|&(center, radius)| Vec2::new(x - center.x, z - center.y).length() < radius);
+
+    let on_road = (x - road_center_x(z)).abs() < 2.4;
+
+    if state.snow_depth > 0.035 {
+        return if state.snow_depth > 0.10 {
+            Surface::DeepSnow
+        } else {
+            Surface::PackedSnow
+        };
+    }
+
+    if in_mud {
+        Surface::Mud
+    } else if on_road {
+        if state.wetness > 0.5 {
+            Surface::WetAsphalt.max_dirt()
+        } else {
+            Surface::Dirt
+        }
+    } else {
+        Surface::Grass
+    }
+}
+
+impl Surface {
+    /// The dirt track never behaves like wet asphalt; it just gets greasier.
+    fn max_dirt(self) -> Self {
+        match self {
+            Self::WetAsphalt => Self::Mud,
+            other => other,
+        }
+    }
+}

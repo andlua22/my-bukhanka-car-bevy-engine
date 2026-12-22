@@ -1,0 +1,25 @@
+# Rust / Bevy build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Blender auto-backups & temp files (keep .blend and .glb tracked for rollback!)
+*.blend1
+*.blend2
+*.blend@
+
+# Agent local state / caches / SQLite DBs
+.claude/settings.local.json
+.context-mode/
+*.db
+*.db-wal
+*.db-shm
+
+# Temp QA renders & OS/editor junk
+/looks/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

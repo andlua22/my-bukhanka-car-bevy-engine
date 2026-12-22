@@ -1,0 +1,592 @@
+use bevy::prelude::*;
+
+use super::assets::{
+    AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
+    BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind, WiringConnector,
+};
+use super::environment::{MudPatchZones, is_in_mud};
+use super::fluids::VehicleFluids;
+use super::gearbox_sim::{GearboxState, PartCondition};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriveMode {
+    #[default]
+    TwoWd,
+    FourWdHigh,
+    FourWdLow,
+}
+
+impl DriveMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TwoWd => "2WD",
+            Self::FourWdHigh => "4WD H",
+            Self::FourWdLow => "4WD L",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::TwoWd => Self::FourWdHigh,
+            Self::FourWdHigh => Self::FourWdLow,
+            Self::FourWdLow => Self::TwoWd,
+        }
+    }
+}
+
+/// Complete live UMZ-4178 engine, electrical check, transmission, 4x4 chassis & driving state.
+#[derive(Resource, Debug, Clone)]
+pub struct EngineSimState {
+    pub driving_mode: bool,
+    pub ignition_on: bool,
+    pub starter_cranking: bool,
+    pub running: bool,
+    pub seized: bool,
+    pub choke: f32,
+    pub throttle: f32,
+    pub clutch: f32,
+    pub rpm: f32,
+    pub coolant_temp_c: f32,
+    pub oil_pressure_bar: f32,
+    pub battery_volts: f32,
+    pub misfire_count: u8,
+    pub headlights_on: bool,
+    pub overheating: bool,
+    pub oil_knocking: bool,
+
+    pub gear: i8, // -1 R, 0 N, 1..=4
+    pub drive_mode: DriveMode,
+    pub handbrake: bool,
+
+    // Real 4x4 chassis pose & kinematics over uneven terrain.
+    pub veh_pos: Vec3,
+    pub veh_yaw: f32,
+    pub veh_speed: f32, // signed m/s along forward (+Z local)
+    pub veh_pitch: f32,
+    pub veh_roll: f32,
+    pub steer_angle: f32,
+    pub wheel_spin: f32,
+    pub mud_factor: f32,
+
+    // Diagnostic blocker text if engine fails to start.
+    pub missing_reason: String,
+    pub has_v_belt: bool,
+    pub spark_wire_short: bool,
+    pub cab_toggle_cooldown: f32,
+    pub air_filter_ok: f32,
+    pub fuel_filter_ok: f32,
+    pub oil_filter_ok: f32,
+    pub sputtering: bool,
+    pub fan_angle: f32,
+    pub cam_g_sway: Vec2,
+    pub driver_cam_pos: Vec3,
+    /// Surface under the van, refreshed by the physics step (used by the cab HUD).
+    pub surface: super::surface::Surface,
+    /// Outside air temperature, °C.
+    pub ambient_temp_c: f32,
+    /// Cabin air temperature, °C (starts cold, warms with the heater).
+    pub cabin_temp_c: f32,
+    /// Windscreen icing/fogging, 0 = clear, 1 = opaque.
+    pub windshield_frost: f32,
+}
+
+impl Default for EngineSimState {
+    fn default() -> Self {
+        Self {
+            driving_mode: false,
+            ignition_on: false,
+            starter_cranking: false,
+            running: false,
+            seized: false,
+            choke: 0.35,
+            throttle: 0.0,
+            clutch: 0.0,
+            rpm: 0.0,
+            coolant_temp_c: 22.0,
+            oil_pressure_bar: 0.0,
+            battery_volts: 12.6,
+            misfire_count: 0,
+            headlights_on: false,
+            overheating: false,
+            oil_knocking: false,
+
+            gear: 0,
+            drive_mode: DriveMode::TwoWd,
+            handbrake: false,
+
+            veh_pos: Vec3::ZERO,
+            veh_yaw: 0.0,
+            veh_speed: 0.0,
+            veh_pitch: 0.0,
+            veh_roll: 0.0,
+            steer_angle: 0.0,
+            wheel_spin: 0.0,
+            mud_factor: 0.0,
+
+            missing_reason: String::new(),
+            has_v_belt: true,
+            spark_wire_short: false,
+            cab_toggle_cooldown: 0.0,
+            air_filter_ok: 1.0,
+            fuel_filter_ok: 1.0,
+            oil_filter_ok: 1.0,
+            sputtering: false,
+            fan_angle: 0.0,
+            cam_g_sway: Vec2::ZERO,
+            // True LHD (+X LEFT side in Bevy facing +Z!) aligned ahead of rebuilt driver seat backrest!
+            driver_cam_pos: Vec3::new(0.60, 1.50, 1.16),
+            surface: super::surface::Surface::Asphalt,
+            ambient_temp_c: -6.0,
+            cabin_temp_c: -4.0,
+            windshield_frost: 0.25,
+        }
+    }
+}
+
+/// Alive UMZ-4178 engine simulation, starter/misfire/overheat/seizure,
+/// raycast/terrain 4x4 physics, and real-time mechanical animations.
+pub struct EngineSimPlugin;
+
+impl Plugin for EngineSimPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<EngineSimState>().add_systems(
+            Update,
+            (
+                handle_driving_inputs,
+                step_umz417_engine,
+                step_4x4_vehicle_physics,
+                animate_vehicle_mechanisms,
+            )
+                .chain(),
+        );
+    }
+}
+
+fn handle_driving_inputs(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut sim: ResMut<EngineSimState>,
+    mut fluids: ResMut<VehicleFluids>,
+    mut hands: ResMut<super::inventory::HandsState>,
+    gb: Res<GearboxState>,
+) {
+    if sim.cab_toggle_cooldown > 0.0 {
+        sim.cab_toggle_cooldown = (sim.cab_toggle_cooldown - time.delta_secs()).max(0.0);
+    }
+    // Allow headlight toggle (`L`) anytime, even outside inspecting the front!
+    if keys.just_pressed(KeyCode::KeyL) {
+        sim.headlights_on = !sim.headlights_on;
+        hands.notify(if sim.headlights_on { "Headlights ON" } else { "Headlights OFF" });
+    }
+    if !sim.driving_mode {
+        sim.starter_cranking = false;
+        sim.throttle = 0.0;
+        return;
+    }
+
+    // Exit cab cleanly with F (sets cooldown so inventory.rs NEVER re-enters on the same frame!).
+    if keys.just_pressed(KeyCode::KeyF) && sim.cab_toggle_cooldown <= 0.0 {
+        sim.driving_mode = false;
+        sim.cab_toggle_cooldown = 0.40;
+        hands.notify("Exited UAZ-452 cab");
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::KeyI) {
+        sim.ignition_on = !sim.ignition_on;
+        if !sim.ignition_on {
+            sim.running = false;
+        }
+        hands.notify(if sim.ignition_on { "Ignition ON" } else { "Ignition OFF" });
+    }
+    sim.starter_cranking = sim.ignition_on && keys.pressed(KeyCode::KeyX) && !sim.seized;
+
+    if keys.just_pressed(KeyCode::KeyQ) {
+        let want = (sim.gear - 1).clamp(-1, 4);
+        if want != 0 && !gb.check_gear_engage(want).is_ok() {
+            let msg = gb.check_gear_engage(want).unwrap_err();
+            hands.notify(msg);
+            hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
+            sim.gear = 0;
+        } else {
+            sim.gear = want;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyE) {
+        let want = (sim.gear + 1).clamp(-1, 4);
+        if want != 0 && !gb.check_gear_engage(want).is_ok() {
+            let msg = gb.check_gear_engage(want).unwrap_err();
+            hands.notify(msg);
+            hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
+            sim.gear = 0;
+        } else {
+            sim.gear = want;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyT) {
+        sim.drive_mode = sim.drive_mode.next();
+        hands.notify(format!("Transfer Case -> {}", sim.drive_mode.label()));
+    }
+    if keys.just_pressed(KeyCode::KeyV) {
+        fluids.fuel_valve = fluids.fuel_valve.next();
+        hands.notify(format!("Fuel Valve -> {}", fluids.fuel_valve.label()));
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        sim.handbrake = !sim.handbrake;
+        hands.notify(if sim.handbrake { "Handbrake ON" } else { "Handbrake RELEASED" });
+    }
+    if keys.pressed(KeyCode::KeyZ) {
+        sim.choke = (sim.choke - 0.015).max(0.0);
+    }
+    if keys.pressed(KeyCode::KeyC) {
+        sim.choke = (sim.choke + 0.015).min(1.0);
+    }
+}
+
+/// How willing the UMZ-4178 is to catch right now: choke, residual coolant heat and a mild
+/// ambient bonus against a penalty for frost-cold oil.
+pub fn cold_start_chance(choke: f32, coolant_c: f32, ambient_c: f32) -> f32 {
+    let cold = (-ambient_c).max(0.0);
+    let cold_penalty = ((cold - 5.0) / 25.0).clamp(0.0, 0.6);
+    (0.50
+        + choke.clamp(0.0, 1.0) * 0.55
+        + (coolant_c / 90.0).clamp(0.0, 1.0) * 0.50
+        + (ambient_c / 40.0).clamp(0.0, 0.30)
+        - cold_penalty)
+        .clamp(0.0, 1.0)
+}
+
+/// Chance above which the engine catches while cranking.
+pub const COLD_START_CATCH_CHANCE: f32 = 0.72;
+
+fn step_umz417_engine(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    drive: Res<super::drivetrain::DrivetrainState>,
+    ground: Res<super::surface::SurfaceState>,
+    cab: Res<super::cab_controls::CabControlsState>,
+    mut sim: ResMut<EngineSimState>,
+    mut fluids: ResMut<VehicleFluids>,
+    registry: Res<BukhankaRegistry>,
+    mut parts_q: Query<(&DetachablePart, Option<&mut PartCondition>)>,
+    conns_q: Query<&WiringConnector>,
+    bolts_q: Query<&BoltSocket>,
+) {
+    let dt = time.delta_secs().min(0.05);
+
+    // Check required parts, consumable filter/rotor conditions, wiring connectors, and loose battery terminals.
+    let part_ok = |name: &str| {
+        registry
+            .parts_by_name
+            .get(name)
+            .and_then(|e| parts_q.get(*e).ok())
+            .is_some_and(|(p, _)| p.installed)
+    };
+    let part_cond = |name: &str| -> Option<f32> {
+        registry
+            .parts_by_name
+            .get(name)
+            .and_then(|e| parts_q.get(*e).ok())
+            .and_then(|(p, c)| if p.installed { Some(c.as_ref().map(|x| x.condition).unwrap_or(1.0)) } else { None })
+    };
+    let conn_ok = |name: &str| {
+        registry
+            .connectors_by_name
+            .get(name)
+            .and_then(|e| conns_q.get(*e).ok())
+            .is_none_or(|c| c.connected)
+    };
+
+    let has_battery = part_ok("Part_Elec_Battery_12V") && conn_ok("Conn_Battery_Pos") && conn_ok("Conn_Battery_Neg");
+    let has_starter = part_ok("Part_UMZ417_Starter");
+    let has_coil = part_ok("Part_UMZ417_IgnitionCoil") && conn_ok("Conn_Coil_HV");
+    let has_dist_body = part_ok("Part_UMZ417_Distributor");
+    let has_dist_cap = part_ok("Part_UMZ417_DistributorCap");
+    let dist_rotor_cond = part_cond("Part_UMZ417_DistributorRotor");
+    let has_carb = part_ok("Part_UMZ417_Carburetor_K151");
+    let has_fuel_pump = part_ok("Part_UMZ417_FuelPump_Mech");
+    let v_belt_cond = part_cond("Part_UMZ417_V_Belt");
+    sim.has_v_belt = v_belt_cond.is_some_and(|c| c >= 0.15);
+
+    sim.air_filter_ok = part_cond("Part_UMZ417_AirFilter_Element").unwrap_or(0.0);
+    sim.fuel_filter_ok = part_cond("Part_UMZ417_FuelFilter").unwrap_or(0.0);
+    sim.oil_filter_ok = part_cond("Part_UMZ417_OilFilter_Cartridge").unwrap_or(0.0);
+
+    let mut missing_sparks = 0u8;
+    for i in 1..=4 {
+        let plug_cond = part_cond(&format!("Part_UMZ417_SparkPlug_{i}"));
+        if plug_cond.is_none_or(|c| c < 0.15) || !conn_ok(&format!("Conn_SparkPlug_{i}")) {
+            missing_sparks += 1;
+        }
+    }
+    sim.misfire_count = missing_sparks;
+    sim.spark_wire_short = !conn_ok("Conn_Battery_Pos")
+        || bolts_q.iter().any(|b| b.name.contains("Battery") && b.tightness < 0.35);
+
+    sim.missing_reason = if sim.seized {
+        "ENGINE SEIZED (Zero oil overheat)!".to_owned()
+    } else if !has_battery {
+        "Check 12V Battery & cables!".to_owned()
+    } else if !has_starter {
+        "Missing Starter motor!".to_owned()
+    } else if !has_coil {
+        "Missing Ignition Coil / HV wire!".to_owned()
+    } else if !has_dist_body || !has_dist_cap {
+        "Missing Distributor or Distributor Cap!".to_owned()
+    } else if dist_rotor_cond.is_none_or(|c| c < 0.08) {
+        "Missing or burnt Distributor Rotor!".to_owned()
+    } else if !has_carb || !has_fuel_pump {
+        "Missing Carburetor K-151 / Fuel Pump!".to_owned()
+    } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < 0.05) {
+        "Missing or completely clogged Fuel Filter!".to_owned()
+    } else if fluids.active_fuel_liters() <= 0.02 {
+        format!("No fuel ({})!", fluids.fuel_valve.label())
+    } else if missing_sparks >= 3 {
+        "Too many missing/worn spark plugs or HV wires!".to_owned()
+    } else {
+        String::new()
+    };
+
+    // Missing or clogged Air/Fuel filter reduces power and causes sputtering!
+    let air_mul = if sim.air_filter_ok <= 0.01 { 0.80 } else { (0.45 + sim.air_filter_ok * 0.55).clamp(0.45, 1.0) };
+    let fuel_mul = (0.35 + sim.fuel_filter_ok * 0.65).clamp(0.35, 1.0);
+    sim.sputtering = sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25);
+
+    // Starter cranking draws battery volts and catches engine when all checks pass.
+    let want_gas = sim.driving_mode && (keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp));
+    sim.throttle = if want_gas {
+        (sim.throttle + dt * 3.8).min(1.0)
+    } else {
+        (sim.throttle - dt * 5.0).max(0.0)
+    };
+    sim.clutch = if sim.driving_mode && keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+
+    // Frost on everything outside the heated garage.
+    sim.ambient_temp_c = ground.air_temp_c;
+    let in_garage = sim.veh_pos.x.abs() < 6.4 && sim.veh_pos.z > -6.6 && sim.veh_pos.z < 12.2;
+    let mut climate = super::climate::CabinClimate::new(
+        ground.air_temp_c,
+        sim.cabin_temp_c,
+        sim.windshield_frost,
+    );
+    climate.step(super::climate::ClimateInput {
+        in_garage,
+        heater_on: cab.heater_fan_on,
+        engine_running: sim.running,
+        coolant_c: sim.coolant_temp_c,
+        wipers_on: cab.wiper_mode != super::cab_controls::WiperMode::Off,
+        dt,
+    });
+    sim.cabin_temp_c = climate.cabin_c;
+    sim.windshield_frost = climate.windshield_frost;
+
+    if sim.starter_cranking && has_battery && has_starter && !sim.seized {
+        // A cold battery sags harder and recovers slower.
+        let cold = (-sim.ambient_temp_c).max(0.0);
+        sim.battery_volts = (sim.battery_volts - dt * (0.25 + cold * 0.020)).max(9.2);
+        // The starter spins the real crank through `drivetrain`, so we only observe the result.
+        sim.rpm = drive.rpm;
+        if sim.missing_reason.is_empty() && sim.battery_volts > 10.2 {
+            // Cold engine + cold oil: the choke is what gets it to catch.
+            let chance = cold_start_chance(sim.choke, sim.coolant_temp_c, sim.ambient_temp_c);
+            if chance > COLD_START_CATCH_CHANCE || sim.rpm > 210.0 {
+                sim.running = true;
+            }
+        }
+    } else if !sim.running {
+        sim.rpm = drive.rpm;
+        sim.battery_volts = sim.battery_volts.lerp(if has_battery { 12.6 } else { 0.0 }, dt * 0.8);
+    }
+
+    if sim.running {
+        if !sim.ignition_on || sim.seized || !sim.missing_reason.is_empty() {
+            sim.running = false;
+        } else {
+            // Crank speed is produced by `drivetrain` (torque curve + clutch + wheels). Choke,
+            // misfires and dirty filters still matter: they scale the torque and add a sputter wave.
+            let sputter_wave = if sim.sputtering {
+                ((time.elapsed_secs() * 9.5).sin() * 0.5 + (time.elapsed_secs() * 21.0).cos() * 0.5) * 90.0
+            } else {
+                0.0
+            };
+            sim.rpm = (drive.rpm + sputter_wave - sim.misfire_count as f32 * 55.0).max(0.0);
+            let _ = (air_mul, fuel_mul);
+
+            // Real stall: clutch dumped in gear while the crank drops under its idle floor.
+            if sim.gear != 0
+                && sim.clutch < 0.5
+                && sim.throttle < 0.15
+                && sim.rpm < 420.0
+                && !sim.starter_cranking
+            {
+                sim.running = false;
+                sim.rpm = 0.0;
+            }
+
+            // Fuel consumption by RPM / throttle / choke (liters/sec).
+            let lps = (0.00028 + (sim.rpm / 4500.0) * 0.0018) * (0.85 + sim.throttle * 1.4 + sim.choke * 0.35);
+            if !fluids.consume_active_fuel(lps * dt) {
+                sim.running = false;
+            }
+
+            // Charging system if V-belt installed.
+            sim.battery_volts = sim.battery_volts.lerp(if sim.has_v_belt { 13.8 } else { 11.7 }, dt * 0.8);
+
+            // Live oil pressure (bar): drops to zero when oil pan is dry or oil filter severely clogged!
+            let oil_ratio = (fluids.oil_liters / 3.5).clamp(0.0, 1.0);
+            let oil_filter_mul = if sim.oil_filter_ok <= 0.05 { 0.85 } else { 0.65 + sim.oil_filter_ok * 0.35 };
+            let target_oil_p = oil_ratio * oil_filter_mul * (1.2 + (sim.rpm / 3500.0) * 3.4);
+            sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(target_oil_p, dt * 3.0);
+            sim.oil_knocking = fluids.oil_liters < 0.6;
+
+            // Gradual realistic consumable wear while running (faster dust wear off-road!).
+            let rpm_load = 0.35 + (sim.rpm / 4000.0) * 0.9;
+            let offroad_dust = if sim.veh_pos.z > 10.0 { 2.5 + sim.mud_factor * 2.0 } else { 1.0 };
+            for (p, pc_opt) in &mut parts_q {
+                if !p.installed {
+                    continue;
+                }
+                if let Some(mut pc) = pc_opt {
+                    let rate = match p.name.as_str() {
+                        "Part_UMZ417_AirFilter_Element" => 0.00022 * rpm_load * offroad_dust,
+                        "Part_UMZ417_OilFilter_Cartridge" => 0.00018 * rpm_load * if sim.oil_knocking { 3.5 } else { 1.0 },
+                        "Part_UMZ417_FuelFilter" => 0.00020 * rpm_load,
+                        "Part_UMZ417_DistributorRotor" => 0.00014 * rpm_load,
+                        "Part_UMZ417_V_Belt" => 0.00016 * rpm_load,
+                        n if n.starts_with("Part_UMZ417_SparkPlug_") => 0.00012 * rpm_load * if sim.choke > 0.6 { 1.8 } else { 1.0 },
+                        _ => 0.0,
+                    };
+                    if rate > 0.0 {
+                        pc.condition = (pc.condition - rate * dt).max(0.0);
+                    }
+                }
+            }
+
+            // Coolant thermal simulation (overheats >105°C without coolant or V-belt!).
+            let cooling_eff = (fluids.coolant_liters / fluids.coolant_max_liters).clamp(0.05, 1.0)
+                * if sim.has_v_belt { 1.0 } else { 0.14 };
+            let heat_in = 0.55 + (sim.rpm / 4000.0) * 2.1 + if sim.oil_knocking { 2.8 } else { 0.0 };
+            let heat_out = ((sim.coolant_temp_c - 22.0) / 72.0).max(0.0) * (1.45 * cooling_eff + sim.veh_speed.abs() * 0.06);
+            sim.coolant_temp_c = (sim.coolant_temp_c + (heat_in - heat_out) * dt).clamp(20.0, 138.0);
+            sim.overheating = sim.coolant_temp_c > 105.0;
+
+            if sim.oil_knocking && sim.coolant_temp_c > 128.0 {
+                sim.seized = true;
+                sim.running = false;
+            }
+        }
+    } else {
+        sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(0.0, dt * 2.5);
+        sim.coolant_temp_c = sim.coolant_temp_c.lerp(22.0, dt * 0.03);
+        sim.overheating = sim.coolant_temp_c > 105.0;
+        sim.oil_knocking = false;
+    }
+}
+
+fn step_4x4_vehicle_physics(
+    time: Res<Time>,
+    mut sim: ResMut<EngineSimState>,
+    mud: Res<MudPatchZones>,
+) {
+    // True RigidBody::Dynamic motion, raycast leaf springs, tire slip & chassis pose
+    // are driven in FixedUpdate by `SuspensionPhysicsPlugin`. Here we only refresh
+    // mud zone factor and gentle cab G-force sway from live physics telemetry!
+    let dt = time.delta_secs().min(0.05);
+    sim.mud_factor = is_in_mud(sim.veh_pos.x, sim.veh_pos.z, &mud);
+    sim.cam_g_sway.x = sim
+        .cam_g_sway
+        .x
+        .lerp(-sim.steer_angle * sim.veh_speed.clamp(-12.0, 12.0) * 0.004, (dt * 5.0).min(1.0));
+    sim.cam_g_sway.y = sim
+        .cam_g_sway
+        .y
+        .lerp(-sim.throttle * if sim.running && sim.gear != 0 { 0.012 } else { 0.0 }, (dt * 5.0).min(1.0));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn animate_vehicle_mechanisms(
+    time: Res<Time>,
+    mut sim: ResMut<EngineSimState>,
+    fluids: Res<VehicleFluids>,
+    mut fan_q: Query<(&AnimCoolingFan, &mut Transform)>,
+    mut steer_q: Query<(&AnimSteeringWheel, &mut Transform), Without<AnimCoolingFan>>,
+    mut levers_q: Query<(&AnimLever, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
+    mut needles_q: Query<(&AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>)>,
+    registry: Res<BukhankaRegistry>,
+    mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let t = time.elapsed_secs();
+
+    // Cooling fan spins proportional to RPM if V-belt installed.
+    if sim.has_v_belt {
+        sim.fan_angle += (sim.rpm / 60.0) * std::f32::consts::TAU * 0.45 * dt;
+    }
+    for (fan, mut tf) in &mut fan_q {
+        tf.rotation = fan.rest_rotation * Quat::from_rotation_z(sim.fan_angle);
+    }
+    for (sw, mut tf) in &mut steer_q {
+        // Blender local +Z shaft axis maps to Bevy local -Y under glTF export_yup=True!
+        tf.rotation = sw.rest_rotation * Quat::from_rotation_y(sim.steer_angle * 4.2);
+    }
+    for (lv, mut tf) in &mut levers_q {
+        let delta = match lv.kind {
+            LeverKind::MainGear => match sim.gear {
+                -1 => Quat::from_euler(EulerRot::XYZ, 0.25, 0.0, -0.22),
+                1 => Quat::from_euler(EulerRot::XYZ, -0.22, 0.0, -0.18),
+                2 => Quat::from_euler(EulerRot::XYZ, 0.22, 0.0, -0.18),
+                3 => Quat::from_euler(EulerRot::XYZ, -0.22, 0.0, 0.16),
+                4 => Quat::from_euler(EulerRot::XYZ, 0.22, 0.0, 0.16),
+                _ => Quat::IDENTITY,
+            },
+            LeverKind::Transfer4wd => match sim.drive_mode {
+                DriveMode::TwoWd => Quat::IDENTITY,
+                _ => Quat::from_rotation_x(-0.32),
+            },
+            LeverKind::TransferLowRange => match sim.drive_mode {
+                DriveMode::FourWdLow => Quat::from_rotation_x(0.32),
+                _ => Quat::IDENTITY,
+            },
+            LeverKind::Handbrake => {
+                if sim.handbrake {
+                    Quat::from_rotation_x(-0.42)
+                } else {
+                    Quat::IDENTITY
+                }
+            }
+        };
+        tf.rotation = tf.rotation.slerp(lv.rest_rotation * delta, (dt * 9.0).min(1.0));
+    }
+
+    // Dashboard gauge needles!
+    let speed_kmh = sim.veh_speed.abs() * 3.6;
+    for (n, mut tf) in &mut needles_q {
+        let norm = match n.kind {
+            GaugeKind::Speedo => (speed_kmh / 120.0).clamp(0.0, 1.0),
+            GaugeKind::Temp => ((sim.coolant_temp_c - 40.0) / 80.0).clamp(0.0, 1.0),
+            GaugeKind::Oil => (sim.oil_pressure_bar / 6.0).clamp(0.0, 1.0),
+            GaugeKind::Ammeter => ((sim.battery_volts - 11.5) / 3.0).clamp(0.0, 1.0),
+            GaugeKind::Fuel => (fluids.active_fuel_liters() / fluids.fuel_tank_max).clamp(0.0, 1.0),
+        };
+        let sweep = -1.9 + norm * 3.8;
+        tf.rotation = n.rest_rotation * Quat::from_rotation_z(-sweep);
+    }
+
+    // RPM-driven lumpy idle / misfire engine shake on block & doghouse cover!
+    let shake_amp = if sim.running {
+        let idle_lump = (1.0 - (sim.rpm / 2200.0).clamp(0.0, 1.0)) * 0.0045;
+        let misfire_bump = sim.misfire_count as f32 * 0.004;
+        idle_lump + misfire_bump
+    } else if sim.starter_cranking {
+        0.006
+    } else {
+        0.0
+    };
+    let freq = (sim.rpm / 20.0).max(8.0);
+    let shake_rot = Quat::from_rotation_z((t * freq).sin() * shake_amp * 2.5);
+    if let Some(blk) = registry.engine_block
+        && let Ok(mut tf) = vib_q.get_mut(blk)
+    {
+        tf.rotation = shake_rot;
+    }
+}
