@@ -19,8 +19,10 @@ pub mod gearbox_sim;
 pub mod inventory;
 pub mod jacks;
 pub mod messages;
+pub mod mud;
 pub mod climate;
 pub mod orders;
+pub mod particles;
 pub mod part_spec;
 pub mod player;
 pub mod player_character;
@@ -79,6 +81,7 @@ impl Plugin for BukhankaGamePlugin {
                 engine_sim::EngineSimPlugin,
                 flexible_wiring::FlexibleWiringPlugin,
                 effects::EffectsPlugin,
+                (particles::ParticleFxPlugin, mud::MudPlugin),
                 impact_audio::ImpactAudioPlugin,
                 tyre_audio::TyreAudioPlugin,
                 belt_audio::BeltAudioPlugin,

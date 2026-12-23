@@ -487,7 +487,7 @@ pub(crate) fn shut_enclosed_proxies(
 /// The Bukhanka body/doors/dashboard are thin single-surface panels. Without double-sided shading
 /// the cab reads as a hollow see-through shell from the driver seat: skylight and brick walls leak
 /// straight through the roof and door cards. Runs once, right after the GLB parse finishes.
-fn make_vehicle_skins_double_sided(
+pub(crate) fn make_vehicle_skins_double_sided(
     registry: Res<BukhankaRegistry>,
     parents_q: Query<&ChildOf>,
     mats_q: Query<(Entity, &MeshMaterial3d<StandardMaterial>)>,

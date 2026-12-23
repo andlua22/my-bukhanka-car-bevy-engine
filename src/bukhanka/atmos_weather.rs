@@ -297,6 +297,9 @@ fn sync_rain_gloss_on_bukhanka(
     added: Query<(), Added<RainReactiveSurface>>,
     reactive_q: Query<(&RainReactiveSurface, &MeshMaterial3d<StandardMaterial>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    // The body's paint, which wears the mud layer.
+    painted_q: Query<(&RainReactiveSurface, &MeshMaterial3d<super::mud::PaintMaterial>)>,
+    mut paints: Option<ResMut<Assets<super::mud::PaintMaterial>>>,
 ) {
     let w = van.0;
     // Small steps are not worth re-uploading materials, except to finish dry or fully wet, and a
@@ -309,18 +312,30 @@ fn sync_rain_gloss_on_bukhanka(
 
     for (orig, mat_h) in &reactive_q {
         if let Some(mut mat) = materials.get_mut(&mat_h.0) {
-            mat.perceptual_roughness = orig.base_roughness.lerp(0.11, w * 0.85);
-            mat.clearcoat = orig.base_clearcoat.lerp(0.92, w);
-            mat.clearcoat_perceptual_roughness = orig.base_clearcoat_rough.lerp(0.06, w);
-            let darken = 1.0 - 0.22 * w;
-            mat.base_color = Color::linear_rgba(
-                orig.base_color.red * darken,
-                orig.base_color.green * darken,
-                orig.base_color.blue * darken,
-                orig.base_color.alpha,
-            );
+            wet_paint(&mut mat, orig, w);
         }
     }
+    if let Some(paints) = paints.as_mut() {
+        for (orig, mat_h) in &painted_q {
+            if let Some(mut paint) = paints.get_mut(&mat_h.0) {
+                wet_paint(&mut paint.base, orig, w);
+            }
+        }
+    }
+}
+
+/// The dry surface `orig` at wetness `w`: darker, glossier.
+fn wet_paint(mat: &mut StandardMaterial, orig: &RainReactiveSurface, w: f32) {
+    mat.perceptual_roughness = orig.base_roughness.lerp(0.11, w * 0.85);
+    mat.clearcoat = orig.base_clearcoat.lerp(0.92, w);
+    mat.clearcoat_perceptual_roughness = orig.base_clearcoat_rough.lerp(0.06, w);
+    let darken = 1.0 - 0.22 * w;
+    mat.base_color = Color::linear_rgba(
+        orig.base_color.red * darken,
+        orig.base_color.green * darken,
+        orig.base_color.blue * darken,
+        orig.base_color.alpha,
+    );
 }
 
 fn apply_graphics_toggles(

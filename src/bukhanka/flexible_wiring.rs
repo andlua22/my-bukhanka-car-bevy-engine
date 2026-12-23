@@ -170,19 +170,33 @@ impl Harness {
         self.ends[cable] == [Some(CABLE_SPECS[cable].end_a), Some(CABLE_SPECS[cable].end_b)]
     }
 
-    /// The end of a high-tension lead that can spark: it hangs while the other is on the coil or
-    /// the distributor.
-    fn live_loose_end(&self, cable: usize) -> Option<CableEnd> {
-        if CABLE_SPECS[cable].gauge != Gauge::HighTension {
-            return None;
-        }
+    /// The end of a wire that can spark: it hangs while the other is on something with current.
+    fn hot_loose_end(&self, cable: usize, power: &Power) -> Option<CableEnd> {
         [CableEnd::A, CableEnd::B].into_iter().find(|&end| {
             self.at(cable, end).is_none()
-                && self
-                    .at(cable, end.other())
-                    .is_some_and(|t| t == "Conn_Coil_HV" || t.starts_with("Conn_Dist_"))
+                && self.at(cable, end.other()).is_some_and(|source| match source {
+                    "Conn_Coil_HV" => power.spark,
+                    t if t.starts_with("Conn_Dist_") => power.spark,
+                    "Conn_Battery_Pos" => power.battery,
+                    "Conn_Alternator" => power.charging,
+                    // The fuse box feeds the coil with the key on and the lamps with their switch.
+                    "Conn_FuseBox" if CABLE_SPECS[cable].end_a == "Conn_Coil_Low" => power.ignition,
+                    "Conn_FuseBox" => power.lamps,
+                    _ => false,
+                })
         })
     }
+}
+
+/// What has current in it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Power {
+    /// The coil makes its high tension: the engine turns over.
+    spark: bool,
+    battery: bool,
+    charging: bool,
+    ignition: bool,
+    lamps: bool,
 }
 
 /// The harness's own name for a terminal node.
@@ -842,9 +856,14 @@ fn step_and_rebuild_cables(
             let shake = Shake { engine, bumps, time: time.elapsed_secs() + step as f32 * STEP_S };
             step_cable(&mut cable, pins[0], pins[1], harness.factory(i), floor, gravity, &shake);
         }
-        if let Some(end) = harness.live_loose_end(i)
-            && (sim.running || sim.starter_cranking)
-        {
+        let power = Power {
+            spark: sim.running || sim.starter_cranking,
+            battery: sim.battery_live,
+            charging: sim.running && sim.has_v_belt,
+            ignition: sim.ignition_on && sim.battery_live,
+            lamps: sim.headlights_on && sim.battery_live,
+        };
+        if let Some(end) = harness.hot_loose_end(i, &power) {
             let n = if end == CableEnd::A { 0 } else { cable.nodes.len() - 1 };
             state.live_sparks.push(root.transform_point(cable.nodes[n]));
         }
@@ -1020,10 +1039,27 @@ mod tests {
         let mut h = Harness::default();
         let lead = cable("Wire_HV_Spark_4");
         h.pull(HeldEnd { cable: lead, end: CableEnd::B }).unwrap();
-        assert_eq!(h.live_loose_end(lead), Some(CableEnd::B));
+        let turning = Power { spark: true, ..default() };
+        assert_eq!(h.hot_loose_end(lead, &turning), Some(CableEnd::B));
+        assert_eq!(h.hot_loose_end(lead, &Power::default()), None);
         h.plug(HeldEnd { cable: lead, end: CableEnd::B }, "Conn_SparkPlug_4").unwrap();
         h.pull(HeldEnd { cable: lead, end: CableEnd::A }).unwrap();
-        assert_eq!(h.live_loose_end(lead), None);
+        assert_eq!(h.hot_loose_end(lead, &turning), None);
+    }
+
+    #[test]
+    fn a_battery_cable_sparks_with_the_engine_off() {
+        let mut h = Harness::default();
+        let feed = cable("Wire_Power_BatToStarter");
+        let battery = Power { battery: true, ..default() };
+        h.pull(HeldEnd { cable: feed, end: CableEnd::B }).unwrap();
+        assert_eq!(h.hot_loose_end(feed, &battery), Some(CableEnd::B));
+        // With the earth off there is no circuit.
+        assert_eq!(h.hot_loose_end(feed, &Power::default()), None);
+        // Pulled at the battery instead, what hangs is dead.
+        h.plug(HeldEnd { cable: feed, end: CableEnd::B }, "Conn_Starter").unwrap();
+        h.pull(HeldEnd { cable: feed, end: CableEnd::A }).unwrap();
+        assert_eq!(h.hot_loose_end(feed, &battery), None);
     }
 
     #[test]

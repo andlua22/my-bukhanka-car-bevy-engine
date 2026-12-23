@@ -12,6 +12,7 @@ use my_golf_4_car::bukhanka::engine_sim::{
     COLD_START_CATCH_CHANCE, EngineSimPlugin, EngineSimState, cold_start_chance,
 };
 use my_golf_4_car::bukhanka::environment::MudPatchZones;
+use my_golf_4_car::bukhanka::flexible_wiring::{CableEnd, Harness, HeldEnd, cable_label};
 use my_golf_4_car::bukhanka::fluids::VehicleFluids;
 use my_golf_4_car::bukhanka::inventory::HandsState;
 use my_golf_4_car::bukhanka::surface::SurfaceState;
@@ -316,4 +317,16 @@ fn the_choke_raises_the_idle() {
     let (closed, open) = (idle(0.0), idle(1.0));
     assert!((700.0..780.0).contains(&closed), "{closed}");
     assert!((1150.0..1300.0).contains(&open), "{open}");
+}
+
+#[test]
+fn the_battery_stays_live_with_its_starter_cable_off() {
+    let mut app = cab(20.0, 12.0, 0.0, "");
+    let cable = (0..15).find(|&i| cable_label(i) == "Power BatToStarter").unwrap();
+    app.world_mut().resource_mut::<Harness>().pull(HeldEnd { cable, end: CableEnd::B }).unwrap();
+    for _ in 0..300 {
+        app.update();
+    }
+    assert!(sim(&app).battery_volts < 1.0, "the starting circuit is broken");
+    assert!(sim(&app).battery_live, "but the hanging cable is still on a charged battery");
 }

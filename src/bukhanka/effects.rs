@@ -4,30 +4,9 @@ use std::f32::consts::{PI, TAU};
 use std::path::Path;
 use std::time::Duration;
 
-use super::assets::{BukhankaRegistry, HingeKind, HingePart};
+use super::assets::{HingeKind, HingePart};
 use super::engine_sim::EngineSimState;
-use super::fluids::VehicleFluids;
 use super::inventory::{HandsState, MechanicSfx};
-
-/// Lightweight CPU particle puff (exhaust smoke, overheat steam, oil-burn haze, wiring sparks, mud/dust).
-#[derive(Component)]
-struct PuffParticle {
-    vel: Vec3,
-    age: f32,
-    max_age: f32,
-    grow: f32,
-}
-
-#[derive(Resource)]
-struct EffectsAssets {
-    puff_mesh: Handle<Mesh>,
-    spark_mesh: Handle<Mesh>,
-    smoke_white: Handle<StandardMaterial>,
-    smoke_dark: Handle<StandardMaterial>,
-    smoke_blue: Handle<StandardMaterial>,
-    mud_spray: Handle<StandardMaterial>,
-    spark_mat: Handle<StandardMaterial>,
-}
 
 #[derive(Resource, Default)]
 struct SoundHandles {
@@ -127,65 +106,15 @@ impl LowPass {
     }
 }
 
-/// Real-time exhaust smoke, radiator steam, wiring sparks, mud/dust spray,
-/// and multi-layer procedural 44.1 kHz `bevy_kira_audio` sound engine.
+/// Multi-layer procedural 44.1 kHz `bevy_kira_audio` sound engine.
 pub struct EffectsPlugin;
 
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SoundHandles>()
-            .add_systems(Startup, (setup_effect_assets, generate_and_load_wavs))
-            .add_systems(
-                Update,
-                (
-                    emit_engine_and_tire_particles,
-                    step_particles,
-                    update_audio_engine,
-                ),
-            );
+            .add_systems(Startup, generate_and_load_wavs)
+            .add_systems(Update, update_audio_engine);
     }
-}
-
-fn setup_effect_assets(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
-) {
-    commands.insert_resource(EffectsAssets {
-        puff_mesh: meshes.add(Sphere::new(0.085)),
-        spark_mesh: meshes.add(Cuboid::new(0.015, 0.015, 0.08)),
-        smoke_white: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.88, 0.90, 0.92, 0.42),
-            alpha_mode: AlphaMode::Blend,
-            unlit: false,
-            perceptual_roughness: 0.95,
-            ..default()
-        }),
-        smoke_dark: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.18, 0.17, 0.16, 0.56),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.98,
-            ..default()
-        }),
-        smoke_blue: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.32, 0.44, 0.62, 0.46),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.95,
-            ..default()
-        }),
-        mud_spray: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.28, 0.21, 0.14, 0.85),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.85,
-            ..default()
-        }),
-        spark_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.82, 0.35),
-            emissive: LinearRgba::new(18.0, 12.0, 2.5, 1.0),
-            unlit: true,
-            ..default()
-        }),
-    });
 }
 
 pub(super) fn write_wav_file(path: &Path, sample_rate: u32, samples: &[f32], force: bool) {
@@ -464,171 +393,6 @@ fn generate_and_load_wavs(asset_server: Res<AssetServer>, mut handles: ResMut<So
     handles.last_starter_db = -60.0;
     handles.last_rain_db = -60.0;
     handles.loaded = true;
-}
-
-fn emit_engine_and_tire_particles(
-    mut commands: Commands,
-    time: Res<Time>,
-    sim: Res<EngineSimState>,
-    fluids: Res<VehicleFluids>,
-    registry: Res<BukhankaRegistry>,
-    wiring: Res<super::flexible_wiring::FlexibleWiringState>,
-    gearbox: Res<super::gearbox_sim::GearboxState>,
-    gtf_q: Query<&GlobalTransform>,
-    assets: Res<EffectsAssets>,
-    mut acc: Local<f32>,
-) {
-    let dt = time.delta_secs();
-    *acc += dt;
-    if *acc < 0.09 {
-        return;
-    }
-    *acc = 0.0;
-
-    let root_tf = registry
-        .root
-        .and_then(|r| gtf_q.get(r).ok())
-        .map(|g| g.compute_transform())
-        .unwrap_or(Transform::IDENTITY);
-    let t = time.elapsed_secs();
-
-    if sim.running {
-        let exh_pos = root_tf.transform_point(Vec3::new(-0.62, 0.34, -2.22));
-        let back_dir = root_tf.back().as_vec3();
-        let mat = if fluids.oil_liters < 1.2 {
-            assets.smoke_blue.clone()
-        } else if sim.choke > 0.5 || sim.mixture_rich > 0.6 || sim.coolant_temp_c < 45.0 {
-            assets.smoke_dark.clone()
-        } else {
-            assets.smoke_white.clone()
-        };
-        let speed_mul = 0.8 + (sim.rpm / 3500.0) * 1.4;
-        commands.spawn((
-            PuffParticle {
-                vel: back_dir * (1.2 * speed_mul) + Vec3::new((t * 3.1).sin() * 0.25, 0.55, (t * 2.3).cos() * 0.25),
-                age: 0.0,
-                max_age: 1.4,
-                grow: 1.6,
-            },
-            Mesh3d(assets.puff_mesh.clone()),
-            MeshMaterial3d(mat),
-            Transform::from_translation(exh_pos).with_scale(Vec3::splat(0.65)),
-        ));
-    }
-
-    // Steam from a boiling radiator, thicker the hotter; none from a dry one.
-    if sim.overheating && fluids.coolant_liters > 0.05 {
-        let boil = ((sim.coolant_temp_c - 105.0) / 20.0).clamp(0.1, 1.0);
-        let steam_pos = root_tf.transform_point(Vec3::new(0.0, 1.32, 1.72));
-        commands.spawn((
-            PuffParticle {
-                vel: Vec3::new((t * 4.7).sin() * 0.25, 0.7 + 0.9 * boil, (t * 3.9).cos() * 0.25),
-                age: 0.0,
-                max_age: 0.8 + boil * 1.4,
-                grow: 1.0 + boil * 2.2,
-            },
-            Mesh3d(assets.puff_mesh.clone()),
-            MeshMaterial3d(assets.smoke_white.clone()),
-            Transform::from_translation(steam_pos).with_scale(Vec3::splat(0.25 + 0.75 * boil)),
-        ));
-    }
-
-    // With the cover off a turning gearbox flings its oil out.
-    if sim.running
-        && gearbox.open_top()
-        && let Some(case) = registry.parts_by_name.get("Part_Drive_Gearbox_4Spd").and_then(|&e| gtf_q.get(e).ok())
-    {
-        for k in 0..3 {
-            let ang = t * 11.0 + k as f32 * 2.1;
-            commands.spawn((
-                PuffParticle {
-                    vel: Vec3::new(ang.cos() * 0.7, 0.9, ang.sin() * 0.7),
-                    age: 0.0,
-                    max_age: 0.5,
-                    grow: 0.4,
-                },
-                Mesh3d(assets.puff_mesh.clone()),
-                MeshMaterial3d(assets.mud_spray.clone()),
-                Transform::from_translation(case.translation() + Vec3::Y * 0.14).with_scale(Vec3::splat(0.12)),
-            ));
-        }
-    }
-
-    // A live lead hanging off the engine snaps a spark from its end.
-    for &sp in &wiring.live_sparks {
-        for k in 0..2 {
-            let ang = t * 13.0 + k as f32 * 3.1;
-            commands.spawn((
-                PuffParticle {
-                    vel: Vec3::new(ang.cos() * 0.5, 0.25, ang.sin() * 0.5),
-                    age: 0.0,
-                    max_age: 0.12,
-                    grow: -2.0,
-                },
-                Mesh3d(assets.spark_mesh.clone()),
-                MeshMaterial3d(assets.spark_mat.clone()),
-                Transform::from_translation(sp).with_scale(Vec3::splat(0.6)),
-            ));
-        }
-    }
-
-    if sim.spark_wire_short && sim.starter_cranking {
-        let sp = root_tf.transform_point(Vec3::new(0.45, 0.92, 0.95));
-        for k in 0..3 {
-            let ang = t * 11.0 + k as f32 * 2.1;
-            commands.spawn((
-                PuffParticle {
-                    vel: Vec3::new(ang.cos() * 2.4, 2.2, ang.sin() * 2.4),
-                    age: 0.0,
-                    max_age: 0.28,
-                    grow: -0.5,
-                },
-                Mesh3d(assets.spark_mesh.clone()),
-                MeshMaterial3d(assets.spark_mat.clone()),
-                Transform::from_translation(sp),
-            ));
-        }
-    }
-
-    if sim.veh_speed.abs() > 1.0 && sim.veh_pos.z > 12.0 {
-        for rx in [-0.72_f32, 0.72_f32] {
-            let wp = root_tf.transform_point(Vec3::new(rx, 0.14, -1.15));
-            let mat = if sim.mud_factor > 0.1 {
-                assets.mud_spray.clone()
-            } else {
-                assets.smoke_white.clone()
-            };
-            commands.spawn((
-                PuffParticle {
-                    vel: Vec3::new((t * 7.1 + rx).sin() * 0.5, 0.95, (t * 5.2).cos() * 0.5),
-                    age: 0.0,
-                    max_age: 0.75,
-                    grow: 1.5,
-                },
-                Mesh3d(assets.puff_mesh.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_translation(wp).with_scale(Vec3::splat(if sim.mud_factor > 0.1 { 0.55 } else { 0.95 })),
-            ));
-        }
-    }
-}
-
-fn step_particles(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut q: Query<(Entity, &mut PuffParticle, &mut Transform)>,
-) {
-    let dt = time.delta_secs();
-    for (e, mut p, mut tf) in &mut q {
-        p.age += dt;
-        if p.age >= p.max_age {
-            commands.entity(e).despawn();
-            continue;
-        }
-        tf.translation += p.vel * dt;
-        let s = (tf.scale.x + p.grow * dt).max(0.08);
-        tf.scale = Vec3::splat(s);
-    }
 }
 
 fn update_audio_engine(

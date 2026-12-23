@@ -215,6 +215,9 @@ impl FuelTankSelect {
     }
 }
 
+/// The most oil the engine holds, poured to the brim of the filler.
+pub const OIL_BRIM_L: f32 = 6.5;
+
 /// Live vehicle fluids simulation resource.
 #[derive(Resource, Debug, Clone)]
 pub struct VehicleFluids {
@@ -916,7 +919,8 @@ impl VehicleFluids {
     /// Where a filler's fluid goes: the level and how much it holds.
     fn level(&mut self, at: ServicePointKind) -> Option<(&mut f32, f32)> {
         match at {
-            ServicePointKind::OilFiller => Some((&mut self.oil_liters, self.oil_max_liters)),
+            // The sump takes more than the upper mark, and the engine burns what is over.
+            ServicePointKind::OilFiller => Some((&mut self.oil_liters, OIL_BRIM_L)),
             ServicePointKind::RadiatorCap => Some((&mut self.coolant_liters, self.coolant_max_liters)),
             ServicePointKind::FuelFillerLeft => Some((&mut self.fuel_left_liters, self.fuel_tank_max)),
             ServicePointKind::FuelFillerRight => Some((&mut self.fuel_right_liters, self.fuel_tank_max)),

@@ -93,6 +93,8 @@ pub struct EngineSimState {
     /// The alternator turns and its cable reaches the battery.
     pub charging: bool,
     pub spark_wire_short: bool,
+    /// Current at the battery's positive post: fitted, earthed and not flat.
+    pub battery_live: bool,
     pub cab_toggle_cooldown: f32,
     pub air_filter_ok: f32,
     pub fuel_filter_ok: f32,
@@ -157,6 +159,7 @@ impl Default for EngineSimState {
             has_v_belt: true,
             charging: true,
             spark_wire_short: false,
+            battery_live: false,
             cab_toggle_cooldown: 0.0,
             air_filter_ok: 1.0,
             fuel_filter_ok: 1.0,
@@ -459,6 +462,11 @@ fn step_umz417_engine(
     let reversed = harness.made("Conn_Battery_Neg", "Conn_Starter") && harness.made("Conn_Battery_Pos", GROUND);
     let shorted = harness.made("Conn_Battery_Pos", "Conn_Battery_Neg");
     let has_starter = part_ok("Part_UMZ417_Starter");
+    // `battery_volts` is the voltage in the starting circuit, so it means the charge only while
+    // that circuit is whole: with its cable off, the battery itself is as good as it was.
+    sim.battery_live = part_ok("Part_Elec_Battery_12V")
+        && harness.made("Conn_Battery_Neg", GROUND)
+        && (!has_battery || sim.battery_volts > 9.0);
     let has_coil = part_ok("Part_UMZ417_IgnitionCoil")
         && harness.made("Conn_Coil_HV", "Conn_Dist_Center")
         && harness.made("Conn_Coil_Low", "Conn_FuseBox");
