@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod audio;
 pub mod axle_visuals;
 pub mod bolts;
 pub mod atmos_weather;
@@ -7,7 +8,6 @@ pub mod cab_controls;
 pub mod cargo;
 pub mod detach;
 pub mod drivetrain;
-pub mod effects;
 pub mod engine_heat;
 pub mod engine_sim;
 pub mod environment;
@@ -80,7 +80,7 @@ impl Plugin for BukhankaGamePlugin {
                 suspension_physics::SuspensionPhysicsPlugin,
                 engine_sim::EngineSimPlugin,
                 flexible_wiring::FlexibleWiringPlugin,
-                effects::EffectsPlugin,
+                audio::FxAudioPlugin,
                 (particles::ParticleFxPlugin, mud::MudPlugin),
                 impact_audio::ImpactAudioPlugin,
                 tyre_audio::TyreAudioPlugin,

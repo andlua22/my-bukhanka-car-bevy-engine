@@ -1,18 +1,17 @@
 //! The sound of loose things striking: which clip, how loud, and how often.
 
 use std::collections::HashMap;
-use std::f32::consts::TAU;
-use std::path::Path;
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot};
+use super::audio::{SfxChan, spatial_mix};
 use super::detach::DropMaterial;
-use super::effects::{finalize_audio, write_wav_file};
 use super::inventory::PhysicalItem;
 use super::part_spec::ImpactMaterial;
+use super::player::PlayerCamera;
 
 /// Slower than this is a touch, not a blow.
 const MIN_SPEED: f32 = 0.4;
@@ -179,61 +178,30 @@ pub fn hear_impacts(
     }
 }
 
-/// One struck sound: a few decaying partials and a burst of noise.
-fn synthesize(clip: ImpactClip, sample_rate: f32) -> Vec<f32> {
-    // Length, partials as (Hz, level, decay /s), and noise as (level, decay /s, low-pass 0..1).
-    type Recipe = (f32, &'static [(f32, f32, f32)], (f32, f32, f32));
-    let (seconds, partials, (noise, noise_decay, smooth)): Recipe = match clip {
-        ImpactClip::ClangLight => (0.35, &[(1850.0, 1.0, 16.0), (2960.0, 0.6, 22.0), (4410.0, 0.35, 30.0)], (0.5, 120.0, 0.8)),
-        ImpactClip::ClangHeavy => (0.60, &[(420.0, 1.0, 8.0), (790.0, 0.7, 10.0), (1330.0, 0.45, 15.0)], (0.7, 60.0, 0.5)),
-        ImpactClip::Thud => (0.22, &[(78.0, 1.0, 22.0), (131.0, 0.5, 30.0)], (0.35, 45.0, 0.08)),
-        ImpactClip::Clack => (0.14, &[(880.0, 0.7, 45.0), (1420.0, 0.5, 60.0)], (0.8, 80.0, 0.35)),
-        ImpactClip::Glass => (0.45, &[(3150.0, 1.0, 12.0), (5220.0, 0.7, 16.0), (7040.0, 0.4, 22.0)], (0.3, 200.0, 1.0)),
-        ImpactClip::Wood => (0.20, &[(240.0, 1.0, 28.0), (610.0, 0.5, 40.0)], (0.45, 90.0, 0.25)),
-        ImpactClip::Fabric => (0.16, &[(95.0, 0.25, 35.0)], (1.0, 32.0, 0.05)),
-    };
-    let mut seed = 0x452A_u32.wrapping_add(clip as u32);
-    let mut filtered = 0.0;
-    let mut samples: Vec<f32> = (0..(seconds * sample_rate) as usize)
-        .map(|i| {
-            let t = i as f32 / sample_rate;
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let white = (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0;
-            filtered += smooth * (white - filtered);
-            let ring: f32 = partials.iter().map(|&(hz, level, decay)| (TAU * hz * t).sin() * level * (-t * decay).exp()).sum();
-            // A millisecond of attack, so that the clip does not click.
-            (ring + filtered * noise * (-t * noise_decay).exp()) * (t / 0.001).min(1.0)
-        })
-        .collect();
-    finalize_audio(&mut samples, 0, 0.7);
-    samples
-}
-
-/// Writes the clips that are not on disk yet.
-fn write_impact_clips(dir: &Path) {
-    let rate = 44_100;
-    for clip in ImpactClip::ALL {
-        let path = dir.join(clip.file());
-        if !path.exists() {
-            write_wav_file(&path, rate, &synthesize(clip, rate as f32), false);
-        }
-    }
-}
-
 #[derive(Resource)]
 struct ImpactSounds(Vec<Handle<AudioSource>>);
 
 fn load_impact_sounds(mut commands: Commands, asset_server: Res<AssetServer>) {
-    let dir = Path::new("assets/audio");
-    let _ = std::fs::create_dir_all(dir);
-    write_impact_clips(dir);
     let clips = ImpactClip::ALL.iter().map(|c| asset_server.load(format!("audio/{}", c.file()))).collect();
     commands.insert_resource(ImpactSounds(clips));
 }
 
-fn play_impacts(mut heard: MessageReader<ImpactHeard>, audio: Res<Audio>, sounds: Res<ImpactSounds>) {
+/// Full level within this of the ear.
+const NEAR_M: f32 = 2.0;
+
+fn play_impacts(
+    mut heard: MessageReader<ImpactHeard>,
+    audio: Res<AudioChannel<SfxChan>>,
+    sounds: Res<ImpactSounds>,
+    places: Query<&GlobalTransform>,
+    ear: Query<&GlobalTransform, With<PlayerCamera>>,
+) {
     for impact in heard.read() {
-        audio.play(sounds.0[impact.clip as usize].clone()).with_volume(impact.gain_db);
+        let (db, pan) = match (places.get(impact.item), ear.single()) {
+            (Ok(at), Ok(ear)) => spatial_mix(at.translation() - ear.translation(), ear.right().as_vec3(), NEAR_M),
+            _ => (0.0, 0.0),
+        };
+        audio.play(sounds.0[impact.clip as usize].clone()).with_volume(impact.gain_db + db).with_panning(pan);
     }
 }
 
@@ -347,15 +315,5 @@ mod tests {
         assert_eq!(gain_db(0.01), -24.0);
         assert_eq!(gain_db(1000.0), -4.0);
         assert!((gain_db(10.0_f32.sqrt()) + 14.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn every_clip_is_heard_and_centred() {
-        for clip in ImpactClip::ALL {
-            let samples = synthesize(clip, 44_100.0);
-            let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
-            let mean = samples.iter().sum::<f32>() / samples.len() as f32;
-            assert!(peak > 0.4 && peak < 0.96 && mean.abs() < 0.01, "{clip:?}: {peak} {mean}");
-        }
     }
 }

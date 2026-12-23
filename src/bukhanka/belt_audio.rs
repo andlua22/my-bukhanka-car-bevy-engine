@@ -1,12 +1,9 @@
 //! A slack, glazed V-belt squeals on its pulleys while the engine turns.
 
-use std::f32::consts::TAU;
-use std::path::Path;
-
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
-use super::effects::{finalize_audio, write_wav_file};
+use super::audio::EngineChan;
 use super::engine_sim::EngineSimState;
 use super::wear::{BELT_BROKEN, BELT_SLIPS};
 
@@ -24,30 +21,13 @@ pub fn squeal_db(belt: f32) -> Option<f32> {
 #[derive(Resource)]
 struct SquealClip(Handle<AudioSource>);
 
-/// A second of squeal, made once and then loaded like the other clips.
 fn load_squeal(mut commands: Commands, asset_server: Res<AssetServer>) {
-    let path = Path::new("assets").join(LOOP_PATH);
-    if !path.exists() {
-        let rate = 44_100_u32;
-        let mut samples: Vec<f32> = (0..rate)
-            .map(|i| {
-                let t = i as f32 / rate as f32;
-                // Whole cycles over the second, so that the loop has no step in it.
-                let warble = (t * TAU * 7.0).sin() * 3.0;
-                let phase = t * TAU * 1250.0 + warble;
-                phase.sin() * 0.7 + (phase * 2.0).sin() * 0.3
-            })
-            .collect();
-        // No cross-fade: it would set the end of the loop against itself half a cycle out.
-        finalize_audio(&mut samples, 0, 0.4);
-        write_wav_file(&path, rate, &samples, false);
-    }
     commands.insert_resource(SquealClip(asset_server.load(LOOP_PATH)));
 }
 
 fn play_squeal(
     clip: Res<SquealClip>,
-    audio: Res<Audio>,
+    audio: Res<AudioChannel<EngineChan>>,
     sim: Res<EngineSimState>,
     mut instances: ResMut<Assets<AudioInstance>>,
     mut voice: Local<Option<Handle<AudioInstance>>>,

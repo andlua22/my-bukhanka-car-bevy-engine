@@ -364,7 +364,7 @@ pub struct HandsState {
     pub touch: Option<(Entity, f32)>,
     pub toast_msg: String,
     pub toast_timer: f32,
-    /// Brief one-shot SFX requests consumed by `EffectsPlugin`.
+    /// Brief one-shot SFX requests consumed by `FxAudioPlugin`.
     pub pending_sfx: VecDeque<MechanicSfx>,
 }
 

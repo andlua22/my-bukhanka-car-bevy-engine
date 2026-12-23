@@ -93,6 +93,11 @@ pub fn wiper_sign(plus_x: bool) -> f32 {
     if plus_x { -1.0 } else { 1.0 }
 }
 
+/// Whether a body standing here, in the van's own frame, is inside it.
+pub fn inside_van(body: Vec3) -> bool {
+    body.x.abs() < 0.92 && body.z.abs() < 2.06 && body.y > 0.95 && body.y < 2.25
+}
+
 /// The camera is outside a closed body beyond these planes (vehicle space).
 pub const OUTSIDE_X: f32 = 1.02;
 /// Just behind the base of the windscreen, further forward than anyone can stand in the cab.

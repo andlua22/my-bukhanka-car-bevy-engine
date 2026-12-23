@@ -1,14 +1,12 @@
 //! A leaking tyre hisses for as long as it has air to lose, from where the wheel is.
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
-use std::path::Path;
 
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
 use super::assets::{BukhankaRegistry, DetachablePart};
-use super::effects::{finalize_audio, write_wav_file};
+use super::audio::SfxChan;
 use super::player::PlayerCamera;
 use super::tire_physics::TireState;
 use super::wheels::tyre_of;
@@ -29,25 +27,7 @@ pub fn hiss_mix(pressure_bar: f32, to_wheel: Vec3, right: Vec3) -> (f32, f32) {
     ((FULL_DB + pressure + distance).max(SILENT_DB), pan)
 }
 
-/// Two seconds of steady air, made once and then loaded like the other clips.
 fn load_hiss(mut commands: Commands, asset_server: Res<AssetServer>) {
-    let path = Path::new("assets").join(LOOP_PATH);
-    if !path.exists() {
-        let rate = 44_100_u32;
-        let (mut seed, mut low, mut mean) = (0x2206_u32, 0.0_f32, 0.0_f32);
-        let mut samples: Vec<f32> = (0..rate * 2)
-            .map(|i| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (seed >> 8) as f32 / (1_u32 << 23) as f32 - 1.0;
-                // A band between about 400 Hz and 4 kHz, with a slight flutter at the hole.
-                low += 0.45 * (white - low);
-                mean += 0.055 * (low - mean);
-                (low - mean) * (0.92 + 0.08 * (i as f32 / rate as f32 * TAU * 11.0 + PI).sin())
-            })
-            .collect();
-        finalize_audio(&mut samples, rate as usize / 10, 0.45);
-        write_wav_file(&path, rate, &samples, false);
-    }
     commands.insert_resource(HissClip(asset_server.load(LOOP_PATH)));
 }
 
@@ -58,7 +38,7 @@ struct HissClip(Handle<AudioSource>);
 #[allow(clippy::too_many_arguments)]
 fn play_hisses(
     clip: Res<HissClip>,
-    audio: Res<Audio>,
+    audio: Res<AudioChannel<SfxChan>>,
     mut instances: ResMut<Assets<AudioInstance>>,
     registry: Res<BukhankaRegistry>,
     wheels: Query<(Entity, &TireState, &DetachablePart, &GlobalTransform)>,

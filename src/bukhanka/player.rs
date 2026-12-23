@@ -423,8 +423,7 @@ pub(crate) fn update_mouse_look_and_cab_cam(
 
     let veh_rot_inv = Quat::from_rotation_y(-sim.veh_yaw);
     let p_local = veh_rot_inv * (phys_pos.0 - sim.veh_pos);
-    let inside_van = p_local.x.abs() < 0.92 && p_local.z.abs() < 2.06 && p_local.y > 0.95 && p_local.y < 2.25;
-    let max_eye = if inside_van {
+    let max_eye = if super::body_layout::inside_van(p_local) {
         (sim.veh_pos.y + 1.92 - phys_pos.0.y).clamp(0.02, STAND_EYE_M)
     } else {
         STAND_EYE_M
