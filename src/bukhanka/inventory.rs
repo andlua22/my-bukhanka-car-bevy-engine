@@ -1382,7 +1382,16 @@ fn handle_mechanic_interactions(
                         (None, Some(true)) => "Front Axle".to_owned(),
                         _ => "Rear Axle".to_owned(),
                     };
-                    hands.notify(format!("{name} pumped: {what} up {:.0} cm (Shift+G: lower)", aj.lift_target * 100.0));
+                    let slope = engine.veh_pitch.abs().max(engine.veh_roll.abs());
+                    // Once lifted the van leans, so only the first pump can judge the ground.
+                    let slope = if aj.lift_target <= aj.step_lift { slope } else { 0.0 };
+                    match super::jacks::warning(engine.handbrake, slope) {
+                        Some(warning) => hands.notify(warning),
+                        None => hands.notify(format!(
+                            "{name} pumped: {what} up {:.0} cm (Shift+G: lower)",
+                            aj.lift_target * 100.0
+                        )),
+                    }
                     hands.push_sfx(MechanicSfx::JackPump);
                 } else {
                     hands.notify("Place Jack on a GREEN axle/frame zone first!");

@@ -353,6 +353,17 @@ fn a_pump_takes_three_tenths_of_a_second() {
 }
 
 #[test]
+fn a_jacked_van_on_a_slope_with_the_handbrake_off_rolls_off_the_jack() {
+    let mut yard = Yard::new(0.0, 0.12, 0.0);
+    yard.app.world_mut().resource_mut::<EngineSimState>().handbrake = false;
+    yard.run(0.5);
+    yard.jack(WheelCorner::FrontLeft, 0.14);
+    yard.run(4.0);
+    let jack = &yard.jacks().jacks[0];
+    assert!(jack.lift_height == 0.0 && jack.placed_corner.is_none(), "{jack:?}");
+}
+
+#[test]
 fn a_jack_finds_its_wheel_on_a_turned_van() {
     // Beside the front left wheel of a van turned a quarter turn: front is +X, its left is -Z.
     let van = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);

@@ -6,6 +6,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, WheelCorner};
+use super::engine_sim::EngineSimState;
 use super::inventory::{HandsState, JackKind, JackState, MechanicSfx, SimLayer};
 use super::wheels::WHEEL_SPECS;
 
@@ -15,6 +16,8 @@ pub const SADDLE_HEIGHT: f32 = 0.34;
 pub const PUMP_SECONDS: f32 = 0.3;
 /// The van has left the jack once its jacking point is this far off it sideways, m.
 pub const SLIDE_OFF_M: f32 = 0.30;
+/// Ground steeper than this does not hold a jacked van, rad.
+pub const MAX_JACK_SLOPE: f32 = 6.0 * std::f32::consts::PI / 180.0;
 
 /// Preload of the saddle, what the corner weighs as the jack takes it, N.
 const PRELOAD_N: f32 = 5_200.0;
@@ -47,6 +50,7 @@ pub fn step_jacks(
     time: Res<Time<Fixed>>,
     spatial: SpatialQuery,
     registry: Res<BukhankaRegistry>,
+    sim: Res<EngineSimState>,
     mut jacks: ResMut<JackState>,
     mut hands: ResMut<HandsState>,
     jack_tf: Query<&Transform, Without<BukhankaRoot>>,
@@ -69,6 +73,7 @@ pub fn step_jacks(
         let filter = SpatialQueryFilter::from_mask(SimLayer::World).with_excluded_entities([root, jack.entity]);
         let floor = spatial.cast_ray(at + Vec3::Y * 0.2, Dir3::NEG_Y, 1.0, true, &filter);
         let ground = floor.map_or(at.y, |hit| at.y + 0.2 - hit.distance);
+        let slope = floor.map_or(0.0, |hit| hit.normal.angle_between(Vec3::Y));
 
         // The point of the van over the jack, and how high it stood when the saddle met it.
         let (saddle, rest) = *jack.saddle.get_or_insert_with(|| {
@@ -91,7 +96,21 @@ pub fn step_jacks(
         let up = (preload + error * k - speed.y * d).clamp(0.0, jack.max_force);
         forces.apply_force_at_point(Vec3::Y * up, point);
 
-        let hold = -Vec3::new(speed.x, 0.0, speed.z) * SADDLE_GRIP;
-        forces.apply_force_at_point(hold.clamp_length_max(up * 0.6), point);
+        // The cup keeps the van on the saddle only while the van itself stands still.
+        if sim.handbrake && slope <= MAX_JACK_SLOPE {
+            let hold = -Vec3::new(speed.x, 0.0, speed.z) * SADDLE_GRIP;
+            forces.apply_force_at_point(hold.clamp_length_max(up * 0.6), point);
+        }
+    }
+}
+
+/// What to say as a jack is pumped where the van may roll off it.
+pub fn warning(handbrake: bool, slope: f32) -> Option<&'static str> {
+    if !handbrake {
+        Some("Handbrake is off: the van can roll off the jack!")
+    } else if slope > MAX_JACK_SLOPE {
+        Some("The ground is steeper than 6°: the van can roll off the jack!")
+    } else {
+        None
     }
 }
