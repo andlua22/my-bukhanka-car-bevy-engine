@@ -18,7 +18,8 @@ use super::flexible_wiring::{
 };
 use super::impact_audio::QuietFor;
 use super::fluids::{
-    FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
+    CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE,
+    SpillDecal, VehicleFluids, pour_amount, ray_miss, spawn_fluid_droplet,
     spawn_pour_stream,
 };
 use super::gearbox_sim::{case_bolt_prefix, 
@@ -1242,6 +1243,7 @@ struct MechQueries<'w, 's> {
     hulls: HullSources<'w, 's>,
     cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
     drums_q: Query<'w, 's, &'static mut FluidContainer, Without<PhysicalItem>>,
+    points_q: Query<'w, 's, (Entity, &'static FluidServicePoint, &'static GlobalTransform, Has<ColliderDisabled>)>,
     fasteners_q: Query<'w, 's, &'static mut LooseFastener>,
     library: Res<'w, FastenerLibrary>,
     meshes: Res<'w, Assets<Mesh>>,
@@ -1645,66 +1647,74 @@ fn handle_mechanic_interactions(
         return;
     }
 
-    // Continuous fluid pouring when holding Left Click / R while holding a fluid canister!
+    // Pouring: hold the button with a canister, or with the drain pan over the waste drum.
     let mut did_pour = false;
     // The waste drum, if it is what the crosshair is on.
     let drum = target.entity.filter(|&e| target.kind == InteractKind::FluidPoint && mq.drums_q.contains(e));
     if interact_hold
         && let Some(held_ent) = hands.main_hand
         && let Ok((item, Some(mut cont), _, _)) = mq.items_q.get_mut(held_ent)
-        // The pan is only ever tipped out over the drum.
         && (matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)
             || (item.kind == WorkshopKind::OilDrainPan && drum.is_some()))
-        && cont.liters > 0.01
+        && cont.liters > 0.001
+        && let Ok(cam_gtf) = cam_q.single()
     {
         did_pour = true;
         hands.pour_tilt = (hands.pour_tilt + dt * 5.0).min(1.0);
         let rate = if matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::OilDrainPan) { 0.85 } else { 0.45 };
-        let room = drum.and_then(|e| mq.drums_q.get(e).ok()).map_or(f32::INFINITY, |d| d.max_liters - d.liters);
-        let poured = (rate * dt).min(cont.liters).min(room.max(0.0));
-        cont.liters -= poured;
-        fluids.pouring_active = true;
-        fluids.active_pour_kind = Some(cont.kind);
-
-        // Route into matching open filler if looking at it, else emit gravity stream!
-        let mut caught_by_filler = false;
+        let kind = cont.kind;
+        let (eye, fwd) = (cam_gtf.translation(), cam_gtf.forward().as_vec3());
+        // The filler the spout is over, if the aim is near enough to one.
+        let filler = mq
+            .points_q
+            .iter()
+            .filter(|(_, p, at, off)| !off && p.kind.takes().is_some() && eye.y > at.translation().y + 0.1)
+            .filter_map(|(_, p, at, _)| {
+                let funnel = fluids.funnel_at.is_some_and(|(k, _)| k == p.kind);
+                let miss = ray_miss(eye, fwd, at.translation(), 2.2)?;
+                (miss <= if funnel { FUNNEL_CATCH_M } else { CATCH_M }).then_some((p.kind, at.translation(), funnel, miss))
+            })
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        // The spout has to tip before anything runs.
+        let flowing = hands.pour_tilt >= 0.5;
+        let spout = cam_gtf.transform_point(Vec3::new(0.14, -0.18, -0.68));
+        let mut taken = 0.0;
         if let Some(mut drum) = drum.and_then(|e| mq.drums_q.get_mut(e).ok()) {
-            drum.kind = cont.kind;
-            drum.liters += poured;
-            caught_by_filler = true;
-        } else if target.kind == InteractKind::FluidPoint {
-            match (cont.kind, target.title.as_str()) {
-                (FluidKind::MotorOil, s) if s.contains("Oil Filler") => {
-                    fluids.oil_liters = (fluids.oil_liters + poured).min(fluids.oil_max_liters);
-                    caught_by_filler = true;
-                }
-                (FluidKind::Coolant, s) if s.contains("Radiator") => {
-                    fluids.coolant_liters = (fluids.coolant_liters + poured).min(fluids.coolant_max_liters);
-                    caught_by_filler = true;
-                }
-                (FluidKind::Gasoline, s) if s.contains("Left Fuel") => {
-                    fluids.fuel_left_liters = (fluids.fuel_left_liters + poured).min(fluids.fuel_tank_max);
-                    caught_by_filler = true;
-                }
-                (FluidKind::Gasoline, s) if s.contains("Right Fuel") => {
-                    fluids.fuel_right_liters = (fluids.fuel_right_liters + poured).min(fluids.fuel_tank_max);
-                    caught_by_filler = true;
-                }
-                _ => {}
+            if flowing {
+                taken = pour_amount(rate, dt, cont.liters, drum.max_liters - drum.liters);
+                drum.kind = kind;
+                drum.liters += taken;
             }
-        }
-        if let Ok(cam_gtf) = cam_q.single() {
-            let origin = cam_gtf.transform_point(Vec3::new(0.14, -0.18, -0.68));
-            let fwd = cam_gtf.forward().as_vec3();
-            let vol = if caught_by_filler { 0.0 } else { poured };
-            if vol > 0.0 || (time.elapsed_secs() * 14.0).fract() < 0.35 {
-                spawn_pour_stream(&mut commands, fluid_assets.as_ref(), cont.kind, origin, fwd, vol);
+        } else if let Some((at, pos, funnel, _)) = filler {
+            let room = fluids.room_at(at);
+            if at.takes() != Some(kind) {
+                hands.notify(format!("{} does not go in there.", kind.label()));
+            } else if room <= 0.0 {
+                hands.notify("It is full.");
+            } else if flowing {
+                let share = if funnel { 1.0 } else { 1.0 - SPILL_SHARE };
+                taken = pour_amount(rate, dt, cont.liters, room / share);
+                fluids.fill(at, taken * share);
+                if share < 1.0 {
+                    spawn_fluid_droplet(&mut commands, fluid_assets.as_ref(), kind, pos, Vec3::ZERO, taken * (1.0 - share));
+                    hands.notify("Some runs down the outside: a funnel would stop that.");
+                }
+                // The stream into the neck, seen and nothing more.
+                spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, 0.0);
             }
+        } else if flowing {
+            taken = pour_amount(rate, dt, cont.liters, f32::INFINITY);
+            spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, taken);
         }
-        fluids.drip_sound_accum += dt;
-        if fluids.drip_sound_accum > 0.32 {
-            fluids.drip_sound_accum = 0.0;
-            hands.push_sfx(MechanicSfx::PourGlug);
+        cont.liters -= taken;
+        fluids.pouring_active = taken > 0.0;
+        fluids.active_pour_kind = Some(kind);
+        if taken > 0.0 {
+            fluids.drip_sound_accum += dt;
+            if fluids.drip_sound_accum > 0.32 {
+                fluids.drip_sound_accum = 0.0;
+                hands.push_sfx(MechanicSfx::PourGlug);
+            }
         }
     }
     if !did_pour {
@@ -2547,11 +2557,42 @@ fn handle_mechanic_interactions(
                 fluids.fuel_valve = fluids.fuel_valve.next();
                 hands.push_sfx(MechanicSfx::SwitchClick);
                 hands.notify(format!("Fuel tank selector -> {}", fluids.fuel_valve.label()));
-            } else if target.title.contains("Oil Filler") || target.title.contains("Radiator") || target.title.contains("Fuel Tank") {
-                if held_kind == Some(WorkshopKind::Funnel) {
-                    hands.notify("Funnel positioned! Swap to Oil/Coolant/Jerrycan and hold LMB/R to pour.");
-                } else {
-                    hands.notify("Hold matching canister and hold Left Click / R to pour!");
+            } else if let Ok((_, point, at, _)) = mq.points_q.get(t_ent)
+                && point.kind.takes().is_some()
+            {
+                // The funnel is stood in a filler, and taken out again with an empty hand.
+                let (kind, at) = (point.kind, at.translation());
+                if held_kind == Some(WorkshopKind::Funnel)
+                    && let (Some(funnel), Some(root)) = (hands.main_hand, registry.root)
+                    && let Ok(van) = mq.globals_q.get(root)
+                {
+                    let van = van.compute_transform();
+                    let local = Transform::from_translation(van.rotation.inverse() * (at - van.translation));
+                    stow(&mut commands, funnel, root, 0, local);
+                    if let Ok((mut item, ..)) = mq.items_q.get_mut(funnel) {
+                        item.stowed_in = Some(root);
+                    }
+                    if let Some((_, other)) = fluids.funnel_at.replace((kind, funnel))
+                        && other != funnel
+                    {
+                        let_go(&mut commands, other, Transform::from_translation(at + Vec3::Y * 0.3));
+                    }
+                    hands.main_hand = None;
+                    hands.push_sfx(MechanicSfx::SwitchClick);
+                    hands.notify("Funnel in the neck.");
+                } else if hands.main_hand.is_none()
+                    && let Some((_, funnel)) = fluids.funnel_at.filter(|&(k, _)| k == kind)
+                {
+                    fluids.funnel_at = None;
+                    if let Ok((mut item, ..)) = mq.items_q.get_mut(funnel) {
+                        item.stowed_in = None;
+                    }
+                    let hold = cam_q.single().map_or(Transform::from_translation(at), |c| c.compute_transform());
+                    unstow(&mut commands, funnel, hold);
+                    hands.main_hand = Some(funnel);
+                    hands.push_sfx(MechanicSfx::SwitchClick);
+                } else if !matches!(held_kind, Some(WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)) {
+                    hands.notify("Hold a canister and hold Left Click / R to pour.");
                 }
             }
         }

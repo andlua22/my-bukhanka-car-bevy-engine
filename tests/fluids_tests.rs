@@ -9,7 +9,7 @@ use my_golf_4_car::bukhanka::engine_heat::{
 };
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
-    DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps,
+    DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps, pour_amount, ray_miss,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -318,4 +318,21 @@ fn a_boiling_engine_loses_coolant_torque_and_then_its_head_gasket() {
     assert!(spent < 20.0);
     // A cool-off starts the count again.
     assert_eq!(gasket_heat_s(spent, 124.0, DT), 0.0);
+}
+
+// ---- pouring ----
+#[test]
+fn pouring_takes_no_more_than_is_held_or_fits() {
+    assert_eq!(pour_amount(0.45, 1.0, 5.0, 9.0), 0.45);
+    assert_eq!(pour_amount(0.45, 1.0, 0.2, 9.0), 0.2);
+    assert_eq!(pour_amount(0.45, 1.0, 5.0, 0.1), 0.1);
+    assert_eq!(pour_amount(0.45, 1.0, 5.0, -0.1), 0.0);
+}
+
+#[test]
+fn the_line_of_sight_misses_a_neck_by_its_distance_from_it() {
+    let (eye, ahead) = (Vec3::ZERO, Vec3::NEG_Z);
+    assert!((ray_miss(eye, ahead, Vec3::new(0.08, 0.0, -1.0), 2.2).unwrap() - 0.08).abs() < 1e-6);
+    assert_eq!(ray_miss(eye, ahead, Vec3::new(0.0, 0.0, 1.0), 2.2), None);
+    assert_eq!(ray_miss(eye, ahead, Vec3::new(0.0, 0.0, -3.0), 2.2), None);
 }

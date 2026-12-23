@@ -237,7 +237,8 @@ pub struct VehicleFluids {
     /// Coolant that has boiled away as steam.
     pub boiled_off_l: f32,
 
-    pub funnel_mounted_on: Option<ServicePointKind>,
+    /// The filler the funnel stands in, and the funnel itself.
+    pub funnel_at: Option<(ServicePointKind, Entity)>,
 
     pub pouring_active: bool,
     pub active_pour_kind: Option<FluidKind>,
@@ -265,7 +266,7 @@ impl Default for VehicleFluids {
             dripping: [0.0; 4],
             boiled_off_l: 0.0,
 
-            funnel_mounted_on: None,
+            funnel_at: None,
 
             pouring_active: false,
             active_pour_kind: None,
@@ -747,20 +748,16 @@ fn leak_rates<'a>(
     [oil, coolant, tank(left, FuelTankSelect::Left), tank(right, FuelTankSelect::Right)]
 }
 
+/// A falling drop. It is there with or without anything to draw it with.
 pub fn spawn_fluid_droplet(
     commands: &mut Commands,
-    assets: &Res<FluidAssets>,
+    assets: Option<&Res<FluidAssets>>,
     kind: FluidKind,
     pos: Vec3,
     vel: Vec3,
     volume_l: f32,
 ) {
-    let mat = match kind {
-        FluidKind::MotorOil => assets.oil_drop_mat.clone(),
-        FluidKind::Coolant => assets.coolant_drop_mat.clone(),
-        FluidKind::Gasoline => assets.fuel_drop_mat.clone(),
-    };
-    commands.spawn((
+    let mut drop = commands.spawn((
         Name::new("FluidDrop"),
         FluidDroplet {
             kind,
@@ -768,11 +765,17 @@ pub fn spawn_fluid_droplet(
             volume_l,
             age: 0.0,
         },
-        Mesh3d(assets.drop_mesh.clone()),
-        MeshMaterial3d(mat),
         // Slender falling teardrop proportions rather than a chunky floating sphere.
         Transform::from_translation(pos).with_scale(Vec3::new(0.68, 1.85, 0.68)),
     ));
+    if let Some(assets) = assets {
+        let mat = match kind {
+            FluidKind::MotorOil => assets.oil_drop_mat.clone(),
+            FluidKind::Coolant => assets.coolant_drop_mat.clone(),
+            FluidKind::Gasoline => assets.fuel_drop_mat.clone(),
+        };
+        drop.insert((Mesh3d(assets.drop_mesh.clone()), MeshMaterial3d(mat)));
+    }
 }
 
 fn tick_fluid_leaks_and_streams(
@@ -856,8 +859,62 @@ fn tick_fluid_leaks_and_streams(
         {
             let litres = std::mem::take(&mut fluids.dripping[slot]);
             if litres > 0.0 {
-                spawn_fluid_droplet(&mut commands, &assets, kind, root_tf.transform_point(from), Vec3::ZERO, litres);
+                spawn_fluid_droplet(&mut commands, Some(&assets), kind, root_tf.transform_point(from), Vec3::ZERO, litres);
             }
+        }
+    }
+}
+
+/// How far off a filler's middle the spout may be aimed, by itself and with the funnel in it.
+pub const CATCH_M: f32 = 0.04;
+pub const FUNNEL_CATCH_M: f32 = 0.12;
+/// Share of what is poured into a bare filler that runs down the outside.
+pub const SPILL_SHARE: f32 = 0.15;
+
+/// What a tick of pouring takes out of a container: no more than its rate, what it holds, or what
+/// there is room for.
+pub fn pour_amount(rate_lps: f32, dt: f32, held_l: f32, free_l: f32) -> f32 {
+    (rate_lps * dt).min(held_l).min(free_l).max(0.0)
+}
+
+/// How far the line of sight passes from `point`, if it is ahead and within `reach`.
+pub fn ray_miss(eye: Vec3, forward: Vec3, point: Vec3, reach: f32) -> Option<f32> {
+    let to = point - eye;
+    let along = to.dot(forward);
+    (along > 0.0 && along <= reach).then(|| (to - forward * along).length())
+}
+
+impl ServicePointKind {
+    /// What goes in here, if anything is poured in at all.
+    pub fn takes(self) -> Option<FluidKind> {
+        match self {
+            Self::OilFiller => Some(FluidKind::MotorOil),
+            Self::RadiatorCap => Some(FluidKind::Coolant),
+            Self::FuelFillerLeft | Self::FuelFillerRight => Some(FluidKind::Gasoline),
+            _ => None,
+        }
+    }
+}
+
+impl VehicleFluids {
+    /// Where a filler's fluid goes: the level and how much it holds.
+    fn level(&mut self, at: ServicePointKind) -> Option<(&mut f32, f32)> {
+        match at {
+            ServicePointKind::OilFiller => Some((&mut self.oil_liters, self.oil_max_liters)),
+            ServicePointKind::RadiatorCap => Some((&mut self.coolant_liters, self.coolant_max_liters)),
+            ServicePointKind::FuelFillerLeft => Some((&mut self.fuel_left_liters, self.fuel_tank_max)),
+            ServicePointKind::FuelFillerRight => Some((&mut self.fuel_right_liters, self.fuel_tank_max)),
+            _ => None,
+        }
+    }
+
+    pub fn room_at(&mut self, at: ServicePointKind) -> f32 {
+        self.level(at).map_or(0.0, |(level, max)| (max - *level).max(0.0))
+    }
+
+    pub fn fill(&mut self, at: ServicePointKind, litres: f32) {
+        if let Some((level, _)) = self.level(at) {
+            *level += litres;
         }
     }
 }
@@ -1007,9 +1064,7 @@ pub fn spawn_pour_stream(
     forward: Vec3,
     liters: f32,
 ) {
-    if let Some(a) = assets {
-        spawn_fluid_droplet(commands, a, kind, origin, forward * 0.55 + Vec3::new(0.0, -0.35, 0.0), liters);
-    }
+    spawn_fluid_droplet(commands, assets, kind, origin, forward * 0.55 + Vec3::new(0.0, -0.35, 0.0), liters);
 }
 
 #[cfg(test)]

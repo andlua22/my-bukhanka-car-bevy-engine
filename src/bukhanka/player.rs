@@ -2963,26 +2963,94 @@ mod tests {
         r.run(3);
         r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(pan);
         let held = |r: &Rig| [pan, drum].map(|e| r.app.world().get::<FluidContainer>(e).unwrap().liters);
-        let hold_button = |r: &mut Rig| {
-            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
-            r.app.update();
-            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
-            for _ in 0..20 {
-                r.app.update();
-            }
-            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
-        };
         let origin = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default())).id();
         r.run(1);
         // Away from the drum the pan stays level.
         r.aim(origin, at + Vec3::new(0.0, 1.2, 1.0), at + Vec3::new(3.0, 0.0, 0.0));
-        hold_button(&mut r);
+        hold_button(&mut r, 20);
         assert_eq!(held(&r), [4.0, 0.0]);
         let t = r.aim(origin, at + Vec3::new(0.0, 1.2, 0.7), at + Vec3::Y * 0.2);
         assert_eq!((t.kind, t.entity), (InteractKind::FluidPoint, Some(drum)), "{t:?}");
-        hold_button(&mut r);
+        hold_button(&mut r, 20);
         let [left, poured] = held(&r);
         assert!(poured > 0.1 && (left + poured - 4.0).abs() < 1e-4, "{left} {poured}");
+    }
+
+    /// Holds the button for `frames` frames, then lets it go.
+    fn hold_button(r: &mut Rig, frames: usize) {
+        r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        r.app.update();
+        r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+        for _ in 0..frames {
+            r.app.update();
+        }
+        r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        r.run(2);
+    }
+
+    #[test]
+    fn what_is_poured_goes_in_down_the_outside_or_stays_in_the_can() {
+        use crate::bukhanka::fluids::{FluidDroplet, VehicleFluids};
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        let jug = named(&mut r, "Item_Canister_Coolant_5L");
+        let at = Vec3::new(-8.0, 0.5, 0.0);
+        let cap = r.app.world_mut().spawn((
+            FluidServicePoint { kind: ServicePointKind::RadiatorCap },
+            Sensor,
+            Collider::sphere(0.13),
+            CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+            Transform::from_translation(at),
+        )).id();
+        let origin = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default())).id();
+        r.app.world_mut().resource_mut::<VehicleFluids>().coolant_liters = 9.0;
+        r.run(3);
+        // The jug, the radiator, and what has fallen beside it.
+        let litres = |r: &mut Rig| {
+            let held = r.app.world().get::<FluidContainer>(jug).unwrap().liters;
+            let inside = r.app.world().resource::<VehicleFluids>().coolant_liters;
+            let mut q = r.app.world_mut().query::<&FluidDroplet>();
+            let spilt: f32 = q.iter(r.app.world()).map(|d| d.volume_l).sum();
+            [held, inside, spilt]
+        };
+        let pour = |r: &mut Rig, off: f32| {
+            r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(jug);
+            let t = r.aim(origin, at + Vec3::new(0.0, 0.8, 0.6), at + Vec3::X * off);
+            assert_eq!(t.entity, Some(cap), "{t:?}");
+            let before = litres(r);
+            hold_button(r, 30);
+            let after = litres(r);
+            assert!((after.iter().sum::<f32>() - before.iter().sum::<f32>()).abs() < 1e-4, "{before:?} {after:?}");
+            std::array::from_fn::<f32, 3, _>(|i| after[i] - before[i])
+        };
+        let [can, inside, spilt] = pour(&mut r, 0.0);
+        assert!(can < -0.05 && inside > 0.0, "{can} {inside}");
+        assert!((spilt / -can - 0.15).abs() < 1e-3, "without a funnel 15% runs off: {spilt} of {can}");
+        // Eight centimetres off the neck none of it goes in.
+        let [can, inside, spilt] = pour(&mut r, 0.08);
+        assert!(can < -0.05 && inside == 0.0 && (spilt + can).abs() < 1e-4, "{can} {inside} {spilt}");
+
+        // With the funnel stood in it the same aim is near enough, and nothing is lost.
+        hold(&mut r, Some(WorkshopKind::Funnel));
+        let funnel = r.hand().unwrap();
+        r.aim(origin, at + Vec3::new(0.0, 0.8, 0.6), at);
+        r.click();
+        assert!(r.hand().is_none());
+        assert_eq!(r.app.world().resource::<VehicleFluids>().funnel_at, Some((ServicePointKind::RadiatorCap, funnel)));
+        r.run(30);
+        let [can, inside, spilt] = pour(&mut r, 0.08);
+        assert!(can < -0.05 && (inside + can).abs() < 1e-4 && spilt == 0.0, "{can} {inside} {spilt}");
+
+        // A full radiator takes no more, and nothing leaves the jug.
+        r.app.world_mut().resource_mut::<VehicleFluids>().coolant_liters = 12.0;
+        assert_eq!(pour(&mut r, 0.0), [0.0; 3]);
+
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = None;
+        r.run(30);
+        r.aim(origin, at + Vec3::new(0.0, 0.8, 0.6), at);
+        r.click();
+        assert_eq!(r.hand(), Some(funnel));
+        assert_eq!(r.app.world().resource::<VehicleFluids>().funnel_at, None);
     }
 
     #[test]
