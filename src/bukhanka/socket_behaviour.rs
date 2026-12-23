@@ -12,7 +12,7 @@ use super::assets::{
 };
 use super::gearbox_sim::{PartAssemblySocket, install_blocker};
 use super::body_layout::DoorwayCollider;
-use super::detach::{SOLID_LAYERS, resting_at, stops_items};
+use super::detach::{SOLID_LAYERS, resting_at, seen_from, stops_items};
 use super::wrench::{Fit, tool_fits};
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, JackState, PhysicalItem, SimLayer, WorkshopKind,
@@ -907,7 +907,8 @@ fn update_surface_place_preview(
     let filter = SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::Vehicle, SimLayer::CargoBay, SimLayer::Item])
         .with_excluded_entities(excl.clone());
     let solid = |e| stops_items(e, &sensors_q, &doorways_q);
-    let Some(hit) = spatial_query.cast_ray_predicate(origin, dir, 3.4, true, &filter, &solid) else {
+    let seen = seen_from(&spatial_query, origin, &filter);
+    let Some(hit) = spatial_query.cast_ray_predicate(origin, dir, 3.4, true, &seen, &solid) else {
         preview.active = false;
         *gvis = Visibility::Hidden;
         return;

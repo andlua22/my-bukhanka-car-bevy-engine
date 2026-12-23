@@ -28,7 +28,7 @@ use super::orders::OrdersState;
 use super::wear::{interchangeable, kind_of};
 use super::detach::{
     DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, guard_released_items,
-    ClearOfVehicle, SOLID_LAYERS, item_material, let_go, loose_layers, pulled_back, stops_items,
+    ClearOfVehicle, SOLID_LAYERS, item_material, let_go, loose_layers, pulled_back, seen_from, stops_items,
 };
 use super::body_layout::DoorwayCollider;
 use super::hands::{CarryClass, Dragged, carry, drag_heavy, let_go_of_drag, start_drag};
@@ -2776,7 +2776,11 @@ fn handle_drop_pack_backpack_keys(
                     Dir3::new(fwd).unwrap_or(Dir3::NEG_Z),
                     1.25,
                     true,
-                    &SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::CargoBay]).with_excluded_entities(excl),
+                    &seen_from(
+                        &spatial_query,
+                        origin,
+                        &SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::CargoBay]).with_excluded_entities(excl),
+                    ),
                 )
                 .map(|h| (h.distance - 0.18).clamp(0.45, 1.05))
                 .unwrap_or(1.05);

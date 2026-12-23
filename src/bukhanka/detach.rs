@@ -43,8 +43,9 @@ pub fn stops_items(collider: Entity, sensors: &Query<(), With<Sensor>>, doorways
     !sensors.contains(collider) && !doorways.get(collider).is_ok_and(|d| d.when_open)
 }
 
-/// What the middle of a carried thing keeps off a wall, however the rest of it lies.
-const CORE_M: f32 = 0.06;
+/// What the middle of a carried thing keeps off a wall, however the rest of it lies: the bounds of
+/// the ball that stands for it. The player's capsule keeps the eye 0.30 off a wall.
+const CORE_M: (f32, f32) = (0.06, 0.25);
 /// Air left between a thing and what stopped it.
 const GAP_M: f32 = 0.01;
 
@@ -60,14 +61,35 @@ pub fn pulled_back(
     solid: &dyn Fn(Entity) -> bool,
 ) -> Vec3 {
     // An item's origin is rarely its middle.
-    let middle = turn * collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0).center();
+    let around = collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0);
+    let middle = turn * around.center();
+    // As thick as its second smallest side.
+    let mut half = ((around.max - around.min) / 2.0).to_array();
+    half.sort_by(f32::total_cmp);
+    let core = Collider::sphere(half[1].clamp(CORE_M.0, CORE_M.1));
     let Ok((dir, len)) = Dir3::new_and_length(want + middle - eye) else { return want };
     let config = ShapeCastConfig { max_distance: len, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
-    let whole = spatial.cast_shape_predicate(collider, eye - middle, turn, dir, &config, filter, solid);
-    // What the thing already overlaps at the eye is passed over above: its middle still stops at it.
-    let core = spatial.cast_shape_predicate(&Collider::sphere(CORE_M), eye, Quat::IDENTITY, dir, &config, filter, solid);
+    // What a shape already overlaps at the eye is left out of its cast: it would stop it there, at the
+    // face. A wide thing overlaps a wall beside the player, a tall one the roof of the van.
+    let clear_of = |shape: &Collider, at: Vec3, turn: Quat| {
+        let mut clear = filter.clone();
+        clear.excluded_entities.extend(spatial.shape_intersections(shape, at, turn, filter));
+        clear
+    };
+    let from = eye - middle;
+    let whole = spatial.cast_shape_predicate(collider, from, turn, dir, &config, &clear_of(collider, from, turn), solid);
+    // Its middle still stops at what the whole of it passed over.
+    let core = spatial.cast_shape_predicate(&core, eye, Quat::IDENTITY, dir, &config, &clear_of(&core, eye, Quat::IDENTITY), solid);
     let stop = [whole, core].into_iter().flatten().map(|hit| (hit.distance - GAP_M).max(0.0)).fold(len, f32::min);
     eye - middle + *dir * stop
+}
+
+/// The same filter without what the eye is inside of: it stops no ray from there. A standing eye in
+/// the van is within the slab of its roof.
+pub fn seen_from(spatial: &SpatialQuery, eye: Vec3, filter: &SpatialQueryFilter) -> SpatialQueryFilter {
+    let mut out = filter.clone();
+    out.excluded_entities.extend(spatial.point_intersections(eye, filter));
+    out
 }
 
 /// Where a thing set down on the point `on`, turned by `turn`, comes to rest: lowered onto it from
@@ -503,6 +525,35 @@ mod tests {
         assert!(near.abs_diff_eq(Vec3::new(-0.3, 1.4, -0.4), 1e-4), "nothing in the way: {near}");
         // The wall's face is at -1.0 and the box reaches 0.2 ahead of its middle.
         assert!((past.z - (-0.79)).abs() < 0.02, "{past}");
+    }
+
+    /// The van's roof slab holds a standing player's eye: nothing carried is drawn into the face for it.
+    #[test]
+    fn what_the_eye_is_inside_of_stops_nothing_and_a_wide_thing_beside_a_wall_stays_out() {
+        let mut app = room();
+        app.world_mut().spawn((RigidBody::Static, Collider::cuboid(2.0, 0.11, 2.0), Transform::from_xyz(5.0, 1.965, 0.0)));
+        // A wall close on the right of an eye at x 8.
+        app.world_mut().spawn((RigidBody::Static, Collider::cuboid(0.2, 3.0, 4.0), Transform::from_xyz(8.4, 1.5, 0.0)));
+        for _ in 0..3 {
+            app.update();
+        }
+        let carry = |spatial: SpatialQuery, sensors: Query<(), With<Sensor>>, doorways: Query<&DoorwayCollider>| {
+            let solid = |e| stops_items(e, &sensors, &doorways);
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            let under_roof = Vec3::new(5.0, 1.92, 0.0);
+            let want = under_roof + Vec3::new(0.0, 0.1, -0.8);
+            let held = pulled_back(&spatial, &Collider::cuboid(0.2, 0.2, 0.2), under_roof, want, Quat::IDENTITY, &filter, &solid);
+            // A wheel wider than the gap, held ahead and turned a little toward the wall.
+            let wheel = Collider::cuboid(1.0, 0.2, 1.0);
+            let want = Vec3::new(8.05, 1.5, 0.9);
+            let beside = pulled_back(&spatial, &wheel, Vec3::new(8.0, 1.5, 1.8), want, Quat::IDENTITY, &filter, &solid);
+            let inside = seen_from(&spatial, under_roof, &filter).excluded_entities.len();
+            (held.distance(under_roof), beside.z, inside)
+        };
+        let (held, beside, inside) = app.world_mut().run_system_once(carry).unwrap();
+        assert!(held > 0.75, "drawn to {held} m of the eye");
+        assert!((beside - 0.9).abs() < 0.05, "a wide thing by a wall came back to z {beside}");
+        assert_eq!(inside, 1);
     }
 
     #[test]
