@@ -1,6 +1,5 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
-use bevy_atmos::weather::Weather;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use super::axle_visuals::animate_running_gear;
@@ -164,7 +163,7 @@ fn step_dynamic_suspension_and_tires(
     mut sim: ResMut<EngineSimState>,
     tires: Res<VehicleTiresState>,
     ground: (Res<MudPatchZones>, Res<surface::SurfaceState>),
-    weather: Option<Res<Weather>>,
+    slicks_q: Query<(&super::fluids::SpillDecal, &Transform)>,
     mut hands: ResMut<HandsState>,
     parts_q: Query<&DetachablePart>,
     mut susp: ResMut<SuspensionState>,
@@ -217,7 +216,6 @@ fn step_dynamic_suspension_and_tires(
     };
     sim.steer_angle = sim.steer_angle.lerp(steer_target, (dt * 6.0).min(1.0));
 
-    let _ = weather;
     // Raycast against world geometry plus heavy dropped items, so the van climbs a plank or a
     // brick instead of sinking through it. Bolts, sockets and hand tools stay intangible.
     let filter = SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::Item])
@@ -374,6 +372,12 @@ fn step_dynamic_suspension_and_tires(
     }
     sim.surface = surface::sample(veh_pos.x, veh_pos.z, surf_state, mud);
 
+    // Oil on the ground takes grip from the wheel standing on it.
+    for i in 0..4 {
+        if grounded[i] && super::fluids::oil_at(hit_pts[i], &slicks_q) {
+            wheel_mu[i] *= super::fluids::OIL_GRIP;
+        }
+    }
     let pedal = gearbox.map_or(sim.clutch, |g| g.pedal(sim.clutch));
     drivetrain::step_engine_and_clutch(
         &mut drive,

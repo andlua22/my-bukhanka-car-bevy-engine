@@ -2595,14 +2595,15 @@ fn handle_mechanic_interactions(
         InteractKind::Spill => {
             if held_kind == Some(WorkshopKind::Rag) {
                 if let Ok((se, mut spill, mut stf)) = mq.spills_q.get_mut(t_ent) {
-                    spill.radius -= 0.14;
+                    spill.radius = (spill.radius - 0.14).max(0.0);
+                    spill.litres = spill.litres.min(super::fluids::litres_at_radius(spill.radius));
                     hands.use_anim_timer = 0.28;
                     hands.push_sfx(MechanicSfx::WipeRag);
                     if spill.radius <= 0.06 {
                         commands.entity(se).despawn();
                         hands.notify("Spill wiped clean with shop rag!");
                     } else {
-                        stf.scale = Vec3::new(spill.radius, 1.0, spill.radius);
+                        stf.scale = super::fluids::slick_scale(spill.radius, spill.aspect);
                         hands.notify("Wiping spill...");
                     }
                 }

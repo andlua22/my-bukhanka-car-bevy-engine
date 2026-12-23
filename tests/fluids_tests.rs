@@ -11,7 +11,7 @@ use avian3d::prelude::ColliderDisabled;
 use my_golf_4_car::bukhanka::fluids::{
     FluidServicePoint, ServicePointKind,
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
-    DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps, pour_amount, ray_miss,
+    DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps, oil_at, pour_amount, puddle_radius, ray_miss, slick_scale,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -383,4 +383,28 @@ fn the_oil_filler_and_dipstick_wait_for_the_doghouse_to_be_open() {
     app.world_mut().get_mut::<DetachablePart>(cover).unwrap().installed = false;
     app.world_mut().get_mut::<DetachablePart>(tank).unwrap().installed = false;
     assert_eq!(shut(&mut app), [false, false, false, true]);
+}
+
+// ---- puddles ----
+#[test]
+fn a_puddle_is_two_millimetres_deep_up_to_its_widest() {
+    assert!((puddle_radius(1.0) - (0.001_f32 / (std::f32::consts::PI * 0.002)).sqrt()).abs() < 1e-6);
+    assert!((puddle_radius(1.0) - 0.399).abs() < 0.001);
+    assert_eq!(puddle_radius(50.0), 0.68);
+}
+
+#[test]
+fn oil_underfoot_is_oil_within_the_slick_on_its_own_floor() {
+    let oil = |kind| SpillDecal { kind, litres: 1.0, radius: 0.4, aspect: 0.5 };
+    let at = Transform::from_xyz(2.0, 0.004, 1.0)
+        .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+        .with_scale(slick_scale(0.4, 0.5));
+    let slick = (oil(FluidKind::MotorOil), at);
+    let on = |p: Vec3| oil_at(p, [(&slick.0, &slick.1)]);
+    // Turned a quarter, its long way is along z.
+    assert!(on(Vec3::new(2.0, 0.0, 1.35)) && on(Vec3::new(2.15, 0.0, 1.0)));
+    assert!(!on(Vec3::new(2.35, 0.0, 1.0)), "across it is half as wide");
+    assert!(!on(Vec3::new(2.0, 0.6, 1.0)), "not in the air above it");
+    let coolant = (oil(FluidKind::Coolant), at);
+    assert!(!oil_at(Vec3::new(2.0, 0.0, 1.0), [(&coolant.0, &coolant.1)]));
 }

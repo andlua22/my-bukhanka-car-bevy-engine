@@ -102,6 +102,9 @@ impl Plugin for FirstPersonPlayerPlugin {
     }
 }
 
+/// How fast a walker can change speed with oil under foot, m/s²: 0.6 of a g.
+const OIL_WALK_ACCELERATION: f32 = super::fluids::OIL_GRIP * 9.81;
+
 pub fn player_walk_config() -> PlayerControlSchemeConfig {
     PlayerControlSchemeConfig {
         basis: TnuaBuiltinWalkConfig {
@@ -424,11 +427,26 @@ fn update_player_controls(
     mut query: Query<(
         &mut FirstPersonPlayer,
         &mut TnuaController<PlayerControlScheme>,
+        &Transform,
+        &TnuaConfig<PlayerControlScheme>,
     )>,
+    slicks_q: Query<(&SpillDecal, &Transform)>,
+    configs: Option<ResMut<Assets<PlayerControlSchemeConfig>>>,
 ) {
-    let Ok((mut player, mut controller)) = query.single_mut() else {
+    let Ok((mut player, mut controller, body, config)) = query.single_mut() else {
         return;
     };
+    if let Some(mut configs) = configs {
+        // On oil boots get away and stop no harder than the grip allows.
+        let feet = body.translation - Vec3::Y * player_walk_config().basis.float_height;
+        let slippery = super::fluids::oil_at(feet, &slicks_q);
+        let want = if slippery { OIL_WALK_ACCELERATION } else { player_walk_config().basis.acceleration };
+        if configs.get(&config.0).is_some_and(|c| c.basis.acceleration != want)
+            && let Some(mut c) = configs.get_mut(&config.0)
+        {
+            c.basis.acceleration = want;
+        }
+    }
     controller.initiate_action_feeding();
     if sim.driving_mode || capture.menu_open || bevy_atmos::editor::open() {
         controller.basis = TnuaBuiltinWalk {

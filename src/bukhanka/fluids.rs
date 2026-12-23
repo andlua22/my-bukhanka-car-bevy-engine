@@ -331,9 +331,9 @@ pub struct SpillDecal {
     pub kind: FluidKind,
     /// What lies here.
     pub litres: f32,
+    /// Across it, from `puddle_radius`; along it, this times `aspect`.
     pub radius: f32,
     pub aspect: f32,
-    pub max_radius: f32,
 }
 
 /// Marker for the physical oil drain pan entity so droplets falling under the oil pan fill it.
@@ -914,6 +914,38 @@ const DROP_LIFE_S: f32 = 8.0;
 /// Slicks of one fluid closer than this run together, and there are never more than `PUDDLES_MAX`.
 const PUDDLE_MERGE_M: f32 = 0.85;
 const PUDDLES_MAX: usize = 24;
+/// A slick lies this deep, and spreads no wider than `PUDDLE_MAX_M`; what comes after deepens it.
+const PUDDLE_DEPTH_M: f32 = 0.002;
+const PUDDLE_MAX_M: f32 = 0.68;
+/// The quad is this much wider than the slick its texture draws.
+const PUDDLE_CORE: f32 = 0.54;
+/// Share of its grip a surface keeps under oil, for tyres and boots.
+pub const OIL_GRIP: f32 = 0.6;
+
+pub fn puddle_radius(litres: f32) -> f32 {
+    (litres.max(0.0) / 1000.0 / (std::f32::consts::PI * PUDDLE_DEPTH_M)).sqrt().min(PUDDLE_MAX_M)
+}
+
+/// The most litres a slick this wide holds without being any deeper.
+pub fn litres_at_radius(radius: f32) -> f32 {
+    std::f32::consts::PI * radius * radius * PUDDLE_DEPTH_M * 1000.0
+}
+
+/// Scale of the quad and the collider of a slick.
+pub fn slick_scale(radius: f32, aspect: f32) -> Vec3 {
+    Vec3::new(radius / PUDDLE_CORE, 1.0, radius * aspect / PUDDLE_CORE)
+}
+
+/// Whether there is oil at `point`, something that stands or rolls there.
+pub fn oil_at<'a>(point: Vec3, slicks: impl IntoIterator<Item = (&'a SpillDecal, &'a Transform)>) -> bool {
+    slicks.into_iter().any(|(spill, at)| {
+        if spill.kind != FluidKind::MotorOil || (point.y - at.translation.y).abs() > 0.15 {
+            return false;
+        }
+        let local = at.rotation.inverse() * (point - at.translation);
+        Vec2::new(local.x / spill.radius, local.z / (spill.radius * spill.aspect)).length() <= 1.0
+    })
+}
 
 /// The floor a drop falls to at this spot.
 fn floor_under(x: f32, z: f32) -> f32 {
@@ -1007,11 +1039,12 @@ fn simulate_droplets_and_puddles(
             && let Some((mut spill, mut ptf)) = puddles.iter_mut().find(|(_, ptf)| ptf.translation == home)
         {
             spill.litres += litres;
-            spill.radius = (spill.radius + 0.016).min(spill.max_radius);
-            ptf.scale = Vec3::new(spill.radius, 1.0, spill.radius * spill.aspect);
-            // The slick creeps toward where it is fed.
-            ptf.translation.x = ptf.translation.x.lerp(at.x, 0.03);
-            ptf.translation.z = ptf.translation.z.lerp(at.z, 0.03);
+            spill.radius = puddle_radius(spill.litres);
+            ptf.scale = slick_scale(spill.radius, spill.aspect);
+            // The slick creeps toward where it is fed, by the share that has just come.
+            let share = litres / spill.litres;
+            ptf.translation.x = ptf.translation.x.lerp(at.x, share);
+            ptf.translation.z = ptf.translation.z.lerp(at.z, share);
             continue;
         }
         count += 1;
@@ -1027,18 +1060,19 @@ fn simulate_droplets_and_puddles(
             FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
             FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
         };
-        let start_r = 0.14_f32;
+        let radius = puddle_radius(litres);
         commands.spawn((
             Name::new(format!("FluidSpill_{kind:?}")),
-            SpillDecal { kind, litres, radius: start_r, aspect, max_radius: 0.68 },
+            SpillDecal { kind, litres, radius, aspect },
             Mesh3d(assets.puddle_mesh.clone()),
             MeshMaterial3d(mat),
             Sensor,
             CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-            Collider::cylinder(0.28, 0.025),
+            // Scaled with the quad, it is as wide as what is seen.
+            Collider::cylinder(PUDDLE_CORE, 0.025),
             Transform::from_translation(impact)
                 .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(Vec3::new(start_r, 1.0, start_r * aspect)),
+                .with_scale(slick_scale(radius, aspect)),
         ));
     }
 }
