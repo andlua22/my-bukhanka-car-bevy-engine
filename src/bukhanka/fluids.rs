@@ -24,6 +24,11 @@ impl FluidKind {
         }
     }
 
+    /// Its place in a per-fluid array.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn color(self) -> Color {
         match self {
             Self::MotorOil => Color::srgba(0.06, 0.045, 0.022, 0.96),
@@ -138,6 +143,9 @@ pub struct VehicleFluids {
     pub fuel_valve: FuelTankSelect,
     pub fuel_leak_rate_lps: f32,
 
+    /// Litres that have left a leak and are not yet in a falling drop, by `FluidKind::index`.
+    pub dripping: [f32; 3],
+
     pub funnel_mounted_on: Option<ServicePointKind>,
     pub dipstick_pulled_timer: f32,
     pub dipstick_last_reading: String,
@@ -165,6 +173,8 @@ impl Default for VehicleFluids {
             fuel_tank_max: 50.0,
             fuel_valve: FuelTankSelect::Left,
             fuel_leak_rate_lps: 0.0,
+
+            dripping: [0.0; 3],
 
             funnel_mounted_on: None,
             dipstick_pulled_timer: 0.0,
@@ -209,6 +219,15 @@ impl VehicleFluids {
         }
     }
 
+    /// Every litre the van holds, with what is about to drip from it.
+    pub fn total_liters(&self) -> f32 {
+        self.oil_liters
+            + self.coolant_liters
+            + self.fuel_left_liters
+            + self.fuel_right_liters
+            + self.dripping.iter().sum::<f32>()
+    }
+
     pub fn dipstick_status(&self) -> String {
         let ratio = self.oil_liters / self.oil_max_liters;
         if self.oil_liters < 0.25 {
@@ -236,6 +255,8 @@ pub struct FluidDroplet {
 #[derive(Component, Debug, Clone)]
 pub struct SpillDecal {
     pub kind: FluidKind,
+    /// What lies here.
+    pub litres: f32,
     pub radius: f32,
     pub aspect: f32,
     pub max_radius: f32,
@@ -702,29 +723,54 @@ fn tick_fluid_leaks_and_streams(
         .map(|g| g.compute_transform())
         .unwrap_or(Transform::IDENTITY);
 
-    if fluids.oil_leak_rate_lps > 0.0 && fluids.oil_liters > 0.0 {
-        let loss = (fluids.oil_leak_rate_lps * dt).min(fluids.oil_liters);
-        fluids.oil_liters -= loss;
-        if emit {
-            let p = root_tf.transform_point(Vec3::new(0.0, 0.39, 0.96));
-            spawn_fluid_droplet(&mut commands, &assets, FluidKind::MotorOil, p, Vec3::ZERO, loss.max(0.025));
+    // What leaks is taken off the level at once and saved up; each drop then carries all of it.
+    let lose = |level: &mut f32, rate: f32| {
+        let loss = (rate * dt).clamp(0.0, level.max(0.0));
+        *level -= loss;
+        loss
+    };
+    let VehicleFluids {
+        oil_liters,
+        coolant_liters,
+        fuel_left_liters,
+        oil_leak_rate_lps,
+        coolant_leak_rate_lps,
+        fuel_leak_rate_lps,
+        dripping,
+        ..
+    } = &mut *fluids;
+    dripping[FluidKind::MotorOil.index()] += lose(oil_liters, *oil_leak_rate_lps);
+    dripping[FluidKind::Coolant.index()] += lose(coolant_liters, *coolant_leak_rate_lps);
+    dripping[FluidKind::Gasoline.index()] += lose(fuel_left_liters, *fuel_leak_rate_lps);
+
+    if emit {
+        for (kind, from) in [
+            (FluidKind::MotorOil, Vec3::new(0.0, 0.39, 0.96)),
+            (FluidKind::Coolant, Vec3::new(0.0, 0.72, 1.66)),
+            (FluidKind::Gasoline, Vec3::new(-0.82, 0.45, -0.35)),
+        ] {
+            let litres = std::mem::take(&mut fluids.dripping[kind.index()]);
+            if litres > 0.0 {
+                spawn_fluid_droplet(&mut commands, &assets, kind, root_tf.transform_point(from), Vec3::ZERO, litres);
+            }
         }
     }
-    if fluids.coolant_leak_rate_lps > 0.0 && fluids.coolant_liters > 0.0 {
-        let loss = (fluids.coolant_leak_rate_lps * dt).min(fluids.coolant_liters);
-        fluids.coolant_liters -= loss;
-        if emit {
-            let p = root_tf.transform_point(Vec3::new(0.0, 0.72, 1.66));
-            spawn_fluid_droplet(&mut commands, &assets, FluidKind::Coolant, p, Vec3::ZERO, loss.max(0.03));
-        }
-    }
-    if fluids.fuel_leak_rate_lps > 0.0 && fluids.fuel_left_liters > 0.0 {
-        let loss = (fluids.fuel_leak_rate_lps * dt).min(fluids.fuel_left_liters);
-        fluids.fuel_left_liters -= loss;
-        if emit {
-            let p = root_tf.transform_point(Vec3::new(-0.82, 0.45, -0.35));
-            spawn_fluid_droplet(&mut commands, &assets, FluidKind::Gasoline, p, Vec3::ZERO, loss.max(0.02));
-        }
+}
+
+/// A drop that has fallen this long lands on the floor wherever it is.
+const DROP_LIFE_S: f32 = 8.0;
+/// Slicks of one fluid closer than this run together, and there are never more than `PUDDLES_MAX`.
+const PUDDLE_MERGE_M: f32 = 0.85;
+const PUDDLES_MAX: usize = 24;
+
+/// The floor a drop falls to at this spot.
+fn floor_under(x: f32, z: f32) -> f32 {
+    if x.abs() < 0.56 && z > -2.60 && z < 2.90 {
+        -1.58
+    } else if x.abs() < 5.1 && z > -5.2 && z < 12.2 {
+        0.0
+    } else {
+        terrain_height_at(x, z)
     }
 }
 
@@ -738,95 +784,106 @@ fn simulate_droplets_and_puddles(
     mut puddle_counter: Local<u32>,
 ) {
     let dt = time.delta_secs();
+    // What reaches the floor this frame, run together before any slick is looked for: one spawned
+    // now is not in the query until the next.
+    let mut landed: Vec<(FluidKind, Vec3, f32)> = Vec::new();
+    let mut land = |kind: FluidKind, x: f32, z: f32, litres: f32| {
+        if litres <= 0.0 {
+            return;
+        }
+        let at = Vec3::new(x, floor_under(x, z), z);
+        match landed.iter_mut().find(|(k, p, _)| *k == kind && p.distance(at) < PUDDLE_MERGE_M) {
+            Some((.., sum)) => *sum += litres,
+            None => landed.push((kind, at, litres)),
+        }
+    };
+
     for (ent, mut drop, mut tf) in &mut drops {
         drop.age += dt;
         drop.vel.y -= 9.81 * dt;
+        let above = tf.translation.y;
         tf.translation += drop.vel * dt;
+        let at = tf.translation;
 
-        // Check if droplet lands inside Tool_OilDrainPan!
+        // Into a drain pan the drop has passed through the mouth of on this step.
         let mut caught = false;
-        for (pan_gtf, mut pan_cont) in &mut pans {
+        for (pan_gtf, mut pan) in &mut pans {
             let pp = pan_gtf.translation();
-            let horiz = Vec2::new(tf.translation.x - pp.x, tf.translation.z - pp.z).length();
-            if horiz < 0.25 && tf.translation.y <= pp.y + 0.14 && tf.translation.y >= pp.y - 0.06 {
-                if pan_cont.liters < pan_cont.max_liters {
-                    pan_cont.kind = drop.kind;
-                    pan_cont.liters = (pan_cont.liters + drop.volume_l).min(pan_cont.max_liters);
+            let horiz = Vec2::new(at.x - pp.x, at.z - pp.z).length();
+            if horiz < 0.25 && at.y <= pp.y + 0.14 && above >= pp.y - 0.06 {
+                let take = drop.volume_l.min(pan.max_liters - pan.liters).max(0.0);
+                if take > 0.0 {
+                    pan.kind = drop.kind;
+                    pan.liters += take;
                 }
+                // What does not fit runs over the rim.
+                land(drop.kind, at.x, at.z, drop.volume_l - take);
                 caught = true;
                 break;
             }
         }
-        if caught {
-            commands.entity(ent).despawn();
+        if !caught && at.y > floor_under(at.x, at.z) + 0.01 && drop.age <= DROP_LIFE_S {
             continue;
         }
-
-        let x = tf.translation.x;
-        let z = tf.translation.z;
-        let floor_y = if x.abs() < 0.56 && z > -2.60 && z < 2.90 {
-            -1.58
-        } else if x.abs() < 5.1 && z > -5.2 && z < 12.2 {
-            0.0
-        } else {
-            terrain_height_at(x, z)
-        };
-
-        if tf.translation.y <= floor_y + 0.01 || drop.age > 2.5 {
-            if tf.translation.y <= floor_y + 0.05 {
-                // Aggressive merge radius (0.85m) grows ONE organic sprawling slick instead of overlapping rings!
-                let mut merged = false;
-                for (mut spill, mut ptf) in &mut puddles {
-                    if spill.kind == drop.kind
-                        && Vec2::new(ptf.translation.x - x, ptf.translation.z - z).length() < 0.85
-                    {
-                        spill.radius = (spill.radius + 0.016).min(spill.max_radius);
-                        ptf.scale = Vec3::new(spill.radius, 1.0, spill.radius * spill.aspect);
-                        // Gentle centroid drift toward new drips so the slick expands naturally.
-                        ptf.translation.x = ptf.translation.x.lerp(x, 0.03);
-                        ptf.translation.z = ptf.translation.z.lerp(z, 0.03);
-                        merged = true;
-                        break;
-                    }
-                }
-                if !merged && puddles.iter().count() < 24 {
-                    let id = *puddle_counter;
-                    *puddle_counter = puddle_counter.wrapping_add(1);
-                    let variant = (id as usize) % 4;
-                    let yaw = hash2(id as i32, 3, 991) * std::f32::consts::TAU;
-                    let aspect = 0.82 + hash2(id as i32, 9, 991) * 0.44;
-                    // Micro Y-offset prevents Z-fighting if two distinct fluid puddles ever touch.
-                    let impact = Vec3::new(x, floor_y + 0.004 + (id % 16) as f32 * 0.0007, z);
-                    let mat = match drop.kind {
-                        FluidKind::MotorOil => assets.oil_puddle_mats[variant].clone(),
-                        FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
-                        FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
-                    };
-                    let start_r = 0.14_f32;
-                    commands.spawn((
-                        Name::new(format!("FluidSpill_{:?}", drop.kind)),
-                        SpillDecal {
-                            kind: drop.kind,
-                            radius: start_r,
-                            aspect,
-                            max_radius: 0.68,
-                        },
-                        Mesh3d(assets.puddle_mesh.clone()),
-                        MeshMaterial3d(mat),
-                        Sensor,
-                        CollisionLayers::new(
-                            super::inventory::SimLayer::Vehicle,
-                            [super::inventory::SimLayer::Player],
-                        ),
-                        Collider::cylinder(0.28, 0.025),
-                        Transform::from_translation(impact)
-                            .with_rotation(Quat::from_rotation_y(yaw))
-                            .with_scale(Vec3::new(start_r, 1.0, start_r * aspect)),
-                    ));
-                }
-            }
-            commands.entity(ent).despawn();
+        if !caught {
+            land(drop.kind, at.x, at.z, drop.volume_l);
         }
+        commands.entity(ent).despawn();
+    }
+
+    let mut count = puddles.iter().count();
+    for (kind, at, litres) in landed {
+        // The nearest slick of this fluid that is close enough; with no room for another, the
+        // nearest one there is.
+        let near = |same_kind: bool, within: f32| {
+            puddles
+                .iter()
+                .filter(|(spill, ptf)| (!same_kind || spill.kind == kind) && ptf.translation.distance(at) < within)
+                .map(|(_, ptf)| ptf.translation)
+                .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
+        };
+        let home = near(true, PUDDLE_MERGE_M).or_else(|| {
+            (count >= PUDDLES_MAX)
+                .then(|| near(true, f32::INFINITY).or_else(|| near(false, f32::INFINITY)))
+                .flatten()
+        });
+        if let Some(home) = home
+            && let Some((mut spill, mut ptf)) = puddles.iter_mut().find(|(_, ptf)| ptf.translation == home)
+        {
+            spill.litres += litres;
+            spill.radius = (spill.radius + 0.016).min(spill.max_radius);
+            ptf.scale = Vec3::new(spill.radius, 1.0, spill.radius * spill.aspect);
+            // The slick creeps toward where it is fed.
+            ptf.translation.x = ptf.translation.x.lerp(at.x, 0.03);
+            ptf.translation.z = ptf.translation.z.lerp(at.z, 0.03);
+            continue;
+        }
+        count += 1;
+        let id = *puddle_counter;
+        *puddle_counter = puddle_counter.wrapping_add(1);
+        let variant = (id as usize) % 4;
+        let yaw = hash2(id as i32, 3, 991) * std::f32::consts::TAU;
+        let aspect = 0.82 + hash2(id as i32, 9, 991) * 0.44;
+        // A hair above the floor, and no two quite level.
+        let impact = at + Vec3::Y * (0.004 + (id % 16) as f32 * 0.0007);
+        let mat = match kind {
+            FluidKind::MotorOil => assets.oil_puddle_mats[variant].clone(),
+            FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
+            FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
+        };
+        let start_r = 0.14_f32;
+        commands.spawn((
+            Name::new(format!("FluidSpill_{kind:?}")),
+            SpillDecal { kind, litres, radius: start_r, aspect, max_radius: 0.68 },
+            Mesh3d(assets.puddle_mesh.clone()),
+            MeshMaterial3d(mat),
+            Sensor,
+            CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
+            Collider::cylinder(0.28, 0.025),
+            Transform::from_translation(impact)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::new(start_r, 1.0, start_r * aspect)),
+        ));
     }
 }
 

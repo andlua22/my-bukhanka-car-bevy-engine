@@ -1,0 +1,128 @@
+//! Phase 6: no litre appears or disappears, a dry engine seizes, a healthy one keeps its heat.
+
+use bevy::asset::AssetPlugin;
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry};
+use my_golf_4_car::bukhanka::fluids::{
+    FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
+};
+
+const DT: f32 = 1.0 / 60.0;
+
+
+
+fn yard() -> App {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, TransformPlugin, AssetPlugin::default(), bevy::mesh::MeshPlugin))
+        .init_asset::<Image>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<BukhankaRegistry>()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)))
+        .add_plugins(FluidSystemPlugin);
+    app.finish();
+    app.cleanup();
+    app.update();
+    app
+}
+
+fn slack_drain_bolt(app: &mut App) -> Entity {
+    app.world_mut()
+        .spawn(BoltSocket {
+            name: "Socket_Bolt_M10_DrainPlug".to_owned(),
+            wrench_mm: 17,
+            tightness: 0.0,
+            occupied: true,
+            bolt_entity: None,
+            rest_local_pos: Vec3::ZERO,
+            rest_local_rot: Quat::IDENTITY,
+            parent_part: None,
+            is_wheel_lug: None,
+            is_hose_clamp: false,
+        })
+        .id()
+}
+
+fn pan(app: &mut App, liters: f32) -> Entity {
+    // On the floor of the pit, under the plug.
+    let at = Transform::from_xyz(0.045, -1.58, 0.88);
+    let body = FluidContainer { kind: FluidKind::MotorOil, liters, max_liters: 9.0 };
+    app.world_mut().spawn((OilDrainPanMarker, body, at, GlobalTransform::from(at))).id()
+}
+
+/// Every litre of anything there is: in the van, dripping, falling, lying and held.
+fn everything(app: &mut App) -> f32 {
+    let world = app.world_mut();
+    let fluids = world.resource::<VehicleFluids>().clone();
+    let mut total = fluids.total_liters();
+    total += world.query::<&FluidDroplet>().iter(world).map(|d| d.volume_l).sum::<f32>();
+    total += world.query::<&SpillDecal>().iter(world).map(|s| s.litres).sum::<f32>();
+    total += world.query::<&FluidContainer>().iter(world).map(|c| c.liters).sum::<f32>();
+    total
+}
+
+fn run(app: &mut App, seconds: f32) {
+    for _ in 0..(seconds / DT) as u32 {
+        app.update();
+    }
+}
+
+#[test]
+fn draining_into_the_pan_loses_nothing_and_leaves_the_floor_clean() {
+    let mut app = yard();
+    slack_drain_bolt(&mut app);
+    let pan = pan(&mut app, 0.0);
+    let before = everything(&mut app);
+    for _ in 0..24 {
+        run(&mut app, 5.0);
+        assert!((everything(&mut app) - before).abs() < 0.001, "{} of {before} L", everything(&mut app));
+    }
+    assert!(app.world().resource::<VehicleFluids>().oil_liters < 0.001);
+    let held = app.world().get::<FluidContainer>(pan).unwrap().liters;
+    assert!((held - 4.8).abs() < 0.001, "the pan has {held} L");
+    assert_eq!(app.world_mut().query::<&SpillDecal>().iter(app.world()).count(), 0);
+}
+
+#[test]
+fn draining_onto_the_floor_and_over_a_full_pan_loses_nothing() {
+    for held in [None, Some(7.0)] {
+        let mut app = yard();
+        slack_drain_bolt(&mut app);
+        let pan = held.map(|litres| pan(&mut app, litres));
+        let before = everything(&mut app);
+        run(&mut app, 120.0);
+        assert!((everything(&mut app) - before).abs() < 0.001, "{} of {before} L", everything(&mut app));
+        let spilt: f32 = app.world_mut().query::<&SpillDecal>().iter(app.world()).map(|s| s.litres).sum();
+        match pan {
+            // The pan takes 2 of the 4.8 litres and the rest runs over.
+            Some(pan) => {
+                assert!((app.world().get::<FluidContainer>(pan).unwrap().liters - 9.0).abs() < 0.001);
+                assert!((spilt - 2.8).abs() < 0.001, "{spilt}");
+            }
+            None => assert!((spilt - 4.8).abs() < 0.001, "{spilt}"),
+        }
+    }
+}
+
+#[test]
+fn a_slow_weep_is_counted_to_the_drop() {
+    let mut app = yard();
+    let clamp = app.world_mut().spawn_empty().id();
+    app.world_mut().entity_mut(clamp).insert(BoltSocket {
+        name: "Socket_Bolt_M6_HoseClamp_Upper_01".to_owned(),
+        wrench_mm: 10,
+        tightness: 0.0,
+        occupied: true,
+        bolt_entity: None,
+        rest_local_pos: Vec3::ZERO,
+        rest_local_rot: Quat::IDENTITY,
+        parent_part: None,
+        is_wheel_lug: None,
+        is_hose_clamp: true,
+    });
+    let before = everything(&mut app);
+    run(&mut app, 30.0);
+    let lost = 10.6 - app.world().resource::<VehicleFluids>().coolant_liters;
+    assert!((lost - 0.45).abs() < 0.01, "0.015 L/s for 30 s, not {lost}");
+    assert!((everything(&mut app) - before).abs() < 0.001, "{} of {before} L", everything(&mut app));
+}
