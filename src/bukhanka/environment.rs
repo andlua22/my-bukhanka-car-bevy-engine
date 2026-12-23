@@ -222,6 +222,175 @@ fn fbm_tile(u: f32, v: f32, seed: u32) -> f32 {
         + vnoise_tile(u, v, 32, seed + 91) * 0.08
 }
 
+const OIL_ROUGHNESS: f32 = 0.25;
+/// Metres of floor that one concrete tile covers.
+const CONCRETE_TILE_M: f32 = 2.2;
+
+/// A concrete box textured by where it stands, so the slabs share one pattern at one scale.
+fn concrete_box(size: Vec3, centre: Vec3) -> Mesh {
+    let mut mesh = Mesh::from(Cuboid::from_size(size));
+    let at = |id| mesh.attribute(id).and_then(|a| a.as_float3()).expect("cuboid vertices");
+    let uvs: Vec<[f32; 2]> = at(Mesh::ATTRIBUTE_POSITION)
+        .iter()
+        .zip(at(Mesh::ATTRIBUTE_NORMAL))
+        .map(|(p, n)| {
+            let p = Vec3::from(*p) + centre;
+            let flat = if n[1].abs() > 0.5 {
+                p.xz()
+            } else if n[0].abs() > 0.5 {
+                p.zy()
+            } else {
+                p.xy()
+            };
+            (flat / CONCRETE_TILE_M).to_array()
+        })
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    with_tangents(mesh)
+}
+
+/// 0..1: how deep into a crack this point of the tile is. Cracks follow the edges of jagged cells,
+/// and only where a slow noise lets them show, so they start and stop.
+fn crack_at(u: f32, v: f32) -> f32 {
+    const CELLS: i32 = 4;
+    let warp = |seed| (fbm_tile(u, v, seed) - 0.5) * 0.10 + (vnoise_tile(u, v, 48, seed + 5) - 0.5) * 0.014;
+    let p = Vec2::new(u + warp(1801), v + warp(1847)) * CELLS as f32;
+    let cell = p.floor().as_ivec2();
+    let (mut first, mut second) = (f32::MAX, f32::MAX);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let c = cell + IVec2::new(dx, dy);
+            let (wx, wy) = (c.x.rem_euclid(CELLS), c.y.rem_euclid(CELLS));
+            let seed_point = c.as_vec2() + Vec2::new(hash2(wx, wy, 1861), hash2(wx, wy, 1867));
+            let d = p.distance(seed_point);
+            if d < first {
+                (first, second) = (d, first);
+            } else {
+                second = second.min(d);
+            }
+        }
+    }
+    (1.0 - smooth_step(0.006, 0.022, second - first)) * smooth_step(0.55, 0.68, vnoise_tile(u, v, 5, 1871))
+}
+
+/// A flat strip lying on the floor from `from` to `to` (world x, z), its texture repeating every
+/// `repeat_m` along it. `fade` is the length over which each end fades out.
+fn floor_strip(from: Vec2, to: Vec2, width: f32, repeat_m: f32, fade: (f32, f32)) -> Mesh {
+    let length = from.distance(to);
+    let along = (to - from) / length;
+    let across = Vec2::new(along.y, -along.x) * width * 0.5;
+    let rows = [(0.0, fade.0 == 0.0), (fade.0, true), (length - fade.1, true), (length, fade.1 == 0.0)];
+    let (mut positions, mut uvs, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, solid) in rows {
+        for (side, u) in [(-1.0, 0.0), (1.0, 1.0)] {
+            let p = from + along * at + across * side;
+            positions.push([p.x, 0.0, p.y]);
+            uvs.push([u, at / repeat_m]);
+            colors.push([1.0, 1.0, 1.0, if solid { 1.0 } else { 0.0 }]);
+        }
+    }
+    let indices: Vec<u32> = (0..3).flat_map(|r| [0, 2, 1, 1, 2, 3].map(|i| i + r * 2)).collect();
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 8])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(indices))
+}
+
+fn rgba_tile(sample: impl Fn(f32, f32) -> [f32; 4]) -> Vec<u8> {
+    const PX: u32 = 256;
+    (0..PX * PX)
+        .flat_map(|i| {
+            let (u, v) = ((i % PX) as f32 / PX as f32, (i / PX) as f32 / PX as f32);
+            sample(u, v).map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)
+        })
+        .collect()
+}
+
+fn smooth_step(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// What use leaves on the concrete: tyre marks beside the pit and out over the apron, dropped oil
+/// and scuffed pit edges. Alpha quads a few millimetres up, without colliders.
+fn spawn_floor_wear(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    wet_mats: &mut Assets<WetMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let stain = images.add(make_image(256, rgba_tile(|u, v| {
+        let n = fbm_tile(u, v, 1709);
+        let d = Vec2::new(u - 0.5, v - 0.5).length() * 2.0;
+        let blot = 1.0 - smooth_step(0.45, 0.95, d + (n - 0.5) * 1.1);
+        [0.075, 0.062, 0.048, blot * (0.62 + n * 0.4)]
+    }), MapKind::Colour));
+    let tread = images.add(make_image(256, rgba_tile(|u, v| {
+        let off_centre = (u - 0.5).abs();
+        let block = (v * 6.0 + off_centre * 1.6).fract() < 0.6;
+        let grit = 0.55 + vnoise_tile(u, v, 24, 1721) * 0.9;
+        let strength = if block { 0.50 } else { 0.16 };
+        [0.07, 0.065, 0.058, (1.0 - smooth_step(0.34, 0.5, off_centre)) * strength * grit]
+    }), MapKind::Colour));
+    let scuff = images.add(make_image(256, rgba_tile(|u, v| {
+        let n = fbm_tile(u, v, 1733);
+        let chipped = smooth_step(0.56, 0.66, n + vnoise_tile(u, v, 48, 1741) * 0.18);
+        let tone = 0.10 + chipped * 0.52;
+        let reach = 1.0 - smooth_step(0.25, 1.0, u + (n - 0.5) * 0.8);
+        [tone, tone * 0.96, tone * 0.90, reach * (0.35 + chipped * 0.55)]
+    }), MapKind::Colour));
+
+    let mut material = |texture: &Handle<Image>, roughness: f32, outdoors: bool| {
+        wet_mats.add(WetMaterial {
+            base: StandardMaterial {
+                base_color_texture: Some(texture.clone()),
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: roughness,
+                ..default()
+            },
+            extension: if outdoors { Wet::ground() } else { Wet::new(0.0, 0.0) },
+        })
+    };
+    let oil = [material(&stain, OIL_ROUGHNESS, false), material(&stain, OIL_ROUGHNESS, true)];
+    let marks = [material(&tread, 0.70, false), material(&tread, 0.70, true)];
+    let wear = material(&scuff, 0.55, false);
+
+    let mut lay = |mesh: Mesh, material: &Handle<WetMaterial>, height: f32| {
+        commands.spawn((
+            Name::new("Garage_FloorWear"),
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material.clone()),
+            NotShadowCaster,
+            Transform::from_xyz(0.0, height, 0.0),
+        ));
+    };
+    // Heights clear the slabs (top at 0), the pit walls (0.01) and the apron (0.005).
+    for x in [-0.80_f32, 0.80] {
+        lay(floor_strip(Vec2::new(x, -3.4), Vec2::new(x, 4.9), 0.21, 1.2, (1.4, 0.0)), &marks[0], 0.002);
+        lay(floor_strip(Vec2::new(x, 4.9), Vec2::new(x, 12.1), 0.21, 1.2, (0.0, 1.8)), &marks[1], 0.007);
+    }
+    // Each runs so that the texture's solid side is the pit side.
+    lay(floor_strip(Vec2::new(0.73, -3.9), Vec2::new(0.73, 2.9), 0.28, 1.5, (0.3, 0.3)), &wear, 0.0115);
+    lay(floor_strip(Vec2::new(-0.73, 2.9), Vec2::new(-0.73, -3.9), 0.28, 1.5, (0.3, 0.3)), &wear, 0.0115);
+    for &(x, z, radius, turn) in &[
+        (-1.25_f32, 0.9_f32, 0.34_f32, 0.4_f32),
+        (1.30, -1.55, 0.27, 2.1),
+        (-2.35, -3.35, 0.22, 4.0),
+        (3.40, -3.15, 0.44, 1.2),
+        (1.55, 3.55, 0.19, 5.3),
+        (-1.45, 7.8, 0.46, 3.1),
+        (0.95, 9.6, 0.30, 0.9),
+    ] {
+        let half = Vec2::from_angle(turn) * radius;
+        let centre = Vec2::new(x, z);
+        let outdoors = z > 4.9;
+        let mesh = floor_strip(centre - half, centre + half, radius * 2.0, radius * 2.0, (0.0, 0.0));
+        lay(mesh, &oil[outdoors as usize], if outdoors { 0.0075 } else { 0.0025 });
+    }
+}
+
 /// Size of the concrete, dirt and brick tiles. `normal_strength` is given for a 256 px tile.
 const TILE_PX: u32 = 1024;
 
@@ -259,7 +428,7 @@ fn half_level(size: usize, src: &[u8], kind: MapKind, to_linear: &[f32; 256]) ->
                 }
             };
             out.extend(rgb.map(|c| c.round().clamp(0.0, 255.0) as u8));
-            out.push(255);
+            out.push(mean(3).round() as u8);
         }
     }
     out
@@ -479,11 +648,10 @@ fn setup_garage_and_yard(
     let concrete_tiles = make_pbr_tiles(&mut images, TILE_PX, 101, 2.2, |u, v| {
         let grain = vnoise_tile(u, v, 256, 1201) - 0.5;
         let base = fbm_tile(u, v, 101) + grain * 0.10;
-        let crack = (vnoise_tile(u, v, 12, 511) - 0.5).abs();
-        let crack_dark = if crack < 0.022 { 0.48 } else { 1.0 };
+        let crack_dark = 1.0 - 0.52 * crack_at(u, v);
         let oil_blotch = ((fbm_tile(u + 0.17, v + 0.31, 709) - 0.62) * 3.8).clamp(0.0, 1.0);
-        let g = (0.37 + base * 0.14) * crack_dark * (1.0 - oil_blotch * 0.48);
-        let rough = (0.86 - oil_blotch * 0.42 + (1.0 - crack_dark) * 0.12).clamp(0.22, 0.96);
+        let g = (0.37 + base * 0.14) * crack_dark * (1.0 - oil_blotch * 0.55);
+        let rough = (0.86 - oil_blotch * (0.86 - OIL_ROUGHNESS) + (1.0 - crack_dark) * 0.12).clamp(OIL_ROUGHNESS, 0.96);
         ([g, g * 0.98, g * 0.94], rough, base * crack_dark)
     });
     let brick_tiles = make_pbr_tiles(&mut images, TILE_PX, 202, 3.6, |u, v| {
@@ -545,7 +713,6 @@ fn setup_garage_and_yard(
             metallic_roughness_texture: Some(concrete_tiles.roughness.clone()),
             perceptual_roughness: 0.86,
             metallic: 0.02,
-            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(2.8)),
             ..default()
         },
         extension: Wet::ground(),
@@ -557,7 +724,6 @@ fn setup_garage_and_yard(
             metallic_roughness_texture: Some(concrete_tiles.roughness),
             perceptual_roughness: 0.84,
             metallic: 0.04,
-            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(2.4)),
             ..default()
         },
         extension: Wet::new(0.0, 0.0), // Dry under roof!
@@ -656,7 +822,7 @@ fn setup_garage_and_yard(
     // 2. Concrete apron in front of the garage bay (+Z = 4.9 .. 12.2).
     commands.spawn((
         Name::new("Garage_Apron"),
-        Mesh3d(meshes.add(with_tangents(Cuboid::new(10.6, 0.16, 7.4)))),
+        Mesh3d(meshes.add(concrete_box(Vec3::new(10.6, 0.16, 7.4), Vec3::new(0.0, -0.075, 8.6)))),
         MeshMaterial3d(apron_mat),
         RigidBody::Static,
         Collider::cuboid(10.6, 0.16, 7.4),
@@ -673,7 +839,7 @@ fn setup_garage_and_yard(
     for &(name, pos, size) in slabs {
         commands.spawn((
             Name::new(name),
-            Mesh3d(meshes.add(with_tangents(Cuboid::from_size(size)))),
+            Mesh3d(meshes.add(concrete_box(size, pos))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(size.x, size.y, size.z),
@@ -693,7 +859,7 @@ fn setup_garage_and_yard(
     for &(name, pos, size) in pit_walls {
         commands.spawn((
             Name::new(name),
-            Mesh3d(meshes.add(with_tangents(Cuboid::from_size(size)))),
+            Mesh3d(meshes.add(concrete_box(size, pos))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(size.x, size.y, size.z),
@@ -713,7 +879,7 @@ fn setup_garage_and_yard(
         let cz = -3.95 + (i as f32 + 0.5) * step_run;
         commands.spawn((
             Name::new(format!("Pit_Stair_{i}")),
-            Mesh3d(meshes.add(with_tangents(Cuboid::new(1.10, h, step_run)))),
+            Mesh3d(meshes.add(concrete_box(Vec3::new(1.10, h, step_run), Vec3::new(0.0, pit_floor_y + h * 0.5, cz)))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(1.10, h, step_run),
@@ -731,6 +897,8 @@ fn setup_garage_and_yard(
             Transform::from_xyz(sx, 0.0175, -0.525),
         ));
     }
+
+    spawn_floor_wear(&mut commands, &mut meshes, &mut wet_mats, &mut images);
 
     // 5. Soviet brick/concrete walls, roof & steel rafters.
     let wall_h = 4.45_f32;
@@ -1271,6 +1439,40 @@ mod tests {
         let tilted = [[218, 128, 218, 255], [38, 128, 218, 255]].concat().repeat(2);
         let n = half_level(2, &tilted, MapKind::Normal, &lut);
         assert_eq!(n[..3], [128, 128, 255]);
+    }
+
+    #[test]
+    fn floor_wear_lies_on_concrete_and_never_over_the_pit() {
+        let mut app = built_yard();
+        let world = app.world_mut();
+        let mut wear = world.query::<(&Name, &Mesh3d, &Transform, &MeshMaterial3d<WetMaterial>)>();
+        let (meshes, materials) = (world.resource::<Assets<Mesh>>(), world.resource::<Assets<WetMaterial>>());
+        let mut found = 0;
+        let mut oil = false;
+        for (name, mesh, transform, material) in wear.iter(world) {
+            if name.as_str() != "Garage_FloorWear" {
+                continue;
+            }
+            found += 1;
+            let material = &materials.get(&material.0).unwrap().base;
+            assert_eq!(material.alpha_mode, AlphaMode::Blend);
+            oil |= material.perceptual_roughness == OIL_ROUGHNESS;
+            assert!(transform.translation.y > 0.0 && transform.translation.y < 0.02);
+            let mesh = meshes.get(&mesh.0).unwrap();
+            let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+            for p in positions {
+                let over_pit = p[0].abs() < 0.56 && p[2] > -3.95 && p[2] < 2.9;
+                assert!(!over_pit, "wear hangs over the pit at {p:?}");
+            }
+            // Wound to face up.
+            let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
+            for tri in indices.chunks(3) {
+                let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(positions[tri[i]]));
+                assert!((b - a).cross(c - a).y >= 0.0);
+            }
+        }
+        assert_eq!(found, 13);
+        assert!(oil, "no oil stain");
     }
 
     #[test]
