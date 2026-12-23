@@ -12,6 +12,7 @@ pub mod gearbox_sim;
 pub mod inventory;
 pub mod climate;
 pub mod orders;
+pub mod part_spec;
 pub mod player;
 pub mod player_character;
 pub mod shelf_items;

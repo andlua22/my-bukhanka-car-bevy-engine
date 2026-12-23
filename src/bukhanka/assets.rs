@@ -10,6 +10,7 @@ use super::atmos_weather::RainReactiveSurface;
 use super::body_layout;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
 use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, PartCondition};
+use super::part_spec::part_mass_kg;
 
 /// All 7 modular UAZ-452 + Workshop glTF assets exported from Blender (`assets/models/`).
 pub const BUKHANKA_GLBS: &[(VehicleModule, &str)] = &[
@@ -820,7 +821,7 @@ pub(crate) fn on_module_scene_ready(
                 module,
                 installed: true,
                 required_bolts: Vec::new(),
-                mass_kg: estimate_part_mass_kg(n),
+                mass_kg: part_mass_kg(n),
                 mount_parent,
                 mount_local_tf: local_tf,
             });
@@ -1148,67 +1149,6 @@ fn classify_circuit(name: &str) -> &'static str {
         "Rear & Fuel"
     } else {
         "Chassis Harness"
-    }
-}
-
-fn estimate_part_mass_kg(name: &str) -> f32 {
-    if name.contains("DrainPlug") {
-        0.05
-    } else if name.contains("Dipstick") {
-        0.15
-    } else if name.contains("Gear_4th") {
-        0.6
-    } else if name.contains("MainShell") {
-        620.0
-    } else if name.contains("Frame_Ladder") {
-        210.0
-    } else if name.contains("Axle_") {
-        95.0
-    } else if name.contains("Block") {
-        38.0
-    } else if name.contains("Gearbox") || name.contains("TransferCase") {
-        42.0
-    } else if name.contains("Wheel_") {
-        28.0
-    } else if name.contains("FuelTank") || name.contains("Fuel_Tank") {
-        18.0
-    } else if name.contains("Battery") {
-        17.5
-    } else if name.contains("CylinderHead") {
-        14.0
-    } else if name.contains("RadiatorShroud") {
-        3.0
-    } else if name.contains("Radiator") && !name.contains("Hose") {
-        12.5
-    } else if name.contains("Door_Glass") {
-        3.0
-    } else if name.contains("FoldingTable") {
-        4.0
-    } else if name.contains("CabinLamp_Rear") {
-        0.3
-    } else if name.contains("Door") {
-        22.0
-    } else if name.contains("Body_Windshield") {
-        // 1.6 x 0.45 m of 5 mm laminated glass plus the rubber seal.
-        11.0
-    } else if name.contains("Body_SideGlass_") {
-        2.6
-    } else if name.contains("Body_Plate_") {
-        0.25
-    } else if name.contains("Seat_") {
-        16.0
-    } else if name.contains("EngineDoghouse") {
-        7.5
-    } else if name.contains("SparkPlug") {
-        0.12
-    } else if name.contains("V_Belt") {
-        0.28
-    } else if name.contains("OilFilter") {
-        0.65
-    } else if name.contains("Carburetor") {
-        3.2
-    } else {
-        4.0
     }
 }
 
