@@ -3,6 +3,8 @@ use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use super::fluids::VehicleFluids;
+use super::messages::{PartDetached, PartInstalled};
+use super::orders::OrdersState;
 use super::part_spec::{MassGroup, part_spec};
 
 /// Live computed physical mass distribution of the UAZ-452 "Bukhanka" (`~1,850–1,950 kg` curb weight).
@@ -36,6 +38,8 @@ pub struct VehicleMassPlugin;
 impl Plugin for VehicleMassPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VehicleMassReadout>()
+            .add_message::<PartDetached>()
+            .add_message::<PartInstalled>()
             .add_systems(FixedUpdate, recompute_vehicle_mass_and_com);
     }
 }
@@ -67,6 +71,31 @@ pub struct FluidHomes {
 
 impl FluidHomes {
     pub const ALL: Self = Self { oil: true, coolant: true, fuel_left: true, fuel_right: true };
+
+    /// Oil leaves with the sump or the block, coolant with the radiator, fuel with its tank.
+    pub fn of(fitted: impl Fn(&str) -> bool) -> Self {
+        Self {
+            oil: fitted("Part_UMZ417_OilPan") && fitted("Part_UMZ417_Block"),
+            coolant: fitted("Part_UMZ417_Radiator"),
+            fuel_left: fitted("Part_Fuel_Tank_Left"),
+            fuel_right: fitted("Part_Fuel_Tank_Right"),
+        }
+    }
+}
+
+/// Where an order's load rides: low in the cargo bay.
+pub const PAYLOAD_AT: Vec3 = Vec3::new(0.0, 1.05, -0.9);
+
+/// Still on the van: fitted, and so is everything it hangs from. A pane leaves with its door.
+pub fn aboard(part: &DetachablePart, parts: &Query<&DetachablePart>) -> bool {
+    let mut carrier = part.mount_parent;
+    while let Some(up) = carrier.and_then(|e| parts.get(e).ok()) {
+        if !up.installed {
+            return false;
+        }
+        carrier = up.mount_parent;
+    }
+    part.installed
 }
 
 /// The fluids aboard: fuel left and right (uneven tanks shift the balance), oil, coolant.
@@ -95,7 +124,7 @@ pub fn mass_properties(points: &[MassPoint]) -> MassProps {
     let moment: Vec3 = points.iter().map(|p| p.at * p.mass_kg).sum();
     let total_kg = sum.clamp(450.0, 3200.0);
     // Keep CoM height realistic (slightly low for rock-solid roll stability while still leaning in corners!).
-    let mut com = moment / total_kg;
+    let mut com = moment / sum.max(1.0);
     com.y = com.y.clamp(0.55, 1.12);
 
     // Rotational inertia about the live CoM: point-mass terms plus a body-shape floor so a
@@ -117,15 +146,24 @@ fn recompute_vehicle_mass_and_com(
     time: Res<Time>,
     registry: Res<BukhankaRegistry>,
     fluids: Res<VehicleFluids>,
+    orders: Res<OrdersState>,
     parts_q: Query<&DetachablePart>,
+    mut detached: MessageReader<PartDetached>,
+    mut installed: MessageReader<PartInstalled>,
     mut readout: ResMut<VehicleMassReadout>,
     mut root_q: Query<(&mut Mass, &mut CenterOfMass, &mut AngularInertia), With<BukhankaRoot>>,
 ) {
-    readout.dirty_timer -= time.delta_secs();
-    if readout.dirty_timer > 0.0 {
+    // Half a van would be weighed while the modules are still loading.
+    if !registry.vehicle_ready {
         return;
     }
-    readout.dirty_timer = 0.25; // Recompute at 4 Hz (zero overhead, instant feel after engine/wheel removal!)
+    // At once when a part comes or goes; otherwise at 4 Hz, for fluids and loads.
+    let changed = detached.read().count() + installed.read().count() > 0;
+    readout.dirty_timer -= time.delta_secs();
+    if !changed && readout.dirty_timer > 0.0 {
+        return;
+    }
+    readout.dirty_timer = 0.25;
 
     let Some(root_ent) = registry.root else {
         return;
@@ -137,11 +175,7 @@ fn recompute_vehicle_mass_and_com(
     let mut points = vec![BALLAST];
     let mut engine_kg = 0.0;
     for part in &parts_q {
-        // A pane leaves the van with its door.
-        let carried_off = part
-            .mount_parent
-            .is_some_and(|p| parts_q.get(p).is_ok_and(|parent| !parent.installed));
-        if !part.installed || carried_off {
+        if !aboard(part, &parts_q) {
             continue;
         }
         let Some(spec) = part_spec(&part.name) else { continue };
@@ -155,8 +189,15 @@ fn recompute_vehicle_mass_and_com(
             engine_kg += spec.mass_kg;
         }
     }
-    let fluid = fluid_points(&fluids, FluidHomes::ALL);
+    let fitted = |name: &str| {
+        let part = registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok());
+        part.is_some_and(|p| aboard(p, &parts_q))
+    };
+    let fluid = fluid_points(&fluids, FluidHomes::of(fitted));
     points.extend(fluid);
+    if let Some(order) = &orders.active {
+        points.push(MassPoint::new(order.payload_kg, PAYLOAD_AT));
+    }
     let props = mass_properties(&points);
 
     if (mass.0 - props.total_kg).abs() > 0.25 {
@@ -174,4 +215,73 @@ fn recompute_vehicle_mass_and_com(
     readout.engine_mass_kg = engine_kg;
     readout.fuel_l_kg = fluid[0].mass_kg;
     readout.fuel_r_kg = fluid[1].mass_kg;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bukhanka::assets::VehicleModule;
+    use crate::bukhanka::orders::{Order, OrderKind};
+
+    fn part(name: &str) -> DetachablePart {
+        DetachablePart {
+            name: name.to_owned(),
+            module: VehicleModule::EngineUmz417,
+            installed: true,
+            required_bolts: Vec::new(),
+            mass_kg: 0.0,
+            mount_parent: None,
+            mount_local_tf: Transform::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn the_van_is_weighed_from_what_is_aboard_as_soon_as_it_changes() {
+        let mut app = App::new();
+        app.init_resource::<BukhankaRegistry>()
+            .init_resource::<VehicleFluids>()
+            .init_resource::<OrdersState>()
+            .init_resource::<Time>()
+            .init_resource::<VehicleMassReadout>()
+            .add_message::<PartDetached>()
+            .add_message::<PartInstalled>()
+            .add_systems(Update, recompute_vehicle_mass_and_com);
+        let world = app.world_mut();
+        let root = world.spawn((BukhankaRoot, Mass(1.0), CenterOfMass::ZERO, AngularInertia::default())).id();
+        let block = world.spawn(part("Part_UMZ417_Block")).id();
+        let pan = world.spawn(part("Part_UMZ417_OilPan")).id();
+        let shell = world.spawn(part("Part_Body_MainShell")).id();
+        let mut registry = world.resource_mut::<BukhankaRegistry>();
+        registry.root = Some(root);
+        for (name, ent) in [("Part_UMZ417_Block", block), ("Part_UMZ417_OilPan", pan), ("Part_Body_MainShell", shell)] {
+            registry.parts_by_name.insert(name.to_owned(), ent);
+        }
+        let weight = |app: &App| app.world().get::<Mass>(root).unwrap().0;
+
+        app.update();
+        assert_eq!(weight(&app), 1.0, "weighed before the van had loaded");
+        app.world_mut().resource_mut::<BukhankaRegistry>().vehicle_ready = true;
+        app.update();
+        // Ballast, three parts and 4.8 l of oil; no radiator or tanks to hold the rest.
+        let full = 75.0 + 56.0 + 4.5 + 397.0 + 4.8 * 0.88;
+        assert!((weight(&app) - full).abs() < 0.3, "{}", weight(&app));
+
+        app.world_mut().get_mut::<DetachablePart>(pan).unwrap().installed = false;
+        app.world_mut().write_message(PartDetached { part: pan, name: "Part_UMZ417_OilPan".to_owned() });
+        app.update();
+        assert!((weight(&app) - (75.0 + 56.0 + 397.0)).abs() < 0.3, "the oil left with the sump: {}", weight(&app));
+
+        app.world_mut().resource_mut::<OrdersState>().active = Some(Order {
+            kind: OrderKind::Firewood,
+            payload_kg: 320.0,
+            drop_xz: Vec2::ZERO,
+            radius: 6.0,
+            reward_uah: 1,
+            time_left_s: 1.0,
+            time_limit_s: 1.0,
+        });
+        app.world_mut().resource_mut::<VehicleMassReadout>().dirty_timer = 0.0;
+        app.update();
+        assert!((weight(&app) - (75.0 + 56.0 + 397.0 + 320.0)).abs() < 0.3, "{}", weight(&app));
+    }
 }

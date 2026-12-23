@@ -529,9 +529,15 @@ fn spawn_bukhanka_modules(
                 super::inventory::SimLayer::Vehicle,
                 [super::inventory::SimLayer::World, super::inventory::SimLayer::Player],
             ),
-            Mass(1880.0),
-            CenterOfMass(Vec3::new(0.0, 0.88, 0.14)),
-            AngularInertia::new(Vec3::new(2600.0, 3200.0, 1150.0)),
+            // `vehicle_mass` alone says what the van weighs; its colliders must not add to it.
+            (
+                Mass(1880.0),
+                CenterOfMass(Vec3::new(0.0, 0.88, 0.14)),
+                AngularInertia::new(Vec3::new(2600.0, 3200.0, 1150.0)),
+                NoAutoMass,
+                NoAutoCenterOfMass,
+                NoAutoAngularInertia,
+            ),
             LinearDamping(0.08),
             AngularDamping(0.35),
             SleepingDisabled,

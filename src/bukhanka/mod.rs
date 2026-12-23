@@ -10,6 +10,7 @@ pub mod flexible_wiring;
 pub mod fluids;
 pub mod gearbox_sim;
 pub mod inventory;
+pub mod messages;
 pub mod climate;
 pub mod orders;
 pub mod part_spec;

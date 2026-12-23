@@ -15,6 +15,7 @@ use super::fluids::{
     spawn_pour_stream,
 };
 use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
+use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
 use super::tire_physics::FootPumpProp;
 
@@ -294,7 +295,9 @@ pub struct PhysicalInventoryPlugin;
 
 impl Plugin for PhysicalInventoryPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HandsState>()
+        app.add_message::<PartDetached>()
+            .add_message::<PartInstalled>()
+            .init_resource::<HandsState>()
             .init_resource::<JackState>()
             .init_resource::<InteractionTarget>()
             .add_systems(
@@ -989,6 +992,8 @@ struct MechQueries<'w, 's> {
     ctrls_q: Query<'w, 's, &'static CabControl>,
     asm_q: Query<'w, 's, &'static PartAssemblySocket>,
     proxies_q: Query<'w, 's, &'static ChildOf, With<ParsedColliderProxy>>,
+    detached: MessageWriter<'w, PartDetached>,
+    installed: MessageWriter<'w, PartInstalled>,
 }
 
 fn sync_bolt_mesh_transform(
@@ -1488,6 +1493,7 @@ fn handle_mechanic_interactions(
                 if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
                     p.installed = false;
                 }
+                mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
                 // The opening stays open and a swing under way stops: the hands move the panel now.
                 if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
                     (h.is_open, h.progress) = (true, 1.0);
@@ -1676,6 +1682,7 @@ fn handle_mechanic_interactions(
             }
             if let Ok(mut p) = mq.parts_q.get_mut(part_ent) {
                 p.installed = true;
+                mq.installed.write(PartInstalled { part: part_ent, name: p.name.clone() });
             }
             commands.entity(t_ent).despawn();
             hands.main_hand = None;
@@ -1730,6 +1737,7 @@ fn handle_mechanic_interactions(
                     if let Ok(mut pm) = mq.parts_q.get_mut(t_ent) {
                         pm.installed = false;
                     }
+                    mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
                     for b_ent in req_bolts {
                         commands.entity(b_ent).insert((Visibility::Hidden, CollisionLayers::new(SimLayer::Item, LayerMask::NONE)));
                     }
@@ -1994,6 +2002,7 @@ fn handle_mechanic_interactions(
                 if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
                     p.installed = false;
                 }
+                mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
                 // Hide & deactivate bolt sockets attached to this detached part so floating bolts don't hover in your face!
                 // Keep internal differential cover/pinion bolts visible on detached solid axles.
                 if !is_axle_drop {
@@ -2113,6 +2122,7 @@ fn handle_mechanic_interactions(
                 if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
                     p.installed = true;
                 }
+                mq.installed.write(PartInstalled { part: t_ent, name: name.clone() });
                 hands.push_sfx(MechanicSfx::MetalDrop);
                 hands.notify(format!("{} installed!", name.replace('_', " ")));
             }
