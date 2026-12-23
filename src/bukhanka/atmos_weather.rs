@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use bevy_atmos::weather::Weather;
-use bevy_atmos::{AtmosPlugin, knobs};
+use bevy_atmos::{AtmosPlugin, LookSet, knobs};
 
 /// Dynamic weather presets driven through `bevy_atmos`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +46,9 @@ pub struct AtmosControlState {
     pub shadows_enabled: bool,
     pub wetness: f32,
     pub dirty: bool,
+    /// `time.hour` is set only to move the clock. It is released once the clock is there, because
+    /// while it is set the clock cannot run.
+    pub hour_held: bool,
 }
 
 impl Default for AtmosControlState {
@@ -59,6 +62,7 @@ impl Default for AtmosControlState {
             shadows_enabled: true,
             wetness: 0.0,
             dirty: true,
+            hour_held: true,
         }
     }
 }
@@ -83,7 +87,8 @@ impl Plugin for AtmosWeatherPlugin {
             .add_systems(
                 Update,
                 (
-                    sync_controls_to_atmos,
+                    sync_controls_to_atmos.before(LookSet),
+                    release_clock.after(LookSet),
                     sync_rain_gloss_on_bukhanka,
                     apply_graphics_toggles,
                 ),
@@ -140,6 +145,7 @@ fn sync_controls_to_atmos(
 
     knobs::set("time.hour", Some(ctrl.hour.rem_euclid(24.0)));
     knobs::set("time.speed", Some(ctrl.time_speed));
+    ctrl.hour_held = true;
 
     match ctrl.preset {
         WeatherPreset::Clear => {
@@ -192,6 +198,22 @@ fn sync_controls_to_atmos(
     knobs::set("ssao.enabled", Some(if ctrl.ssao_enabled { 1.0 } else { 0.0 }));
 }
 
+/// Lets the clock run again after a jump. A stopped clock keeps the knob: without it the sun would
+/// fall back to the level's own hour.
+fn release_clock(mut ctrl: ResMut<AtmosControlState>, tod: Res<bevy_atmos::time::TimeOfDay>) {
+    if !ctrl.hour_held || ctrl.time_speed == 0.0 {
+        return;
+    }
+    if knobs::is_set("time.hour") {
+        let target = knobs::get("time.hour", 0.0).rem_euclid(24.0);
+        if (tod.hours - target).abs() > 1e-3 {
+            return;
+        }
+        knobs::set("time.hour", None);
+    }
+    ctrl.hour_held = false;
+}
+
 fn sync_rain_gloss_on_bukhanka(
     weather: Res<Weather>,
     mut last_w: Local<f32>,
@@ -230,5 +252,34 @@ fn apply_graphics_toggles(
     for mut sun in &mut suns {
         sun.shadow_maps_enabled = ctrl.shadows_enabled;
         sun.contact_shadows_enabled = ctrl.shadows_enabled;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_atmos::time::TimeOfDay;
+
+    /// Knobs are global: this is the only test that touches `time.hour`.
+    #[test]
+    fn the_hour_is_held_only_until_the_clock_gets_there() {
+        let mut app = App::new();
+        app.init_resource::<AtmosControlState>()
+            .init_resource::<TimeOfDay>()
+            .add_systems(Update, release_clock);
+        knobs::set("time.hour", Some(17.75));
+        app.world_mut().resource_mut::<TimeOfDay>().hours = 10.5;
+        app.update();
+        assert!(knobs::is_set("time.hour"), "released before the clock moved");
+        app.world_mut().resource_mut::<TimeOfDay>().hours = 17.75;
+        app.update();
+        assert!(!knobs::is_set("time.hour"), "a held hour freezes the clock");
+
+        let mut ctrl = app.world_mut().resource_mut::<AtmosControlState>();
+        (ctrl.time_speed, ctrl.hour_held) = (0.0, true);
+        knobs::set("time.hour", Some(17.75));
+        app.update();
+        assert!(knobs::is_set("time.hour"), "a stopped clock keeps its hour");
+        knobs::set("time.hour", None);
     }
 }
