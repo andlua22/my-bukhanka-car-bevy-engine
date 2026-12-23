@@ -118,6 +118,7 @@ fn turn_the_crank(sim: Res<EngineSimState>, mut drive: ResMut<DrivetrainState>) 
         gear: sim.gear,
         drive_mode: sim.drive_mode,
         starter_cranking: sim.starter_cranking && sim.starter_powered,
+        choke: sim.choke,
         filter_power: 1.0,
         seized: sim.seized,
     };
@@ -248,4 +249,71 @@ fn the_key_springs_back_when_the_engine_catches() {
     assert!(sim(&app).running, "{}", sim(&app).missing_reason);
     assert!(!sim(&app).starter_cranking);
     assert_eq!(key_stands(&app), IgnitionPos::Acc);
+}
+
+fn key(app: &mut App, code: KeyCode, down: bool) {
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    if down { keys.press(code) } else { keys.release(code) }
+}
+
+#[test]
+fn the_clutch_pedal_takes_a_quarter_second_each_way() {
+    let mut app = cab(22.0, 12.0, 0.0, "");
+    key(&mut app, KeyCode::ShiftLeft, true);
+    for _ in 0..6 {
+        app.update();
+    }
+    assert!((sim(&app).clutch - 0.4).abs() < 0.02, "{}", sim(&app).clutch);
+    for _ in 0..10 {
+        app.update();
+    }
+    assert_eq!(sim(&app).clutch, 1.0);
+    key(&mut app, KeyCode::ShiftLeft, false);
+    for _ in 0..16 {
+        app.update();
+    }
+    assert_eq!(sim(&app).clutch, 0.0);
+}
+
+#[test]
+fn the_choke_keys_go_by_time_and_the_knob_reaches_full_on_a_click() {
+    let mut app = cab(22.0, 12.0, 0.0, "");
+    key(&mut app, KeyCode::KeyC, true);
+    for _ in 0..30 {
+        app.update();
+    }
+    assert!((sim(&app).choke - 0.45).abs() < 0.02, "{}", sim(&app).choke);
+    key(&mut app, KeyCode::KeyC, false);
+    app.world_mut().resource_mut::<EngineSimState>().choke = 0.0;
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        app.world_mut()
+            .run_system_once(
+                |mut cab: ResMut<CabControlsState>,
+                 mut sim: ResMut<EngineSimState>,
+                 mut fluids: ResMut<VehicleFluids>,
+                 mut hands: ResMut<HandsState>| {
+                    trigger_cab_control(CabControlKind::ChokeLever, &mut cab, &mut sim, &mut fluids, &mut hands, false);
+                },
+            )
+            .unwrap();
+        seen.push(sim(&app).choke);
+    }
+    assert_eq!(seen, [0.25, 0.5, 0.75, 1.0, 0.0]);
+}
+
+#[test]
+fn the_choke_raises_the_idle() {
+    let idle = |choke: f32| {
+        let mut app = cab(22.0, 12.0, choke, "");
+        crank(&mut app, 5.0).expect("did not start");
+        key(&mut app, KeyCode::KeyX, false);
+        for _ in 0..600 {
+            app.update();
+        }
+        app.world().resource::<DrivetrainState>().rpm
+    };
+    let (closed, open) = (idle(0.0), idle(1.0));
+    assert!((700.0..780.0).contains(&closed), "{closed}");
+    assert!((1150.0..1300.0).contains(&open), "{open}");
 }

@@ -10,6 +10,9 @@ use bevy::prelude::*;
 
 use super::engine_sim::DriveMode;
 
+/// How much faster it idles on full choke.
+pub const CHOKE_IDLE_RPM: f32 = 500.0;
+
 /// Starter motor: its torque at rest, and the crank speed at which it has none left.
 pub const STARTER_STALL_NM: f32 = 55.0;
 pub const STARTER_FREE_RPM: f32 = 220.0;
@@ -145,6 +148,8 @@ pub struct EngineInputs {
     pub gear: i8,
     pub drive_mode: DriveMode,
     pub starter_cranking: bool,
+    /// The choke knob, 0 in to 1 out.
+    pub choke: f32,
     pub filter_power: f32,
     /// The crank is welded to its bearings and turns for nothing.
     pub seized: bool,
@@ -217,7 +222,8 @@ pub fn step_engine_and_clutch(
         state.clutch_slip = state.engine_omega - input_omega;
         let friction = -(6.0 + rpm_now * 0.006);
         let idle_boost = if input.running && input.throttle < 0.05 {
-            ((IDLE_RPM - rpm_now) * 0.35).clamp(0.0, 45.0)
+            // A pulled choke holds the throttle open a crack with it.
+            ((IDLE_RPM + CHOKE_IDLE_RPM * input.choke.clamp(0.0, 1.0) - rpm_now) * 0.35).clamp(0.0, 45.0)
         } else {
             0.0
         };

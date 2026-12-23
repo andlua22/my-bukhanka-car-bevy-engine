@@ -341,10 +341,8 @@ pub fn trigger_cab_control(
         }
         CabControlKind::ChokeLever => {
             let delta = if shift_held { -0.25 } else { 0.25 };
-            sim.choke = (sim.choke + delta).clamp(0.0, 1.0);
-            if !shift_held && sim.choke >= 0.99 {
-                sim.choke = 0.0;
-            }
+            // All the way out, the next click pushes it home.
+            sim.choke = if !shift_held && sim.choke >= 0.99 { 0.0 } else { (sim.choke + delta).clamp(0.0, 1.0) };
             hands.push_sfx(MechanicSfx::SwitchClick);
             hands.notify(format!("Choke (Підсос): {:.0}%", sim.choke * 100.0));
         }

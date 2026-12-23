@@ -21,6 +21,7 @@ fn inputs(gear: i8, throttle: f32, clutch: f32) -> EngineInputs {
         gear,
         drive_mode: DriveMode::TwoWd,
         starter_cranking: false,
+        choke: 0.0,
         filter_power: 1.0,
         seized: false,
     }

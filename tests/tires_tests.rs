@@ -109,6 +109,7 @@ fn flat_out_from_rest_reaches_40_kmh_in_4_to_7_seconds() {
             gear,
             drive_mode: DriveMode::TwoWd,
             starter_cranking: false,
+            choke: 0.0,
             filter_power: 1.0,
             seized: false,
         };

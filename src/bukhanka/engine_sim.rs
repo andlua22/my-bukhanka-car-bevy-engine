@@ -126,7 +126,7 @@ impl Default for EngineSimState {
             catch_s: 0.0,
             running: false,
             seized: false,
-            choke: 0.35,
+            choke: 0.0,
             throttle: 0.0,
             clutch: 0.0,
             rpm: 0.0,
@@ -387,11 +387,10 @@ pub(crate) fn handle_driving_inputs(
         sim.handbrake = !sim.handbrake;
         hands.notify(if sim.handbrake { "Handbrake ON" } else { "Handbrake RELEASED" });
     }
-    if keys.pressed(KeyCode::KeyZ) {
-        sim.choke = (sim.choke - 0.015).max(0.0);
-    }
-    if keys.pressed(KeyCode::KeyC) {
-        sim.choke = (sim.choke + 0.015).min(1.0);
+    let pull = i8::from(keys.pressed(KeyCode::KeyC)) - i8::from(keys.pressed(KeyCode::KeyZ));
+    if pull != 0 {
+        let step = CHOKE_PER_S * time.delta_secs().min(0.05) * f32::from(pull);
+        sim.choke = (sim.choke + step).clamp(0.0, 1.0);
     }
 }
 
@@ -407,6 +406,10 @@ pub fn cold_start_chance(choke: f32, coolant_c: f32, ambient_c: f32) -> f32 {
         - cold_penalty)
         .clamp(0.0, 1.0)
 }
+
+const CLUTCH_TRAVEL_S: f32 = 0.25;
+/// How far the choke knob goes in a second of `Z` or `C`.
+const CHOKE_PER_S: f32 = 0.9;
 
 /// Chance above which the engine catches while cranking.
 pub const COLD_START_CATCH_CHANCE: f32 = 0.72;
@@ -471,7 +474,8 @@ fn step_umz417_engine(
     let air = part_cond("Part_UMZ417_AirFilter_Element");
     sim.air_filter_ok = air.unwrap_or(0.0);
     // Without an element the engine gulps freely; a clogged one starves it of air.
-    sim.mixture_rich = air.map_or(0.0, |c| 1.0 - c);
+    // A clogged element and a pulled choke both starve it of air.
+    sim.mixture_rich = (air.map_or(0.0, |c| 1.0 - c) + sim.choke).min(1.0);
     sim.fuel_filter_ok = part_cond("Part_UMZ417_FuelFilter").unwrap_or(0.0);
     sim.oil_filter_ok = part_cond("Part_UMZ417_OilFilter_Cartridge").unwrap_or(0.0);
 
@@ -539,7 +543,10 @@ fn step_umz417_engine(
     };
 
     // Dirty filters and a dead cylinder make it run lumpy; `wear::torque_factor` takes the power.
-    sim.sputtering = sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25 || missing_sparks > 0);
+    // A warm engine left on the choke floods.
+    let flooded = sim.choke > 0.5 && sim.coolant_temp_c > 60.0;
+    sim.sputtering =
+        sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25 || missing_sparks > 0 || flooded);
 
     // Starter cranking draws battery volts and catches engine when all checks pass.
     let want_gas = sim.driving_mode && (keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp));
@@ -548,7 +555,9 @@ fn step_umz417_engine(
     } else {
         (sim.throttle - dt * 5.0).max(0.0)
     };
-    sim.clutch = if sim.driving_mode && keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+    // The foot takes a quarter of a second to put the pedal down, and to let it up.
+    let foot = if sim.driving_mode && keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+    sim.clutch += (foot - sim.clutch).clamp(-dt / CLUTCH_TRAVEL_S, dt / CLUTCH_TRAVEL_S);
 
     // Frost on everything outside the heated garage.
     sim.ambient_temp_c = ground.air_temp_c;
@@ -628,7 +637,7 @@ fn step_umz417_engine(
 
             // Fuel consumption by RPM / throttle / choke (liters/sec).
             let lps = (0.00028 + (sim.rpm / 4500.0) * 0.0018)
-                * (0.85 + sim.throttle * 1.4 + sim.choke * 0.35)
+                * (0.85 + sim.throttle * 1.4)
                 * (1.0 + 0.35 * sim.mixture_rich);
             if tank_off || !fluids.consume_active_fuel(lps * dt) {
                 sim.running = false;
