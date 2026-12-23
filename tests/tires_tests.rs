@@ -4,10 +4,11 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{
-    BukhankaRegistry, BukhankaRoot, DetachablePart, VehicleModule,
+    BukhankaRegistry, BukhankaRoot, DetachablePart, VehicleModule, WheelCorner,
 };
 use my_golf_4_car::bukhanka::environment::MudPatchZones;
-use my_golf_4_car::bukhanka::inventory::{HandsState, JackState, SimLayer};
+use my_golf_4_car::bukhanka::inventory::{HandsState, JackKind, JackState, SimLayer};
+use my_golf_4_car::bukhanka::jacks::under;
 use my_golf_4_car::bukhanka::surface::SurfaceState;
 use my_golf_4_car::bukhanka::suspension_physics::{SuspensionForcesPlugin, SuspensionState};
 use my_golf_4_car::bukhanka::tire_physics::VehicleTiresState;
@@ -159,6 +160,7 @@ fn a_wheel_in_the_air_obeys_its_brake_and_runs_down_on_its_own() {
 struct Yard {
     app: App,
     van: Entity,
+    height: f32,
 }
 
 impl Yard {
@@ -214,7 +216,7 @@ impl Yard {
             .id();
         app.world_mut().resource_mut::<BukhankaRegistry>().root = Some(van);
         app.world_mut().resource_mut::<EngineSimState>().handbrake = true;
-        Self { app, van }
+        Self { app, van, height }
     }
 
     fn run(&mut self, seconds: f32) {
@@ -229,6 +231,28 @@ impl Yard {
 
     fn rotation(&self) -> Quat {
         self.app.world().get::<Rotation>(self.van).unwrap().0
+    }
+
+    /// Stands a 2 t bottle jack under the axle beside `corner`, pumped to `lift`.
+    fn jack(&mut self, corner: WheelCorner, lift: f32) -> Vec3 {
+        let spec = WHEEL_SPECS.iter().find(|s| s.corner == corner).unwrap();
+        let pad = Vec3::new(spec.mount_local.x * 0.72, 0.34, spec.mount_local.z);
+        let at = Vec3::new(pad.x, self.height + 0.015, pad.z);
+        let jack = self.app.world_mut().spawn(Transform::from_translation(at)).id();
+        let mut jacks = self.app.world_mut().resource_mut::<JackState>();
+        jacks.register(jack, JackKind::Bottle2T);
+        jacks.jacks[0].placed_corner = Some(corner);
+        jacks.jacks[0].lift_target = lift;
+        pad
+    }
+
+    /// Height above the ground of a point of the van.
+    fn height_of(&self, local: Vec3) -> f32 {
+        (self.position() + self.rotation() * local).y - self.height
+    }
+
+    fn jacks(&self) -> &JackState {
+        self.app.world().resource::<JackState>()
     }
 
     /// How far the van gets in `seconds`, once it has settled on its springs.
@@ -297,4 +321,44 @@ fn a_wheel_taken_off_with_nothing_under_it_drops_its_corner_on_the_drum() {
     assert!((0.11..0.21).contains(&drop), "dropped {drop}");
     let drum = yard.app.world().resource::<SuspensionState>().wheels[0];
     assert!(drum.grounded && drum.normal_force > 1_000.0, "{drum:?}");
+}
+
+#[test]
+fn a_jack_lifts_by_its_height_above_the_ground_it_stands_on() {
+    for height in [0.0, 3.0] {
+        let mut yard = Yard::new(height, 0.0, 0.0);
+        yard.run(3.0);
+        let lift = 0.21;
+        let pad = yard.jack(WheelCorner::FrontLeft, lift);
+        let rest = yard.height_of(pad);
+        yard.run(3.0);
+        let now = yard.height_of(pad);
+        println!("ground {height} m: pad {rest:.3} -> {now:.3} m above it");
+        assert!((now - rest - lift).abs() < 0.05, "ground {height} m: pad rose {}", now - rest);
+        let wheel = yard.app.world().resource::<SuspensionState>().wheels[0];
+        assert!(!wheel.grounded, "ground {height} m: the jacked wheel still carries load");
+    }
+}
+
+#[test]
+fn a_pump_takes_three_tenths_of_a_second() {
+    let mut yard = Yard::new(0.0, 0.0, 0.0);
+    yard.run(3.0);
+    yard.jack(WheelCorner::FrontLeft, 0.07);
+    yard.run(0.15);
+    let half = yard.jacks().jacks[0].lift_height;
+    assert!((half - 0.035).abs() < 0.005, "{half}");
+    yard.run(0.2);
+    assert_eq!(yard.jacks().jacks[0].lift_height, 0.07);
+}
+
+#[test]
+fn a_jack_finds_its_wheel_on_a_turned_van() {
+    // Beside the front left wheel of a van turned a quarter turn: front is +X, its left is -Z.
+    let van = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let beside = van * Vec3::new(-0.6, 0.0, 1.15);
+    let local = van.inverse() * beside;
+    assert_eq!(under(local, JackKind::Bottle2T), Some((Some(WheelCorner::FrontLeft), None)));
+    assert_eq!(under(Vec3::new(0.1, 0.0, -1.15), JackKind::FloorTrolley), Some((None, Some(false))));
+    assert_eq!(under(Vec3::new(0.0, 0.0, 4.0), JackKind::Bottle5T), None);
 }

@@ -164,7 +164,11 @@ pub struct ActiveJack {
     pub placed_corner: Option<WheelCorner>,
     /// `Some(true)` = centered under Front Axle diff (lifts FL+FR together); `Some(false)` = Rear Axle diff (RL+RR).
     pub lift_axle_pair: Option<bool>,
+    /// How far the saddle has risen; it follows `lift_target` as the pump works.
     pub lift_height: f32,
+    pub lift_target: f32,
+    /// The point of the van over this jack and its height when the saddle met it, set by `jacks.rs`.
+    pub saddle: Option<(Vec3, f32)>,
     pub max_lift: f32,
     pub step_lift: f32,
     pub max_force: f32,
@@ -174,6 +178,14 @@ pub struct ActiveJack {
 #[derive(Resource, Default, Debug, Clone)]
 pub struct JackState {
     pub jacks: Vec<ActiveJack>,
+}
+
+impl ActiveJack {
+    /// Lets go of the van: down, and under nothing.
+    pub fn release(&mut self) {
+        (self.lift_height, self.lift_target, self.saddle) = (0.0, 0.0, None);
+        (self.placed_corner, self.lift_axle_pair) = (None, None);
+    }
 }
 
 impl JackState {
@@ -188,6 +200,8 @@ impl JackState {
             placed_corner: None,
             lift_axle_pair: None,
             lift_height: 0.0,
+            lift_target: 0.0,
+            saddle: None,
             max_lift,
             step_lift,
             max_force,
@@ -211,9 +225,7 @@ impl JackState {
 
     pub fn clear_entity(&mut self, ent: Entity) {
         if let Some(j) = self.jacks.iter_mut().find(|j| j.entity == ent) {
-            j.placed_corner = None;
-            j.lift_axle_pair = None;
-            j.lift_height = 0.0;
+            j.release();
         }
     }
 
@@ -1348,61 +1360,36 @@ fn handle_mechanic_interactions(
 
         if let Some((idx, _, p_world)) = nearest_idx {
             let aj = &mut jack.jacks[idx];
+            let name = aj.kind.specs().3;
             if lowering {
-                aj.lift_height = (aj.lift_height - aj.step_lift).max(0.0);
-                if aj.lift_height <= 0.005 {
-                    aj.lift_height = 0.0;
-                    aj.placed_corner = None;
-                    aj.lift_axle_pair = None;
-                    hands.notify(format!("{} lowered onto ground.", aj.kind.specs().3));
+                aj.lift_target = (aj.lift_target - aj.step_lift).max(0.0);
+                if aj.lift_target <= 0.005 {
+                    aj.lift_target = 0.0;
+                    hands.notify(format!("{name} lowered onto ground."));
                     hands.push_sfx(MechanicSfx::DoorSlam);
                 } else {
-                    hands.notify(format!("{} lowered to {:.0} cm", aj.kind.specs().3, aj.lift_height * 100.0));
+                    hands.notify(format!("{name} lowered to {:.0} cm", aj.lift_target * 100.0));
                     hands.push_sfx(MechanicSfx::SwitchClick);
                 }
-            } else if aj.lift_height < aj.max_lift - 0.005 {
-                aj.lift_height = (aj.lift_height + aj.step_lift).min(aj.max_lift);
-                let p_local = Vec2::new(p_world.x - engine.veh_pos.x, p_world.z - engine.veh_pos.z);
-                if aj.kind == JackKind::FloorTrolley && p_local.x.abs() < 0.38 && (0.78..=1.55).contains(&p_local.y.abs()) {
-                    let is_front = p_local.y >= 0.0;
-                    aj.lift_axle_pair = Some(is_front);
-                    aj.placed_corner = None;
-                    hands.notify(format!(
-                        "{} pumped: {} Axle lifted {:.0} cm (both wheels!)",
-                        aj.kind.specs().3,
-                        if is_front { "Front" } else { "Rear" },
-                        aj.lift_height * 100.0
-                    ));
+            } else if aj.lift_target < aj.max_lift - 0.005 {
+                let van = Quat::from_rotation_y(engine.veh_yaw);
+                let local = van.inverse() * (p_world - engine.veh_pos);
+                if let Some((corner, axle)) = super::jacks::under(local, aj.kind) {
+                    aj.lift_target = (aj.lift_target + aj.step_lift).min(aj.max_lift);
+                    (aj.placed_corner, aj.lift_axle_pair) = (corner, axle);
+                    let what = match (corner, axle) {
+                        (Some(corner), _) => format!("{corner:?}"),
+                        (None, Some(true)) => "Front Axle".to_owned(),
+                        _ => "Rear Axle".to_owned(),
+                    };
+                    hands.notify(format!("{name} pumped: {what} up {:.0} cm (Shift+G: lower)", aj.lift_target * 100.0));
                     hands.push_sfx(MechanicSfx::JackPump);
                 } else {
-                    let corners = [
-                        (WheelCorner::FrontLeft, Vec2::new(-0.72, 1.15)),
-                        (WheelCorner::FrontRight, Vec2::new(0.72, 1.15)),
-                        (WheelCorner::RearLeft, Vec2::new(-0.72, -1.15)),
-                        (WheelCorner::RearRight, Vec2::new(0.72, -1.15)),
-                    ];
-                    let nearest_c = corners
-                        .into_iter()
-                        .min_by(|a, b| (a.1 - p_local).length().total_cmp(&(b.1 - p_local).length()));
-                    if let Some((corner, cp)) = nearest_c
-                        && (cp - p_local).length() < 1.35
-                    {
-                        aj.placed_corner = Some(corner);
-                        aj.lift_axle_pair = None;
-                        hands.notify(format!(
-                            "{} pumped: {:?} lifted {:.0} cm (Shift+G: lower)",
-                            aj.kind.specs().3,
-                            corner,
-                            aj.lift_height * 100.0
-                        ));
-                        hands.push_sfx(MechanicSfx::JackPump);
-                    } else {
-                        hands.notify("Place Jack on a GREEN axle/frame zone first!");
-                        hands.push_sfx(MechanicSfx::ErrorBuzz);
-                    }
+                    hands.notify("Place Jack on a GREEN axle/frame zone first!");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
                 }
             } else {
-                hands.notify(format!("{} at max lift ({:.0} cm) — Shift+G to lower!", aj.kind.specs().3, aj.max_lift * 100.0));
+                hands.notify(format!("{name} at max lift ({:.0} cm) — Shift+G to lower!", aj.max_lift * 100.0));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
             return;
@@ -1477,7 +1464,7 @@ fn handle_mechanic_interactions(
         if let Some(aj) = jack.jacks.iter_mut().find(|j| j.entity == held_ent) {
             aj.placed_corner = mq.jack_preview.corner;
             aj.lift_axle_pair = mq.jack_preview.lift_axle_pair;
-            aj.lift_height = 0.0;
+            (aj.lift_height, aj.lift_target, aj.saddle) = (0.0, 0.0, None);
         }
         hands.main_hand = None;
         hands.notify(format!(

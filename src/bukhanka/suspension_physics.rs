@@ -6,7 +6,7 @@ use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use super::axle_visuals::animate_running_gear;
 use super::engine_sim::EngineSimState;
 use super::environment::MudPatchZones;
-use super::inventory::{HandsState, JackState, MechanicSfx, SimLayer};
+use super::inventory::{HandsState, MechanicSfx, SimLayer};
 use super::surface;
 use super::drivetrain::{self, DrivetrainState};
 use super::tire_physics::{FLAT_SINK_M, VehicleTiresState};
@@ -130,7 +130,9 @@ impl Plugin for SuspensionForcesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SuspensionState>().add_systems(
             FixedUpdate,
-            step_dynamic_suspension_and_tires.before(PhysicsSystems::First),
+            (super::jacks::step_jacks, step_dynamic_suspension_and_tires)
+                .chain()
+                .before(PhysicsSystems::First),
         );
     }
 }
@@ -161,7 +163,6 @@ fn step_dynamic_suspension_and_tires(
     registry: Res<BukhankaRegistry>,
     mut sim: ResMut<EngineSimState>,
     tires: Res<VehicleTiresState>,
-    jack: Res<JackState>,
     ground: (Res<MudPatchZones>, Res<surface::SurfaceState>),
     weather: Option<Res<Weather>>,
     mut hands: ResMut<HandsState>,
@@ -243,40 +244,6 @@ fn step_dynamic_suspension_and_tires(
                     .unwrap_or(true)
         })
     };
-
-    // PASS 0: Apply ALL active hydraulic jacks (2T Bottle, 5T Heavy Bottle, Rolling Trolley Floor Jack)!
-    // Each jack applies a rock-solid critically-damped vertical spring-damper + lateral friction hold
-    // directly at its exact placed world point (and Trolley Jack can lift an ENTIRE axle pair at once!).
-    for aj in &jack.jacks {
-        if aj.lift_height <= 0.02 {
-            continue;
-        }
-        let target_world_pt = if let Some(is_front) = aj.lift_axle_pair {
-            let az = if is_front { 1.15 } else { -1.15 };
-            veh_pos + veh_rot * Vec3::new(0.0, 0.34, az)
-        } else if let Some(corner) = aj.placed_corner {
-            let sp = WHEEL_SPECS
-                .iter()
-                .find(|s| s.corner == corner)
-                .unwrap_or(&WHEEL_SPECS[0]);
-            veh_pos + veh_rot * Vec3::new(sp.mount_local.x * 0.72, 0.34, sp.mount_local.z)
-        } else {
-            continue;
-        };
-
-        let vel_at_pt = forces.velocity_at_point(target_world_pt);
-        // Base height above floor when rested on springs is ~0.34 m; lift raises it cleanly by `aj.lift_height`!
-        let desired_y = 0.34 + aj.lift_height;
-        let err_y = desired_y - target_world_pt.y;
-        let k_jack = if aj.lift_axle_pair.is_some() { 95_000.0 } else { 72_000.0 };
-        let d_jack = if aj.lift_axle_pair.is_some() { 9_800.0 } else { 7_600.0 };
-        let f_up = (5_200.0 + err_y * k_jack - vel_at_pt.y * d_jack).clamp(0.0, aj.max_force);
-        forces.apply_force_at_point(Vec3::Y * f_up, target_world_pt);
-
-        // Static horizontal saddle pin friction so the jacked Bukhanka NEVER slides off the jack head!
-        let f_hold_xz = -Vec3::new(vel_at_pt.x, 0.0, vel_at_pt.z) * 16_000.0;
-        forces.apply_force_at_point(f_hold_xz, target_world_pt);
-    }
 
     // PASS 1: 4-wheel raycast leaf springs + asymmetric compression/rebound shocks + bump stops!
     for (i, spec) in WHEEL_SPECS.iter().enumerate() {

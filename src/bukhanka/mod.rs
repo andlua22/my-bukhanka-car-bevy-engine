@@ -15,6 +15,7 @@ pub mod fluids;
 pub mod impact_audio;
 pub mod gearbox_sim;
 pub mod inventory;
+pub mod jacks;
 pub mod messages;
 pub mod climate;
 pub mod orders;
