@@ -46,6 +46,8 @@ pub fn stops_items(collider: Entity, sensors: &Query<(), With<Sensor>>, doorways
 /// What the middle of a carried thing keeps off a wall, however the rest of it lies: the bounds of
 /// the ball that stands for it. The player's capsule keeps the eye 0.30 off a wall.
 const CORE_M: (f32, f32) = (0.06, 0.25);
+/// How far under the eye the rays to a carried thing set out: more than the head bobs.
+const CHIN_M: f32 = 0.08;
 /// Air left between a thing and what stopped it.
 const GAP_M: f32 = 0.01;
 
@@ -86,16 +88,19 @@ pub fn pulled_back(
     let mut at = eye - middle + *dir * stop;
     // The cast passes over what was left out of it, and the van's walls are few colliders of many
     // boxes: what still lies between the eye and a corner, edge or face of the thing is found by ray.
-    let seen = seen_from(spatial, eye, filter);
+    // The rays set out from under the eye. A standing eye in the van bobs in and out of its roof, and
+    // from the eye itself a tall thing would jump through it and back with every step.
+    let chin = eye - Vec3::Y * CHIN_M;
+    let seen = seen_from(spatial, chin, filter);
     let (centre, half) = (around.center(), (around.max - around.min) / 2.0);
     for i in 0..27 {
         if i == 13 {
             continue;
         }
         let point = at + turn * (centre + half * (Vec3::new((i % 3) as f32, (i / 3 % 3) as f32, (i / 9) as f32) - Vec3::ONE));
-        let Ok((ray, far)) = Dir3::new_and_length(point - eye) else { continue };
-        if let Some(hit) = spatial.cast_ray_predicate(eye, ray, far, true, &seen, solid) {
-            at += hit.normal * ((eye + *ray * hit.distance - point).dot(hit.normal) + GAP_M).max(0.0);
+        let Ok((ray, far)) = Dir3::new_and_length(point - chin) else { continue };
+        if let Some(hit) = spatial.cast_ray_predicate(chin, ray, far, true, &seen, solid) {
+            at += hit.normal * ((chin + *ray * hit.distance - point).dot(hit.normal) + GAP_M).max(0.0);
         }
     }
     at
@@ -606,9 +611,17 @@ mod tests {
             let turn = Quat::from_rotation_y(-30f32.to_radians());
             let want = eye + turn * Vec3::NEG_Z * 1.18;
             let bumper = pulled_back(&spatial, &Collider::cuboid(1.9, 0.12, 0.15), eye, want, turn, &filter, &solid);
-            (held, bumper, turn, eye)
+            // A thing taller than what is over the eye, as the head bobs under and into the roof.
+            let tall = Collider::cuboid(0.4, 1.2, 0.2);
+            let bob = [1.89, 1.93].map(|y| {
+                let eye = Vec3::new(5.0, y, 0.0);
+                pulled_back(&spatial, &tall, eye, eye + Vec3::new(0.0, -0.3, -0.8), Quat::IDENTITY, &filter, &solid).y
+            });
+            (held, bumper, turn, eye, bob)
         };
-        let (held, bumper, turn, eye) = app.world_mut().run_system_once(carry).unwrap();
+        let (held, bumper, turn, eye, bob) = app.world_mut().run_system_once(carry).unwrap();
+        assert!((bob[0] - bob[1]).abs() < 0.05, "it jumped {} m with the bob", (bob[0] - bob[1]).abs());
+        assert!(bob.iter().all(|y| y + 0.6 < 1.91), "through the roof: middles at {bob:?}");
         assert!(held.y < 1.7, "over the roof at y {}", held.y);
         let ahead = (bumper - eye).dot(turn * Vec3::NEG_Z);
         assert!(ahead > 0.4, "it came {ahead} m ahead of the eye");
