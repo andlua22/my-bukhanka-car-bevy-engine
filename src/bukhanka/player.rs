@@ -3298,5 +3298,55 @@ mod tests {
         let density = crate::bukhanka::fluids::FluidKind::Gasoline.density_kg_per_l();
         assert_eq!((4.0 + 20.0 * density, density), (19.0, 0.75));
     }
+
+    #[test]
+    fn a_wrench_sits_on_its_bolt_sweeps_and_turns_it() {
+        use crate::bukhanka::wrench::{ToolAnchors, bolt_mesh_pose, seat};
+        let mut r = Rig::new();
+        let mirror = r.part("Part_Body_Mirror_L");
+        let root = r.root;
+        let socket = r.app.world().get::<DetachablePart>(mirror).unwrap().required_bolts[0];
+        let mesh = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default(), ChildOf(socket))).id();
+        r.app.world_mut().get_mut::<BoltSocket>(socket).unwrap().bolt_entity = Some(mesh);
+        let bolt = DOOR + MIRROR + MIRROR_BOLT;
+        let eye = bolt + Vec3::new(-1.2, -0.5, 0.0);
+        hold(&mut r, Some(WorkshopKind::Wrench(10)));
+        let tool = r.hand().unwrap();
+        let head = Transform::from_xyz(0.0, 0.0, -0.0695);
+        r.app.world_mut().entity_mut(tool).insert(ToolAnchors { head: Some(head), grip: Some(Transform::IDENTITY) });
+        assert_eq!(r.aim(root, eye, bolt).kind, InteractKind::Bolt);
+
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        let tightness = |r: &Rig| r.app.world().get::<BoltSocket>(socket).unwrap().tightness;
+        assert_eq!(tightness(&r), 0.75, "the count changes at once");
+        r.run(6);
+        // Mid-stroke: the head anchor is on the bolt, its axis along the bolt's.
+        let socket_of = |r: &Rig| {
+            (r.global(socket), r.app.world().get::<BoltSocket>(socket).unwrap().clone())
+        };
+        let shown = r.app.world().resource::<HandsState>().stroke.unwrap().shown();
+        assert!(shown < 1.0 && shown > 0.75, "{shown}");
+        let (at, info) = socket_of(&r);
+        let (point, axis) = seat(&info, &at, shown);
+        let held = r.global(tool);
+        assert!(held.transform_point(head.translation).distance(point) < 0.004);
+        assert!((held.rotation * Vec3::Y).dot(axis) > 0.999);
+
+        r.run(30);
+        assert!(r.app.world().resource::<HandsState>().stroke.is_none());
+        let (_, info) = socket_of(&r);
+        let turned = *r.app.world().get::<Transform>(mesh).unwrap();
+        assert!(turned.translation.abs_diff_eq(bolt_mesh_pose(&info, 0.75).translation, 1e-6));
+        assert!(r.global(tool).translation.distance(r.global(socket).translation) > 0.3, "back to the hand");
+
+        // The wrong size slips and turns nothing.
+        hold(&mut r, Some(WorkshopKind::Wrench(17)));
+        r.aim(root, eye, bolt);
+        r.click();
+        assert_eq!(tightness(&r), 0.75);
+        assert!(r.app.world().resource::<HandsState>().stroke.is_some_and(|s| s.slipped));
+        assert!(r.app.world().resource::<HandsState>().toast_msg.contains("slips"));
+    }
 }
 

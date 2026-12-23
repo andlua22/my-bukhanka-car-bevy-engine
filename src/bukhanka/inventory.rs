@@ -33,6 +33,7 @@ use super::detach::{
 use super::body_layout::DoorwayCollider;
 use super::hands::{CarryClass, Dragged, carry, drag_heavy, let_go_of_drag, start_drag};
 use super::messages::{PartDetached, PartInstalled};
+use super::wrench::{STROKE_S, ToolAnchors, ToolStroke, bolt_mesh_pose, work_the_tool};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
 use super::wheels::{index_of, is_tyre, is_wheel, rim_of, tyre_of};
@@ -304,6 +305,8 @@ pub struct HandsState {
     pub carried_weight_kg: f32,
     pub use_anim_timer: f32,
     pub bolt_repeat_timer: f32,
+    /// The stroke the held tool is making on a bolt.
+    pub stroke: Option<ToolStroke>,
     pub pour_tilt: f32,
     pub toast_msg: String,
     pub toast_timer: f32,
@@ -414,7 +417,8 @@ impl Plugin for PhysicalInventoryPlugin {
             // and BEFORE Transform propagation so physics writeback NEVER snaps held parts back to (0,0,0)!
             .add_systems(
                 PostUpdate,
-                sync_held_item_transform
+                (sync_held_item_transform, work_the_tool)
+                    .chain()
                     .after(PhysicsSystems::Writeback)
                     .before(bevy::transform::TransformSystems::Propagate),
             );
@@ -899,6 +903,15 @@ fn place_workshop_props(
         }
         transform.translation.y += lowest(&Collider::cuboid(col_sz.x, col_sz.y, col_sz.z)) - lowest(&body.collider);
 
+        let anchor = |of: &str| {
+            let wanted = format!("Anchor_{of}_{name}");
+            children_q.get(ent).ok()?.iter().find_map(|c| match nodes_q.get(c) {
+                Ok((Some(n), Some(t), _)) if n.as_str() == wanted => Some(*t),
+                _ => None,
+            })
+        };
+        commands.entity(ent).insert(ToolAnchors { head: anchor("Head"), grip: anchor("Grip") });
+
         // Unparent from GLB scene root so each item is an independent world-space RigidBody!
         commands.entity(ent).remove::<ChildOf>().insert((
             Name::new(name.clone()),
@@ -1303,11 +1316,8 @@ fn sync_bolt_mesh_transform(
         return;
     };
     if let Ok(mut btf) = bolt_tf_q.get_mut(b_ent) {
-        let loose_frac = (1.0 - bolt.tightness).clamp(0.0, 1.0);
-        // Back bolt out smoothly along its verified local +Y extraction axis (2.2 cm full travel)
-        // and rotate deterministically by 2.5 turns with zero quaternion drift!
-        btf.translation = bolt.rest_local_pos + Vec3::Y * (loose_frac * 0.022);
-        btf.rotation = bolt.rest_local_rot * Quat::from_rotation_y(loose_frac * std::f32::consts::TAU * 2.5);
+        let pose = bolt_mesh_pose(bolt, bolt.tightness);
+        (btf.translation, btf.rotation) = (pose.translation, pose.rotation);
     }
 }
 
@@ -1315,6 +1325,8 @@ fn sync_bolt_mesh_transform(
 /// What a turn of a tool did to a bolt.
 enum BoltTurn {
     Turned,
+    /// The tool is the wrong size and rode over the head.
+    Slipped,
     Refused,
     /// It was slack already and is free to leave its socket.
     Pull,
@@ -1325,6 +1337,7 @@ fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
     let Some(mesh) = bolt.bolt_entity else { return };
     let Ok(at) = mq.globals_q.get(mesh) else { return };
+    hands.stroke = None;
     bolt.occupied = false;
     commands.entity(mesh).insert(Visibility::Hidden);
     let at = at.compute_transform().with_scale(Vec3::ONE);
@@ -1359,6 +1372,11 @@ fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq:
     hands.notify(format!("Fitted a {} mm bolt — tighten it", bolt.size()));
 }
 
+/// Sets the held tool to work on a bolt; `work_the_tool` shows it.
+fn start_stroke(hands: &mut HandsState, socket: Entity, (from, to): (f32, f32), loosening: bool, slipped: bool) {
+    hands.stroke = hands.main_hand.map(|tool| ToolStroke { tool, socket, t: 0.0, from, to, loosening, slipped });
+}
+
 fn apply_bolt_turn(
     bolt_ent: Entity,
     held_kind: Option<WorkshopKind>,
@@ -1367,7 +1385,7 @@ fn apply_bolt_turn(
     hands: &mut HandsState,
     mq: &mut MechQueries,
 ) -> BoltTurn {
-    let Ok((mut bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
+    let Ok((bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
         return BoltTurn::Refused;
     };
     if !bolt.occupied {
@@ -1399,6 +1417,13 @@ fn apply_bolt_turn(
             Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
         ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13);
         if !tool_ok {
+            // A wrench of another size goes on the head and slips round it.
+            if matches!(held_kind, Some(WorkshopKind::Wrench(_) | WorkshopKind::Socket(_) | WorkshopKind::Ratchet)) {
+                start_stroke(hands, bolt_ent, (bolt.tightness, bolt.tightness), loosening, true);
+                hands.notify(format!("It slips: this head is {} mm.", bolt.wrench_mm));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return BoltTurn::Slipped;
+            }
             if !from_hold {
                 hands.notify(format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
@@ -1430,8 +1455,17 @@ fn apply_bolt_turn(
         return BoltTurn::Refused;
     }
 
+    // A stroke cut short leaves the other bolt where its tightness says.
+    if let Some(last) = hands.stroke.filter(|s| s.socket != bolt_ent) {
+        if let Ok((other, _)) = mq.bolts_q.get(last.socket) {
+            sync_bolt_mesh_transform(other, &mut mq.bolt_tf_q);
+        }
+    }
+    let Ok((mut bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
+        return BoltTurn::Refused;
+    };
     bolt.tightness = next;
-    sync_bolt_mesh_transform(&bolt, &mut mq.bolt_tf_q);
+    start_stroke(hands, bolt_ent, (prev, next), loosening, false);
     hands.use_anim_timer = 0.26;
     hands.push_sfx(MechanicSfx::RatchetClick);
     let done = format!(
@@ -1694,13 +1728,14 @@ fn handle_mechanic_interactions(
             if matches!(turn, BoltTurn::Pull) {
                 pull_bolt(&mut commands, b_ent, &mut hands, &mut mq);
             }
-            hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Turned) { 0.24 } else { 0.40 };
+            // Held or tapped, one stroke follows another.
+            hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Refused | BoltTurn::Pull) { 0.40 } else { STROKE_S };
             return;
         } else if bolt_hold {
             hands.bolt_repeat_timer -= dt;
             if hands.bolt_repeat_timer <= 0.0 {
                 let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &mut hands, &mut mq);
-                hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Turned) { 0.17 } else { 0.35 };
+                hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Refused | BoltTurn::Pull) { 0.35 } else { STROKE_S };
             }
             return;
         } else {

@@ -34,6 +34,7 @@ pub mod vehicle_mass;
 pub mod belt_audio;
 pub mod wear;
 pub mod wheels;
+pub mod wrench;
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
