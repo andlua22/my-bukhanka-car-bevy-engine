@@ -1,6 +1,6 @@
 //! Runs the real game, points the player's camera at the van, opens the doors, runs the wipers,
 //! opens the glovebox, folds the table and winds a window down, looks at the wheels, the engine bay,
-//! the spare and the underside, saves screenshots and prints what the crosshair reports on every
+//! the spare and the underside, then the garage's tools and spares, saves screenshots and prints what the crosshair reports on every
 //! door handle.
 //!
 //! `cargo run --example qa_shots -- OUT_DIR`
@@ -15,7 +15,7 @@ use my_golf_4_car::BukhankaGamePlugin;
 use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, HingeKind, HingePart};
 use my_golf_4_car::bukhanka::cab_controls::{CabControlsState, IgnitionPos, WiperMode};
 use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
-use my_golf_4_car::bukhanka::inventory::InteractionTarget;
+use my_golf_4_car::bukhanka::inventory::{InteractionTarget, PhysicalItem};
 use my_golf_4_car::bukhanka::player::PlayerCamera;
 
 /// Vehicle-space Bevy point from Blender axes (front -Y, up +Z), as used in the .blend and the plan.
@@ -37,10 +37,12 @@ struct Shot {
     cab_on: bool,
     /// Parts left out of this shot to show what is behind them (their children go with them).
     hide: &'static [&'static str],
+    /// `eye` and `look` are garage coordinates, not the van's.
+    garage: bool,
 }
 
 const fn shot(name: &'static str, eye: Vec3, look: Vec3) -> Shot {
-    Shot { name, eye, look, doors: false, wipers: false, lights: false, glovebox: false, table_folded: false, window_turns: 0.0, cab_on: false, hide: &[] }
+    Shot { name, eye, look, doors: false, wipers: false, lights: false, glovebox: false, table_folded: false, window_turns: 0.0, cab_on: false, hide: &[], garage: false }
 }
 
 const SHOTS: &[Shot] = &[
@@ -67,6 +69,12 @@ const SHOTS: &[Shot] = &[
     shot("21_under_rear", b(-0.30, 0.05, -0.80), b(0.0, 1.35, 0.55)),
     Shot { hide: BAY, ..shot("22_chassis", b(2.9, -2.6, 2.1), b(0.0, -0.1, 0.55)) },
     shot("23_oil_pan", b(0.42, -0.25, 0.02), b(0.0, -0.95, 0.56)),
+    Shot { garage: true, ..shot("24_workbench", Vec3::new(-2.7, 1.85, -3.35), Vec3::new(-2.75, 0.88, -4.5)) },
+    Shot { garage: true, doors: true, ..shot("25_lids_open", Vec3::new(-3.6, 1.75, -3.5), Vec3::new(-3.95, 0.95, -4.48)) },
+    Shot { garage: true, doors: true, ..shot("26_backpack", Vec3::new(-0.6, 1.0, -3.4), Vec3::new(-1.05, 0.2, -4.22)) },
+    Shot { garage: true, ..shot("27_shelves", Vec3::new(2.6, 1.75, -0.6), Vec3::new(4.4, 0.9, -1.0)) },
+    Shot { garage: true, ..shot("28_spare_tyres", Vec3::new(2.8, 1.6, 2.2), Vec3::new(4.4, 0.15, 2.15)) },
+    Shot { garage: true, ..shot("29_jacks", Vec3::new(-3.1, 1.25, 2.3), Vec3::new(-1.75, 0.1, 1.05)) },
 ];
 
 /// Everything that stands between the camera and the engine or the chassis.
@@ -156,6 +164,7 @@ fn drive(
     children: Query<&Children>,
     mut cam: Query<&mut GlobalTransform, With<PlayerCamera>>,
     globals: Query<&GlobalTransform, Without<PlayerCamera>>,
+    items: Query<(&Name, &GlobalTransform), (With<PhysicalItem>, Without<PlayerCamera>)>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Some(van) = registry.root.and_then(|r| globals.get(r).ok()).copied() else { return };
@@ -175,7 +184,11 @@ fn drive(
         return;
     }
     if let Some(s) = SHOTS.get(qa.step) {
-        aim(van.transform_point(s.eye), van.transform_point(s.look));
+        if s.garage {
+            aim(s.eye, s.look);
+        } else {
+            aim(van.transform_point(s.eye), van.transform_point(s.look));
+        }
         for mut h in &mut hinges {
             match h.kind {
                 HingeKind::EngineDoghouse => {}
@@ -217,6 +230,12 @@ fn drive(
                     let at = van.affine().inverse().transform_point3(g.translation());
                     let up = van.rotation().inverse() * (g.rotation() * Vec3::Y);
                     println!("QA part {name} at {at:.3} up {up:.3}");
+                }
+            }
+            // Where the loose items have come to rest, once, before the first garage view.
+            if s.name == "24_workbench" {
+                for (name, at) in &items {
+                    println!("QA item {name} at {:.3}", at.translation());
                 }
             }
             commands

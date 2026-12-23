@@ -234,11 +234,25 @@ pub struct HingeFollower {
     pub closed_rotation: Quat,
 }
 
-/// Extending hydraulic piston child on `Tool_BottleJack` (2T) and `Tool_BottleJack_5T` (5T).
+/// Extending stage of `Tool_BottleJack` (2T) or `Tool_BottleJack_5T` (5T): the inner piston, which
+/// carries the saddle, or the sleeve around it.
 #[derive(Component, Debug, Clone, Copy)]
-pub struct JackPiston {
+pub struct JackStage {
     pub base_y: f32,
     pub jack_kind: super::inventory::JackKind,
+    /// Share of the saddle's lift that this stage rises.
+    pub travel: f32,
+}
+
+fn jack_stage(name: &str) -> Option<(super::inventory::JackKind, f32)> {
+    use super::inventory::JackKind::{Bottle2T, Bottle5T};
+    match name {
+        "Part_Jack_Piston" => Some((Bottle2T, 1.0)),
+        "Part_Jack_Sleeve" => Some((Bottle2T, 0.5)),
+        "Part_Jack_Piston_5T" => Some((Bottle5T, 1.0)),
+        "Part_Jack_Sleeve_5T" => Some((Bottle5T, 0.5)),
+        _ => None,
+    }
 }
 
 /// Pivoting steel lifting arm child on `Tool_FloorJack_Trolley`.
@@ -709,18 +723,12 @@ pub(crate) fn on_module_scene_ready(
                     progress: 0.0,
                     is_open: false,
                 });
-            } else if n == "Part_Jack_Piston" {
-                let base_y = transforms_q.get(ent).map(|t| t.translation.y).unwrap_or(0.12);
-                commands.entity(ent).insert(JackPiston {
-                    base_y,
-                    jack_kind: super::inventory::JackKind::Bottle2T,
-                });
-            } else if n == "Part_Jack_Piston_5T" {
-                let base_y = transforms_q.get(ent).map(|t| t.translation.y).unwrap_or(0.225);
-                commands.entity(ent).insert(JackPiston {
-                    base_y,
-                    jack_kind: super::inventory::JackKind::Bottle5T,
-                });
+            } else if let Some((jack_kind, travel)) = jack_stage(n) {
+                let base_y = transforms_q.get(ent).map_or(0.0, |t| t.translation.y);
+                commands.entity(ent).insert(JackStage { base_y, jack_kind, travel });
+            } else if n.starts_with("Part_FluidLevel_") {
+                // Hidden until `update_fluid_levels` has seen how full its container is.
+                commands.entity(ent).insert((super::fluids::FluidLevelSurface, Visibility::Hidden));
             } else if n == "Part_Jack_Arm_Trolley" {
                 let closed_rotation = transforms_q.get(ent).map(|t| t.rotation).unwrap_or(Quat::IDENTITY);
                 commands.entity(ent).insert(JackArmPivot {

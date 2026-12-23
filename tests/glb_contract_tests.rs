@@ -5,6 +5,7 @@
 //! Positions are in Bevy axes: Bevy (x, y, z) = Blender (x, z, -y).
 
 use bevy::math::{Mat4, Quat, Vec3};
+use my_golf_4_car::bukhanka::shelf_items::{SHELF_ITEMS, rest_pose};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -786,4 +787,217 @@ fn phase_0c_parts_are_exported() {
         }
     }
     check("Phase 0C", bad);
+}
+
+const WORKSHOP_TRIANGLE_BUDGET: u64 = 18_000;
+const HEADED_TOOLS: [&str; 13] = [
+    "Tool_Wrench_10mm",
+    "Tool_Wrench_13mm",
+    "Tool_Wrench_17mm",
+    "Tool_Wrench_19mm",
+    "Tool_Ratchet_Handle",
+    "Tool_Socket_10mm",
+    "Tool_Socket_13mm",
+    "Tool_Socket_17mm",
+    "Tool_Socket_19mm",
+    "Tool_Screwdriver_Flat",
+    "Tool_SparkPlugWrench",
+    "Tool_LugWrench_Cross",
+    "Tool_OilFilterWrench",
+];
+
+fn is_item(name: &str) -> bool {
+    name.starts_with("Tool_") || name.starts_with("Item_")
+}
+
+/// Anchors, hinged lids, jack stages, fluid surfaces and the new items as Phase 0D exports them.
+#[test]
+fn phase_0d_parts_are_exported() {
+    let mut bad = Vec::new();
+    let files = ["06_", "jack_bottle_5t", "jack_floor_trolley"].map(module);
+    let find = |name: &str| files.iter().find_map(|g| Some((*g, g.node(name)?)));
+
+    // (node, the parent it needs)
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    let mut want = |node: String, parent: &str| wanted.push((node, parent.to_owned()));
+    for g in files {
+        for n in &g.nodes {
+            if is_item(&n.name) && !parent_name(g, n).is_some_and(is_item) {
+                want(format!("Anchor_Grip_{}", n.name), &n.name);
+            }
+        }
+    }
+    for tool in HEADED_TOOLS {
+        want(format!("Anchor_Head_{tool}"), tool);
+    }
+    for (count, kind, container) in [(8, "Toolbox", "Tool_Toolbox_Metal"), (10, "Backpack", "Item_Backpack_Canvas")] {
+        for slot in 1..=count {
+            want(format!("Anchor_Slot_{kind}_{slot:02}"), container);
+        }
+    }
+    let jugs = ["Item_Canister_MotorOil_5L", "Item_Canister_Coolant_5L", "Tool_OilDrainPan"];
+    for container in jugs {
+        want(format!("Anchor_Spout_{container}"), container);
+        want(format!("Part_FluidLevel_{container}"), container);
+    }
+    want("Anchor_Spout_Item_Jerrycan_20L".into(), "Item_Jerrycan_20L");
+    for (suffix, body) in [("", "Tool_BottleJack"), ("_5T", "Tool_BottleJack_5T")] {
+        want(format!("Part_Jack_Piston{suffix}"), body);
+        want(format!("Part_Jack_Sleeve{suffix}"), body);
+        want(format!("Anchor_Jack_Pad{suffix}"), &format!("Part_Jack_Piston{suffix}"));
+    }
+    for (lid, body) in [("Part_Toolbox_Lid", "Tool_Toolbox_Metal"), ("Part_Backpack_Flap", "Item_Backpack_Canvas")] {
+        want(lid.into(), body);
+    }
+    for col in [
+        "Tool_Socket_10mm",
+        "Tool_Socket_13mm",
+        "Tool_Socket_17mm",
+        "Tool_Socket_19mm",
+        "Tool_SparkPlugWrench",
+        "Tool_BottleJack_5T",
+        "Tool_FloorJack_Trolley",
+    ] {
+        want(format!("Col_{col}"), col);
+    }
+    want("Col_Toolbox_Lid".into(), "Part_Toolbox_Lid");
+    want("Col_Backpack_Flap".into(), "Part_Backpack_Flap");
+    for item in &SHELF_ITEMS {
+        want(format!("Col_{}", item.node), item.node);
+    }
+    for (name, parent) in &wanted {
+        match find(name) {
+            None => bad.push(format!("{name} is missing")),
+            Some((g, n)) if parent_name(g, n) != Some(parent.as_str()) => {
+                bad.push(format!("{name} is under {:?}, not {parent}", parent_name(g, n)));
+            }
+            _ => {}
+        }
+    }
+
+    // The game sets the pose of a loose item itself, and boxes these on their origin.
+    let workshop = module("06_");
+    for item in &SHELF_ITEMS {
+        let Some(n) = workshop.node(item.node) else {
+            bad.push(format!("{} is missing from 06", item.node));
+            continue;
+        };
+        let (scale, rotation, _) = n.local.to_scale_rotation_translation();
+        if !rotation.abs_diff_eq(Quat::IDENTITY, 1e-4) || !scale.abs_diff_eq(Vec3::ONE, 1e-4) {
+            bad.push(format!("{}: rotation {rotation} and scale {scale} are lost in the game", item.node));
+        }
+        let Some(b) = workshop.mesh_bounds(n, Mat4::IDENTITY) else {
+            bad.push(format!("{} has no mesh", item.node));
+            continue;
+        };
+        if ((b.lo + b.hi) * 0.5).length() > 0.005 {
+            bad.push(format!("{}: origin is {} off the centre of its bounds", item.node, (b.lo + b.hi) * 0.5));
+        }
+        // Laid down as the game lays it, it must fit the place kept for it.
+        let size = b.hi - b.lo;
+        let lying = (rest_pose(item, Some(size)).1.rotation * size).abs();
+        let flat = |v: Vec3| (v.x.min(v.z), v.x.max(v.z));
+        let (have, room) = (flat(lying), flat(item.expected));
+        if lying.y > item.expected.y + 0.02 || have.0 > room.0 + 0.02 || have.1 > room.1 + 0.02 {
+            bad.push(format!("{}: {lying} as it lies, SHELF_ITEMS has room for {}", item.node, item.expected));
+        }
+    }
+
+    // Each surface is made at the full level, over an origin on the inner floor.
+    for container in jugs {
+        let Some((g, n)) = find(&format!("Part_FluidLevel_{container}")) else {
+            continue;
+        };
+        let (scale, rotation, _) = n.local.to_scale_rotation_translation();
+        match g.mesh_bounds(n, Mat4::IDENTITY) {
+            Some(b)
+                if b.lo.y > 0.01
+                    && b.hi.y - b.lo.y < 0.002
+                    && rotation.abs_diff_eq(Quat::IDENTITY, 1e-4)
+                    && scale.abs_diff_eq(Vec3::ONE, 1e-4) => {}
+            b => bad.push(format!("{}: not a flat surface above its origin: {b:?}", n.name)),
+        }
+    }
+
+    // The game raises the piston by the lift and the sleeve by half of it.
+    for (suffix, body, lift) in [("", "Tool_BottleJack", 0.28), ("_5T", "Tool_BottleJack_5T", 0.38)] {
+        let height = |name: &str| {
+            let (g, n) = find(name)?;
+            g.mesh_bounds(n, n.world)
+        };
+        let [Some(body_b), Some(sleeve), Some(piston)] = [
+            height(body),
+            height(&format!("Part_Jack_Sleeve{suffix}")),
+            height(&format!("Part_Jack_Piston{suffix}")),
+        ] else {
+            continue;
+        };
+        for (what, gap) in [
+            ("sleeve leaves the body", body_b.hi.y - (sleeve.lo.y + lift * 0.5)),
+            ("piston leaves the sleeve", (sleeve.hi.y + lift * 0.5) - (piston.lo.y + lift)),
+        ] {
+            if gap < 0.019 {
+                bad.push(format!("{body}: the {what}, overlap {gap:.3} m at full lift"));
+            }
+        }
+        for (what, stage) in [("sleeve", sleeve), ("piston", piston)] {
+            if stage.lo.y < body_b.lo.y - 0.001 {
+                bad.push(format!("{body}: the {what} sticks out below the jack at rest"));
+            }
+        }
+    }
+
+    for g in glbs().iter().filter(|g| g.file.starts_with("lamp_") || g.file.starts_with("jack_")) {
+        for n in g.nodes.iter().filter(|n| n.parent.is_none()) {
+            let at = n.local.w_axis.truncate();
+            if at.length() > 1e-4 {
+                bad.push(format!("{}: root {} is at {at}, not at the origin", g.file, n.name));
+            }
+        }
+    }
+
+    let total: u64 = workshop.nodes.iter().filter_map(|n| Some(workshop.triangles(n.mesh?))).sum();
+    println!("{}: {total} triangles of {WORKSHOP_TRIANGLE_BUDGET}, proxies included", workshop.file);
+    if total > WORKSHOP_TRIANGLE_BUDGET {
+        bad.push(format!("{}: {total} triangles, budget {WORKSHOP_TRIANGLE_BUDGET}", workshop.file));
+    }
+    check("Phase 0D", bad);
+}
+
+const NAMES_FILE: &str = "docs/glb_names.txt";
+
+/// Node names are the save-game IDs from Phase 0D on: a rename or removal needs a save migration.
+/// After an export that changes them on purpose, rewrite the list (`<file> <node>` per line) with
+///
+/// ```sh
+/// UPDATE_GLB_NAMES=1 cargo test --test glb_contract_tests glb_names_are_frozen
+/// ```
+#[test]
+fn glb_names_are_frozen() {
+    let current: BTreeSet<String> = glbs()
+        .iter()
+        .flat_map(|g| g.nodes.iter().map(move |n| format!("{} {}", g.file, n.name)))
+        .collect();
+    let path = repo().join(NAMES_FILE);
+    let update = "UPDATE_GLB_NAMES=1 cargo test --test glb_contract_tests glb_names_are_frozen";
+    if std::env::var("UPDATE_GLB_NAMES").is_ok_and(|v| v == "1") {
+        let text: String = current.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        println!("wrote {} names to {NAMES_FILE}", current.len());
+        return;
+    }
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{NAMES_FILE}: {e}\nWrite it with: {update}"));
+    let frozen: BTreeSet<String> = text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    let diff: Vec<String> = frozen
+        .difference(&current)
+        .map(|l| format!("- {l}"))
+        .chain(current.difference(&frozen).map(|l| format!("+ {l}")))
+        .collect();
+    assert!(
+        diff.is_empty(),
+        "node names differ from {NAMES_FILE} (- gone from the GLBs, + new in them):\n  {}\n\
+         Renaming or removing breaks saves. If the change is meant: {update}",
+        diff.join("\n  ")
+    );
 }

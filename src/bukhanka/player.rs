@@ -1353,7 +1353,10 @@ mod tests {
     use crate::bukhanka::cab_controls::CabControlsState;
     use crate::bukhanka::environment::GarageLightsState;
     use crate::bukhanka::inventory::{ItemSizeClass, PhysicalInventoryPlugin};
+    use crate::bukhanka::inventory::JackState;
     use crate::bukhanka::socket_behaviour as sockets;
+    use crate::bukhanka::tire_physics::{FootPumpProp, TireState};
+    use bevy::camera::primitives::Aabb;
     use bevy::time::TimeUpdateStrategy;
     use std::f32::consts::FRAC_PI_2;
 
@@ -2166,5 +2169,189 @@ mod tests {
         hold(&mut r, Some(WorkshopKind::Screwdriver));
         let t = r.aim(root, end + SIDE, end);
         assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+    }
+
+    /// Nodes of module 06 and the jack files as the glTF loader delivers them, without gravity.
+    /// The mesh sizes are not the ones the items are laid out with: a tyre and a plug authored
+    /// upright, a pump of another height. Returns an entity at the origin to aim from.
+    fn add_workshop(r: &mut Rig) -> Entity {
+        r.app
+            .register_type::<Aabb>()
+            .insert_resource(Gravity(Vec3::ZERO))
+            .add_systems(Update, crate::bukhanka::fluids::update_fluid_levels);
+        let mut scene = World::new();
+        let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
+        let mut node = |name: &str, tf: Transform, parent: Entity| {
+            scene.spawn((Name::new(name.to_owned()), tf, Visibility::default(), ChildOf(parent))).id()
+        };
+        let mut meshed = Vec::new();
+        let mut item = |node: &mut dyn FnMut(&str, Transform, Entity) -> Entity, name: &str, size: Vec3| {
+            let item = node(name, Transform::IDENTITY, top);
+            meshed.push((node(&format!("{name}.Mat"), Transform::IDENTITY, item), size));
+            item
+        };
+        let pump = item(&mut node, "Item_FootPump", Vec3::new(0.12, 0.16, 0.30));
+        item(&mut node, "Item_Spare_Tire_Summer", Vec3::new(0.23, 0.744, 0.744));
+        item(&mut node, "Item_Spare_SparkPlug", Vec3::new(0.066, 0.041, 0.02));
+        for (jack, suffix) in [("Tool_BottleJack", ""), ("Tool_BottleJack_5T", "_5T")] {
+            let body = item(&mut node, jack, Vec3::splat(0.18));
+            node(&format!("Part_Jack_Piston{suffix}"), Transform::from_xyz(0.0, 0.11, 0.0), body);
+            node(&format!("Part_Jack_Sleeve{suffix}"), Transform::from_xyz(0.0, 0.10, 0.0), body);
+        }
+        for container in ["Tool_OilDrainPan", "Item_Canister_Coolant_5L"] {
+            let body = item(&mut node, container, Vec3::splat(0.2));
+            node(&format!("Part_FluidLevel_{container}"), Transform::from_xyz(0.0, 0.01, 0.0), body);
+        }
+        // A proxy bigger than the pump: it must not count towards its size.
+        let proxy = node("Col_Item_FootPump", Transform::IDENTITY, pump);
+        meshed.push((node("Col_Item_FootPump", Transform::IDENTITY, proxy), Vec3::ONE));
+        for (ent, size) in meshed {
+            scene.entity_mut(ent).insert(Aabb::from_min_max(size * -0.5, size * 0.5));
+        }
+        let scene = r.app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
+        let world = r.app.world_mut();
+        world.spawn((
+            ModuleSceneRoot { module: VehicleModule::ToolsWorkshop, parsed: false },
+            WorldAssetRoot(scene),
+            Transform::IDENTITY,
+            Visibility::default(),
+        ));
+        let origin = world.spawn(Transform::IDENTITY).id();
+        r.run(5);
+        origin
+    }
+
+    fn named(r: &mut Rig, name: &str) -> Entity {
+        let mut q = r.app.world_mut().query::<(Entity, &Name)>();
+        q.iter(r.app.world())
+            .find(|(_, n)| n.as_str() == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .0
+    }
+
+    /// Picks up a loose item by clicking it from above.
+    fn take(r: &mut Rig, origin: Entity, item: Entity) {
+        let at = r.global(item).translation;
+        let t = r.aim(origin, at + Vec3::new(-0.3, 1.0, 0.0), at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(item)), "{t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(item));
+    }
+
+    #[test]
+    fn the_pump_and_the_spares_are_loose_items_that_lie_on_their_broad_side() {
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        let [pump, tyre, plug] = ["Item_FootPump", "Item_Spare_Tire_Summer", "Item_Spare_SparkPlug"].map(|n| named(&mut r, n));
+        let w = r.app.world();
+        let item = |e| w.get::<PhysicalItem>(e).unwrap().clone();
+        assert_eq!((item(pump).kind, item(pump).weight_kg), (WorkshopKind::FootPump, 1.8));
+        assert!(w.get::<FootPumpProp>(pump).is_some());
+        let at = w.get::<Transform>(pump).unwrap();
+        assert!((at.translation.y - 0.085).abs() < 1e-3, "the pump stands at {}", at.translation);
+        assert!(at.rotation.abs_diff_eq(Quat::from_rotation_y(0.5), 1e-4));
+        for (e, label, thin_axis, half) in
+            [(tyre, "Summer Tyre", Vec3::X, 0.115), (plug, "Spare Spark Plug", Vec3::Z, 0.02)]
+        {
+            assert_eq!((item(e).kind, item(e).label.as_str()), (WorkshopKind::Spare, label));
+            assert!(w.get::<DetachablePart>(e).is_none(), "{label} is a vehicle part");
+            let at = w.get::<Transform>(e).unwrap();
+            assert!((at.rotation * thin_axis).y.abs() > 0.999, "{label} stands on edge");
+            let shelf = crate::bukhanka::shelf_items::SHELF_ITEMS.iter().find(|i| i.label == label).unwrap();
+            assert!((at.translation.y - shelf.rests_on.y - half - 0.005).abs() < 1e-3, "{label} at {}", at.translation);
+        }
+    }
+
+    #[test]
+    fn the_pump_from_the_glb_patches_and_inflates_a_tyre() {
+        let mut r = Rig::with_mechanicals();
+        let (hub, root) = (r.part("Part_Wheel_Rim_FL"), r.root);
+        r.app.world_mut().entity_mut(hub).insert(TireState {
+            punctured: true,
+            leak_rate_bar_s: 0.26,
+            pressure_bar: 0.3,
+            ..default()
+        });
+        let origin = add_workshop(&mut r);
+        let pump = named(&mut r, "Item_FootPump");
+        take(&mut r, origin, pump);
+        // Beside the lug nut in the middle of the test hub.
+        let face = HUB + Vec3::new(0.0, 0.14, 0.12);
+        let t = r.aim(root, face + SIDE, face);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(hub)), "{t:?}");
+        let tyre = |r: &Rig| {
+            let t = r.app.world().get::<TireState>(hub).unwrap();
+            (t.punctured, t.pressure_bar)
+        };
+        r.click();
+        assert!(!tyre(&r).0 && (tyre(&r).1 - 0.85).abs() < 1e-4, "{:?}", tyre(&r));
+        r.click();
+        assert!((tyre(&r).1 - 1.30).abs() < 1e-4, "{:?}", tyre(&r));
+        assert!(r.installed(hub) && r.hand() == Some(pump));
+    }
+
+    #[test]
+    fn a_spare_tyre_off_the_floor_does_not_go_on_a_hub() {
+        let mut r = Rig::with_mechanicals();
+        let (hub, spare_wheel, root) = (r.part("Part_Wheel_Rim_FL"), r.part("Part_Wheel_Spare"), r.root);
+        let origin = add_workshop(&mut r);
+        r.loosen(hub);
+        r.aim(root, HUB + SIDE + Vec3::Y * 0.3, HUB + Vec3::Y * 0.12);
+        r.click();
+        assert_eq!(r.hand(), Some(hub));
+        put_down(&mut r);
+        let tyre = named(&mut r, "Item_Spare_Tire_Summer");
+        take(&mut r, origin, tyre);
+        let t = r.aim(root, HUB + SIDE, HUB);
+        assert_ne!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand() == Some(tyre) && !r.installed(hub));
+        // Nor does it take the place of the van's own spare wheel.
+        r.aim(root, SPARE + ABOVE, SPARE);
+        r.click();
+        assert!(r.hand() == Some(tyre) && r.installed(spare_wheel));
+        put_down(&mut r);
+        let rot = r.app.world().get::<Transform>(tyre).unwrap().rotation;
+        assert!((rot * Vec3::X).y.abs() > 0.99, "put down on its edge");
+        assert!(r.app.world().get::<DetachablePart>(tyre).is_none());
+    }
+
+    #[test]
+    fn a_jack_sleeve_rises_half_as_far_as_its_piston() {
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        for (jack, suffix, lift) in [("Tool_BottleJack", "", 0.28), ("Tool_BottleJack_5T", "_5T", 0.38)] {
+            let body = named(&mut r, jack);
+            let stages = ["Piston", "Sleeve"].map(|s| named(&mut r, &format!("Part_Jack_{s}{suffix}")));
+            for h in [lift, 0.0] {
+                let mut state = r.app.world_mut().resource_mut::<JackState>();
+                state.jacks.iter_mut().find(|j| j.entity == body).unwrap().lift_height = h;
+                r.run(2);
+                let y = stages.map(|e| r.app.world().get::<Transform>(e).unwrap().translation.y);
+                assert!((y[0] - 0.11 - h).abs() < 1e-5 && (y[1] - 0.10 - h * 0.5).abs() < 1e-5, "{jack} {h}: {y:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fluid_surface_stands_as_high_as_its_container_is_full() {
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        for (container, full) in [("Tool_OilDrainPan", 9.0), ("Item_Canister_Coolant_5L", 5.0)] {
+            let body = named(&mut r, container);
+            let level = named(&mut r, &format!("Part_FluidLevel_{container}"));
+            for liters in [full, full * 0.5, 0.0] {
+                r.app.world_mut().get_mut::<FluidContainer>(body).unwrap().liters = liters;
+                r.run(2);
+                let vis = *r.app.world().get::<Visibility>(level).unwrap();
+                if liters == 0.0 {
+                    assert_eq!(vis, Visibility::Hidden, "empty {container}");
+                } else {
+                    let tf = r.app.world().get::<Transform>(level).unwrap();
+                    assert_eq!((vis, tf.scale), (Visibility::Inherited, Vec3::new(1.0, liters / full, 1.0)), "{container}");
+                    assert_eq!(tf.translation.y, 0.01, "the empty level stays where it was made");
+                }
+            }
+        }
     }
 }

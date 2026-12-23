@@ -15,6 +15,7 @@ use super::inventory::{
     HandsState, InteractKind, InteractionTarget, JackState, PhysicalItem, SimLayer, WorkshopKind,
 };
 use super::player::{FirstPersonPlayer, PlayerCamera};
+use super::shelf_items::RestPose;
 
 /// Metadata defining My-Summer-Car-style snap socket feedback for any detached part mount point.
 #[derive(Component, Debug, Clone)]
@@ -570,6 +571,7 @@ fn rebuild_ghost_mesh_children(
                 s.starts_with("Col_")
                     || s.starts_with("Socket_")
                     || s.starts_with("Bolt_")
+                    || s.starts_with("Part_FluidLevel_")
                     || s.starts_with("DoorHandle_")
                     || s.starts_with("AsmSocket_")
                     || s.starts_with("Lug_Nut_")
@@ -859,7 +861,7 @@ fn update_surface_place_preview(
     spatial_query: SpatialQuery,
     hands: Res<HandsState>,
     target: Res<InteractionTarget>,
-    items_q: Query<&PhysicalItem>,
+    items_q: Query<(&PhysicalItem, Option<&RestPose>)>,
     cam_q: Query<&GlobalTransform, With<PlayerCamera>>,
     player_q: Query<Entity, With<FirstPersonPlayer>>,
     assets: Res<SocketHighlightAssets>,
@@ -871,7 +873,7 @@ fn update_surface_place_preview(
         return;
     };
     let held = hands.main_hand.and_then(|e| items_q.get(e).ok().map(|p| (e, p)));
-    let Some((held_ent, item)) = held else {
+    let Some((held_ent, (item, rest))) = held else {
         src.entity = None;
         preview.active = false;
         *gvis = Visibility::Hidden;
@@ -909,14 +911,14 @@ fn update_surface_place_preview(
     let half_y = if item.kind == WorkshopKind::VehiclePart {
         part_socket_spec(&item.label).1.y.clamp(0.04, 0.5)
     } else {
-        0.08
+        rest.map_or(0.08, |r| r.half_height)
     };
     let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
     let yaw = (-fwd_flat.x).atan2(-fwd_flat.z);
     let pos = origin + *dir * hit.distance + Vec3::Y * (half_y + 0.03);
     preview.active = true;
     preview.world_pos = pos;
-    preview.world_rot = Quat::from_rotation_y(yaw);
+    preview.world_rot = Quat::from_rotation_y(yaw) * rest.map_or(Quat::IDENTITY, |r| r.rotation);
 
     if src.entity != Some(held_ent) {
         src.entity = Some(held_ent);

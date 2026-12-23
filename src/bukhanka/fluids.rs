@@ -50,6 +50,32 @@ pub struct FluidContainer {
     pub max_liters: f32,
 }
 
+/// `Part_FluidLevel_*` child of the drain pan or a jug: a flat surface whose node origin is on the
+/// inner floor and whose vertices are at the full level.
+#[derive(Component, Debug)]
+pub struct FluidLevelSurface;
+
+/// Sinks each fluid surface to the share of its container that is filled, and hides it when empty.
+pub(crate) fn update_fluid_levels(
+    containers: Query<&FluidContainer>,
+    mut levels: Query<(&ChildOf, &mut Transform, &mut Visibility), With<FluidLevelSurface>>,
+) {
+    for (parent, mut tf, mut vis) in &mut levels {
+        let Ok(c) = containers.get(parent.parent()) else {
+            continue;
+        };
+        let fill = (c.liters / c.max_liters).clamp(0.0, 1.0);
+        // `Inherited`, so that it goes out of sight with a packed container.
+        let want = if c.liters > 0.001 { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != want {
+            *vis = want;
+        }
+        if tf.scale.y != fill {
+            tf.scale.y = fill;
+        }
+    }
+}
+
 /// Interactive service points attached to the Bukhanka (oil drain plug, dipstick, radiator cap,
 /// left/right fuel tank fillers, cab fuel tank selector valve).
 #[derive(Component, Debug, Clone, Copy)]
@@ -246,6 +272,7 @@ impl Plugin for FluidSystemPlugin {
                     gate_service_points,
                     tick_fluid_leaks_and_streams,
                     simulate_droplets_and_puddles,
+                    update_fluid_levels,
                 ),
             );
     }

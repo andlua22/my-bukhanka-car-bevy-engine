@@ -14,6 +14,7 @@ pub mod climate;
 pub mod orders;
 pub mod player;
 pub mod player_character;
+pub mod shelf_items;
 pub mod socket_behaviour;
 pub mod surface;
 pub mod suspension_physics;

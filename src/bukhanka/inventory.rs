@@ -1,10 +1,11 @@
 use avian3d::prelude::*;
+use bevy::camera::primitives::Aabb;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::collections::VecDeque;
 
 use super::assets::{
-    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackPiston,
+    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackStage,
     ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
@@ -14,6 +15,8 @@ use super::fluids::{
     spawn_pour_stream,
 };
 use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
+use super::shelf_items::{RestPose, rest_pose, shelf_item};
+use super::tire_physics::FootPumpProp;
 
 /// Explicit Avian3D collision layers so dropped/held tools NEVER push or launch the player into the sky!
 #[derive(PhysicsLayer, Default, Clone, Copy, Debug)]
@@ -81,6 +84,8 @@ pub enum WorkshopKind {
     Rag,
     Backpack,
     FootPump,
+    /// A part or a set of chains off the shelf: carried, not fitted to anything.
+    Spare,
     VehiclePart,
 }
 
@@ -316,8 +321,10 @@ impl Plugin for PhysicalInventoryPlugin {
 }
 
 fn classify_workshop_item(name: &str) -> (WorkshopKind, f32, f32, ItemSizeClass, Option<FluidContainer>) {
-    let label = name;
-    match label {
+    if let Some(item) = shelf_item(name) {
+        return (item.kind, item.weight_kg, item.volume_l, item.size, None);
+    }
+    match name {
         "Tool_Toolbox_Metal" => (WorkshopKind::Toolbox, 5.2, 16.0, ItemSizeClass::Medium, None),
         "Tool_Wrench_10mm" => (WorkshopKind::Wrench(10), 0.14, 0.20, ItemSizeClass::Small, None),
         "Tool_Wrench_13mm" => (WorkshopKind::Wrench(13), 0.20, 0.28, ItemSizeClass::Small, None),
@@ -409,7 +416,8 @@ fn spawn_pose_for_item(name: &str) -> (Vec3, Quat) {
         "Tool_Hammer" => (Vec3::new(-1.76, wb_y + 0.02, -4.62), Quat::IDENTITY),
         "Item_Funnel" => (Vec3::new(-3.42, 0.92, -4.74), Quat::IDENTITY),
         "Item_Rag" => (Vec3::new(-2.06, 0.92, -4.72), Quat::IDENTITY),
-        "Item_Backpack_Canvas" => (Vec3::new(-1.38, 0.05, -4.22), Quat::from_rotation_y(0.35)),
+        // Clear of the workbench leg at x = -1.52, which used to throw the bag into the pit.
+        "Item_Backpack_Canvas" => (Vec3::new(-1.05, 0.23, -4.22), Quat::from_rotation_y(0.35)),
         "Tool_BottleJack" => (Vec3::new(-1.55, 0.03, 1.12), Quat::IDENTITY),
         "Tool_BottleJack_5T" => (Vec3::new(1.62, 0.03, -1.18), Quat::IDENTITY),
         "Tool_FloorJack_Trolley" => (Vec3::new(-1.95, 0.02, -1.85), Quat::from_rotation_y(0.65)),
@@ -668,8 +676,13 @@ fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
             Quat::from_euler(EulerRot::XYZ, 0.0, 0.15, 0.0),
         ),
         WorkshopKind::FootPump => (
-            Vec3::new(0.20, -0.28, -0.54),
+            // The origin is in the middle of the pump.
+            Vec3::new(0.20, -0.22, -0.54),
             Quat::from_euler(EulerRot::XYZ, 0.12, 0.25, 0.0),
+        ),
+        WorkshopKind::Spare => (
+            Vec3::new(0.18, -0.20, -0.50),
+            Quat::IDENTITY,
         ),
         WorkshopKind::VehiclePart => (
             Vec3::new(0.0, -0.30, -0.68),
@@ -678,10 +691,55 @@ fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
     }
 }
 
+fn held_pose(item: &PhysicalItem, rest: Option<&RestPose>) -> (Vec3, Quat) {
+    match item.kind {
+        WorkshopKind::VehiclePart => held_pose_for_part(&item.label),
+        // A spare keeps the way up it lay; a tyre or the chains are held low, out of the view.
+        WorkshopKind::Spare => {
+            let offset = if item.size == ItemSizeClass::Heavy {
+                Vec3::new(0.0, -0.46, -0.96)
+            } else {
+                held_pose_for(item.kind).0
+            };
+            (offset, rest.map_or(Quat::IDENTITY, |r| r.rotation))
+        }
+        kind => held_pose_for(kind),
+    }
+}
+
+/// Size of a loaded item's meshes in the axes of its node, without the `Col_*` proxy.
+fn mesh_size(
+    item: Entity,
+    children_q: &Query<&Children>,
+    nodes_q: &Query<(Option<&Name>, Option<&Transform>, Option<&Aabb>)>,
+) -> Option<Vec3> {
+    let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+    let mut stack = vec![(item, Transform::IDENTITY)];
+    while let Some((ent, rel)) = stack.pop() {
+        if let Ok((_, _, Some(aabb))) = nodes_q.get(ent) {
+            let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            for corner in 0..8 {
+                let side = |bit: u32| if corner >> bit & 1 == 0 { -1.0 } else { 1.0 };
+                let p = rel.transform_point(c + h * Vec3::new(side(0), side(1), side(2)));
+                (lo, hi) = (lo.min(p), hi.max(p));
+            }
+        }
+        for child in children_q.get(ent).into_iter().flat_map(|c| c.iter()) {
+            let (name, tf, _) = nodes_q.get(child).unwrap_or((None, None, None));
+            if !name.is_some_and(|n| n.as_str().starts_with("Col_")) {
+                stack.push((child, rel * tf.copied().unwrap_or_default()));
+            }
+        }
+    }
+    (lo.x <= hi.x).then(|| hi - lo)
+}
+
 fn place_workshop_props(
     mut commands: Commands,
     mut queue: ResMut<WorkshopSpawnQueue>,
     mut jack: ResMut<JackState>,
+    children_q: Query<&Children>,
+    nodes_q: Query<(Option<&Name>, Option<&Transform>, Option<&Aabb>)>,
 ) {
     if queue.entities.is_empty() {
         return;
@@ -689,17 +747,24 @@ fn place_workshop_props(
     let items: Vec<(String, Entity)> = queue.entities.drain(..).collect();
     for (name, ent) in items {
         let (kind, mass, vol, size, fluid_opt) = classify_workshop_item(&name);
-        let (pos, rot) = spawn_pose_for_item(&name);
-        let col_sz = collider_half_extents(size, kind);
-        let pretty = name
-            .trim_start_matches("Tool_")
-            .trim_start_matches("Item_")
-            .replace('_', " ");
+        let shelf = shelf_item(&name);
+        let (col_sz, transform) = if let Some(item) = shelf {
+            let (col_sz, rest) = rest_pose(item, mesh_size(ent, &children_q, &nodes_q));
+            commands.entity(ent).insert(rest);
+            (col_sz, item.spawn_transform(rest))
+        } else {
+            let (pos, rot) = spawn_pose_for_item(&name);
+            (collider_half_extents(size, kind), Transform::from_translation(pos).with_rotation(rot))
+        };
+        let pretty = shelf.map_or_else(
+            || name.trim_start_matches("Tool_").trim_start_matches("Item_").replace('_', " "),
+            |item| item.label.to_owned(),
+        );
 
         // Unparent from GLB scene root so each item is an independent world-space RigidBody!
         commands.entity(ent).remove::<ChildOf>().insert((
             Name::new(name.clone()),
-            Transform::from_translation(pos).with_rotation(rot),
+            transform,
             PhysicalItem {
                 label: pretty,
                 kind,
@@ -725,6 +790,9 @@ fn place_workshop_props(
         }
         if kind == WorkshopKind::OilDrainPan {
             commands.entity(ent).insert(OilDrainPanMarker);
+        }
+        if kind == WorkshopKind::FootPump {
+            commands.entity(ent).insert(FootPumpProp);
         }
         if let Some(jk) = kind.jack_kind() {
             jack.register(ent, jk);
@@ -769,7 +837,7 @@ fn sync_held_item_transform(
     time: Res<Time>,
     mut hands: ResMut<HandsState>,
     cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
-    items_q: Query<&PhysicalItem>,
+    items_q: Query<(&PhysicalItem, Option<&RestPose>)>,
     mut tf_q: Query<(
         &mut Transform,
         Option<&mut Position>,
@@ -792,7 +860,7 @@ fn sync_held_item_transform(
     let Ok(cam_gtf) = cam_q.single() else {
         return;
     };
-    let Ok(item) = items_q.get(held_ent) else {
+    let Ok((item, rest)) = items_q.get(held_ent) else {
         hands.main_hand = None;
         return;
     };
@@ -802,11 +870,7 @@ fn sync_held_item_transform(
     let sway_x = (t * 2.2).sin() * 0.005 * heavy_mul;
     let sway_y = (t * 4.4).cos() * 0.004 * heavy_mul;
 
-    let (base_offset, base_rot) = if item.kind == WorkshopKind::VehiclePart {
-        held_pose_for_part(&item.label)
-    } else {
-        held_pose_for(item.kind)
-    };
+    let (base_offset, base_rot) = held_pose(item, rest);
     let target_offset = base_offset + Vec3::new(sway_x, sway_y, 0.0);
 
     // Wrench turning / screwdriver / rag wiping / fluid pouring animation!
@@ -847,8 +911,8 @@ fn animate_hinges_and_jack(
     time: Res<Time>,
     jack: Res<JackState>,
     mut hinges: Query<(&mut HingePart, &mut Transform)>,
-    mut pistons: Query<(&JackPiston, &ChildOf, &mut Transform), Without<HingePart>>,
-    mut arms: Query<(&JackArmPivot, &ChildOf, &mut Transform), (Without<HingePart>, Without<JackPiston>)>,
+    mut stages: Query<(&JackStage, &ChildOf, &mut Transform), Without<HingePart>>,
+    mut arms: Query<(&JackArmPivot, &ChildOf, &mut Transform), (Without<HingePart>, Without<JackStage>)>,
 ) {
     let dt = time.delta_secs();
     for (mut h, mut tf) in &mut hinges {
@@ -867,14 +931,14 @@ fn animate_hinges_and_jack(
         }
     }
 
-    for (p, parent, mut tf) in &mut pistons {
+    for (p, parent, mut tf) in &mut stages {
         let lift = jack
             .jacks
             .iter()
             .find(|j| j.entity == parent.parent())
             .map(|j| j.lift_height)
             .unwrap_or_else(|| jack.lift_for_kind(p.jack_kind));
-        tf.translation.y = p.base_y + lift * 0.72;
+        tf.translation.y = p.base_y + lift * p.travel;
     }
 
     for (a, parent, mut tf) in &mut arms {
@@ -2081,6 +2145,7 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
+    rest_q: Query<&RestPose>,
 ) {
     if !capture.captured || engine.driving_mode {
         return;
@@ -2149,7 +2214,8 @@ fn handle_drop_pack_backpack_keys(
             } else {
                 fwd_flat * 0.25
             };
-            (p, Quat::from_rotation_y(yaw), v)
+            let rest = rest_q.get(held_ent).map_or(Quat::IDENTITY, |r| r.rotation);
+            (p, Quat::from_rotation_y(yaw) * rest, v)
         };
 
         if let Ok((item, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(held_ent) {

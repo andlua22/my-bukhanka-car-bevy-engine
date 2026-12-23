@@ -195,7 +195,7 @@ pub struct PunctureHazard {
     pub triggered_cooldown: f32,
 }
 
-/// Marker on the physical foot pump prop inside the garage (`Item_FootPump`) used to patch & pump flat tires!
+/// Marker on the foot pump in the garage (`Item_FootPump`), used to patch and pump flat tires.
 #[derive(Component)]
 pub struct FootPumpProp;
 
@@ -214,7 +214,7 @@ pub struct TirePhysicsPlugin;
 impl Plugin for TirePhysicsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VehicleTiresState>()
-            .add_systems(Startup, spawn_road_hazards_and_pump)
+            .add_systems(Startup, spawn_road_hazards)
             .add_systems(Update, attach_tire_components)
             .add_systems(
                 FixedUpdate,
@@ -228,7 +228,7 @@ impl Plugin for TirePhysicsPlugin {
     }
 }
 
-fn spawn_road_hazards_and_pump(
+fn spawn_road_hazards(
     mut commands: Commands,
     tires: Res<VehicleTiresState>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -266,58 +266,6 @@ fn spawn_road_hazards_and_pump(
         ));
     }
 
-    // Physical Soviet foot air pump inside garage beside the tool workbench.
-    let pump_base = meshes.add(Cuboid::new(0.14, 0.035, 0.28));
-    let pump_pedal = meshes.add(Cuboid::new(0.10, 0.025, 0.24));
-    let pump_cyl = meshes.add(Cylinder::new(0.032, 0.18));
-    let pump_mat = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.18, 0.28, 0.18),
-        metallic: 0.45,
-        perceptual_roughness: 0.52,
-        ..default()
-    });
-    let chrome_mat = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.72, 0.73, 0.75),
-        metallic: 0.90,
-        perceptual_roughness: 0.28,
-        ..default()
-    });
-    commands
-        .spawn((
-            Name::new("Item_FootPump"),
-            FootPumpProp,
-            super::inventory::PhysicalItem {
-                label: "Foot Tire Pump (with Patch Kit)".to_owned(),
-                kind: super::inventory::WorkshopKind::FootPump,
-                weight_kg: 1.8,
-                volume_l: 2.2,
-                size: super::inventory::ItemSizeClass::Medium,
-                stowed_in: None,
-                hung_on: None,
-            },
-            Mesh3d(pump_base),
-            MeshMaterial3d(pump_mat.clone()),
-            Transform::from_xyz(-3.55, 0.04, -3.55).with_rotation(Quat::from_rotation_y(0.5)),
-            RigidBody::Dynamic,
-            Collider::cuboid(0.14, 0.10, 0.28),
-            CollisionLayers::new(
-                super::inventory::SimLayer::Item,
-                [super::inventory::SimLayer::World, super::inventory::SimLayer::Item],
-            ),
-        ))
-        .with_children(|c| {
-            c.spawn((
-                Mesh3d(pump_cyl),
-                MeshMaterial3d(chrome_mat),
-                Transform::from_xyz(0.0, 0.055, -0.02)
-                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-            ));
-            c.spawn((
-                Mesh3d(pump_pedal),
-                MeshMaterial3d(pump_mat),
-                Transform::from_xyz(0.0, 0.085, 0.02).with_rotation(Quat::from_rotation_x(0.28)),
-            ));
-        });
 }
 
 fn attach_tire_components(

@@ -12,6 +12,16 @@ use bevy::world_serialization::WorldInstanceReady;
 use bevy_atmos::AtmosSun;
 use bevy_atmos::wet::{Wet, WetMaterial};
 
+/// `Garage_PartsShelf` boards and their posts on the right wall. `shelf_items` lays the spares on them.
+pub const SHELF_SIZE: Vec3 = Vec3::new(0.68, 0.04, 3.8);
+pub const SHELF_CENTRE_XZ: Vec2 = Vec2::new(4.42, -1.0);
+pub const SHELF_HEIGHTS: [f32; 4] = [0.45, 1.05, 1.65, 2.25];
+pub const SHELF_POST_SIZE: Vec3 = Vec3::new(0.05, 2.40, 0.05);
+pub const SHELF_POST_X: [f32; 2] = [4.10, 4.74];
+pub const SHELF_POST_Z: [f32; 3] = [-2.85, -1.0, 0.85];
+/// Inner face of `Garage_Wall_Right`.
+pub const RIGHT_WALL_FACE_X: f32 = 4.85;
+
 /// Garage shop overhead light state toggled by wall switch or Pause menu.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct GarageLightsState {
@@ -914,23 +924,23 @@ fn setup_garage_and_yard(
     ));
 
     // 10. Steel parts shelves on right wall.
-    for sy in [0.45_f32, 1.05, 1.65, 2.25] {
+    for sy in SHELF_HEIGHTS {
         commands.spawn((
             Name::new("Garage_PartsShelf"),
-            Mesh3d(meshes.add(Cuboid::new(0.68, 0.04, 3.8))),
+            Mesh3d(meshes.add(Cuboid::from_size(SHELF_SIZE))),
             MeshMaterial3d(steel_dark_mat.clone()),
             RigidBody::Static,
-            Collider::cuboid(0.68, 0.04, 3.8),
-            Transform::from_xyz(4.42, sy, -1.0),
+            Collider::cuboid(SHELF_SIZE.x, SHELF_SIZE.y, SHELF_SIZE.z),
+            Transform::from_xyz(SHELF_CENTRE_XZ.x, sy, SHELF_CENTRE_XZ.y),
         ));
     }
-    for sz in [-2.85_f32, -1.0, 0.85] {
-        for sx in [4.10_f32, 4.74] {
+    for sz in SHELF_POST_Z {
+        for sx in SHELF_POST_X {
             commands.spawn((
                 Name::new("Garage_ShelfPost"),
-                Mesh3d(meshes.add(Cuboid::new(0.05, 2.40, 0.05))),
+                Mesh3d(meshes.add(Cuboid::from_size(SHELF_POST_SIZE))),
                 MeshMaterial3d(steel_dark_mat.clone()),
-                Transform::from_xyz(sx, 1.20, sz),
+                Transform::from_xyz(sx, SHELF_POST_SIZE.y * 0.5, sz),
             ));
         }
     }
