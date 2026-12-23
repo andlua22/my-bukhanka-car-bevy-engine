@@ -1609,7 +1609,7 @@ fn handle_mechanic_interactions(
         return;
     }
 
-    // Allow clicking CabControls, Hinges & FuelValve while seated in the driver seat!
+    // Allow clicking CabControls and Hinges while seated in the driver seat!
     if engine.driving_mode {
         hands.pour_tilt = (hands.pour_tilt - dt * 5.0).max(0.0);
         fluids.pouring_active = false;
@@ -2553,10 +2553,6 @@ fn handle_mechanic_interactions(
                 hands.main_hand = Some(stick);
                 hands.push_sfx(MechanicSfx::MetalDrop);
                 hands.notify(format!("Drew the dipstick: {}", super::fluids::dipstick_reading(fluids.oil_liters)));
-            } else if target.title.contains("Valve") {
-                fluids.fuel_valve = fluids.fuel_valve.next();
-                hands.push_sfx(MechanicSfx::SwitchClick);
-                hands.notify(format!("Fuel tank selector -> {}", fluids.fuel_valve.label()));
             } else if let Ok((_, point, at, _)) = mq.points_q.get(t_ent)
                 && point.kind.takes().is_some()
             {

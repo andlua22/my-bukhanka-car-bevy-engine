@@ -1169,7 +1169,6 @@ fn update_interaction_raycast(
                 ServicePointKind::RadiatorCap => ("Radiator Cap".to_owned(), format!("Coolant {:.1}/{:.1} L | Pour Coolant here", fluids.coolant_liters, fluids.coolant_max_liters)),
                 ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
                 ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
-                ServicePointKind::FuelSelectorValve => ("Fuel Tank Selector Valve".to_owned(), format!("Active: {} | E: Switch L / R / OFF", fluids.fuel_valve.label())),
                 ServicePointKind::WasteDrum => ("Waste Drum".to_owned(), "Hold LMB/R with the drain pan to empty it".to_owned()),
             };
             *target = InteractionTarget {

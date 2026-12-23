@@ -3,11 +3,13 @@
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, VehicleModule};
+use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, VehicleModule};
 use my_golf_4_car::bukhanka::engine_heat::{
     Cooling, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, heat_torque_factor, oil_pressure_bar, seized,
 };
+use avian3d::prelude::ColliderDisabled;
 use my_golf_4_car::bukhanka::fluids::{
+    FluidServicePoint, ServicePointKind,
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
     DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps, pour_amount, ray_miss,
 };
@@ -335,4 +337,50 @@ fn the_line_of_sight_misses_a_neck_by_its_distance_from_it() {
     assert!((ray_miss(eye, ahead, Vec3::new(0.08, 0.0, -1.0), 2.2).unwrap() - 0.08).abs() < 1e-6);
     assert_eq!(ray_miss(eye, ahead, Vec3::new(0.0, 0.0, 1.0), 2.2), None);
     assert_eq!(ray_miss(eye, ahead, Vec3::new(0.0, 0.0, -3.0), 2.2), None);
+}
+
+#[test]
+fn the_oil_filler_and_dipstick_wait_for_the_doghouse_to_be_open() {
+    let mut app = yard();
+    let part = |name: &str| DetachablePart {
+        name: name.to_owned(),
+        module: VehicleModule::BodyBukhanka,
+        installed: true,
+        required_bolts: Vec::new(),
+        mass_kg: 1.0,
+        mount_parent: None,
+        mount_local_tf: Transform::IDENTITY,
+    };
+    let cover = app
+        .world_mut()
+        .spawn((
+            part("Part_Body_EngineDoghouse"),
+            HingePart {
+                kind: HingeKind::EngineDoghouse,
+                axis: Vec3::Z,
+                closed_rotation: Quat::IDENTITY,
+                open_angle_rad: 1.5,
+                progress: 0.0,
+                is_open: false,
+            },
+        ))
+        .id();
+    let tank = app.world_mut().spawn(part("Part_Fuel_Tank_Right")).id();
+    let mut registry = app.world_mut().resource_mut::<BukhankaRegistry>();
+    registry.parts_by_name.insert("Part_Body_EngineDoghouse".to_owned(), cover);
+    registry.parts_by_name.insert("Part_Fuel_Tank_Right".to_owned(), tank);
+    use ServicePointKind::{FuelFillerRight, OilDipstick, OilFiller, RadiatorCap};
+    let points = [OilFiller, OilDipstick, RadiatorCap, FuelFillerRight]
+        .map(|kind| app.world_mut().spawn(FluidServicePoint { kind }).id());
+    let shut = |app: &mut App| {
+        run(app, 0.1);
+        points.map(|p| app.world().get::<ColliderDisabled>(p).is_some())
+    };
+    assert_eq!(shut(&mut app), [true, true, false, false]);
+    app.world_mut().get_mut::<HingePart>(cover).unwrap().is_open = true;
+    assert_eq!(shut(&mut app), [false; 4]);
+    app.world_mut().get_mut::<HingePart>(cover).unwrap().is_open = false;
+    app.world_mut().get_mut::<DetachablePart>(cover).unwrap().installed = false;
+    app.world_mut().get_mut::<DetachablePart>(tank).unwrap().installed = false;
+    assert_eq!(shut(&mut app), [false, false, false, true]);
 }

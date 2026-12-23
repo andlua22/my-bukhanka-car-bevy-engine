@@ -6,7 +6,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use super::engine_heat::BLOWN_GASKET_LPS;
 use super::gearbox_sim::PartCondition;
-use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart};
+use super::assets::{HingePart, BoltSocket, BukhankaRegistry, DetachablePart};
 use super::environment::terrain_height_at;
 
 /// Unified real-time liquid types for the UAZ-452 simulator.
@@ -171,7 +171,7 @@ fn wet_the_dipstick(
 }
 
 /// Interactive service points attached to the Bukhanka (dipstick, radiator cap,
-/// left/right fuel tank fillers, cab fuel tank selector valve).
+/// left/right fuel tank fillers).
 #[derive(Component, Debug, Clone, Copy)]
 pub struct FluidServicePoint {
     pub kind: ServicePointKind,
@@ -184,7 +184,6 @@ pub enum ServicePointKind {
     RadiatorCap,
     FuelFillerLeft,
     FuelFillerRight,
-    FuelSelectorValve,
     WasteDrum,
 }
 
@@ -615,40 +614,23 @@ pub(crate) fn spawn_vehicle_service_points(
         perceptual_roughness: 0.55,
         ..default()
     });
-    let red_valve = mats.add(StandardMaterial {
-        base_color: Color::srgb(0.65, 0.14, 0.12),
-        perceptual_roughness: 0.45,
-        ..default()
-    });
 
-    // Positions relative to BukhankaRoot (front = +Z, up = +Y, LEFT = -X, RIGHT = +X — same as `wheels.rs`).
-    let points: &[(ServicePointKind, &str, Vec3, f32)] = &[
-        (ServicePointKind::OilFiller, "Oil Filler Cap", Vec3::new(0.02, 1.38, 1.05), 0.11),
-        (ServicePointKind::OilDipstick, "Oil Dipstick", Vec3::new(-0.24, 1.06, 0.88), 0.12),
-        (ServicePointKind::RadiatorCap, "Radiator Cap", Vec3::new(0.0, 1.24, 1.72), 0.13),
-        (ServicePointKind::FuelFillerLeft, "Left Fuel Tank Neck", super::body_layout::FUEL_FILLER_LEFT, 0.15),
-        (ServicePointKind::FuelFillerRight, "Right Fuel Tank Neck", super::body_layout::FUEL_FILLER_RIGHT, 0.15),
-        (ServicePointKind::FuelSelectorValve, "Fuel Tank Valve (L/R/OFF)", Vec3::new(0.38, 0.88, 0.88), 0.13),
+    // Each on its anchor; the places are for a van exported without one (front = +Z, up = +Y).
+    // A filler is as wide as the widest aim that still finds it with the funnel in.
+    let points = [
+        (ServicePointKind::OilFiller, "Oil Filler Cap", "Anchor_OilFiller", Vec3::new(0.0, 1.226, 1.265)),
+        (ServicePointKind::OilDipstick, "Oil Dipstick", "Anchor_Dipstick", Vec3::new(-0.24, 1.06, 0.88)),
+        (ServicePointKind::RadiatorCap, "Radiator Cap", "Anchor_RadiatorCap", Vec3::new(0.125, 1.185, 1.81)),
+        (ServicePointKind::FuelFillerLeft, "Left Fuel Tank Neck", "Anchor_FuelFiller_L", super::body_layout::FUEL_FILLER_LEFT),
+        (ServicePointKind::FuelFillerRight, "Right Fuel Tank Neck", "Anchor_FuelFiller_R", super::body_layout::FUEL_FILLER_RIGHT),
     ];
 
-    for &(kind, label, mut pos, mut rad) in points {
-        let mut vis_mesh = match kind {
-            ServicePointKind::OilDipstick => Some((meshes.add(Cylinder::new(0.015, 0.14)), yellow.clone())),
-            ServicePointKind::FuelSelectorValve => Some((meshes.add(Cuboid::new(0.07, 0.03, 0.12)), red_valve.clone())),
-            _ => None,
-        };
+    for (kind, label, anchor, fallback) in points {
+        let pos = registry.anchor_or(anchor, fallback);
         // The exported dipstick has its own mesh: its point sits on it, unseen and no wider than
         // the part.
-        let anchored = match kind {
-            ServicePointKind::OilDipstick => Some(("Anchor_Dipstick", 0.06)),
-            _ => None,
-        };
-        if let Some((anchor, size)) = anchored {
-            pos = registry.anchor_or(anchor, pos);
-            if registry.anchors_by_name.contains_key(anchor) {
-                (rad, vis_mesh) = (size, None);
-            }
-        }
+        let stick = kind == ServicePointKind::OilDipstick;
+        let exported = stick && registry.anchors_by_name.contains_key(anchor);
         let mut ec = commands.spawn((
             Name::new(label),
             FluidServicePoint { kind },
@@ -658,32 +640,38 @@ pub(crate) fn spawn_vehicle_service_points(
                 super::inventory::SimLayer::Vehicle,
                 [super::inventory::SimLayer::Player],
             ),
-            Collider::sphere(rad),
+            Collider::sphere(if exported { 0.06 } else { FUNNEL_CATCH_M + 0.01 }),
             Transform::from_translation(pos),
         ));
-        if let Some((mh, math)) = vis_mesh {
-            ec.insert((Mesh3d(mh), MeshMaterial3d(math)));
+        if stick && !exported {
+            ec.insert((Mesh3d(meshes.add(Cylinder::new(0.015, 0.14))), MeshMaterial3d(yellow.clone())));
         }
         let ent = ec.id();
         commands.entity(root).add_child(ent);
     }
 }
 
-/// A service point of a part takes no ray once the part is off the van.
+/// A service point of a part takes no ray once the part is off the van, nor do those under the
+/// doghouse while its cover is on.
 pub(crate) fn gate_service_points(
     mut commands: Commands,
     registry: Res<BukhankaRegistry>,
-    parts_q: Query<&DetachablePart>,
+    parts_q: Query<(&DetachablePart, Option<&HingePart>)>,
     points_q: Query<(Entity, &FluidServicePoint, Has<ColliderDisabled>)>,
 ) {
+    let part = |name: &str| registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok());
+    let covered = part("Part_Body_EngineDoghouse")
+        .is_some_and(|(p, hinge)| p.installed && hinge.is_none_or(|h| !h.is_open));
     for (ent, point, disabled) in &points_q {
-        let name = match point.kind {
-            ServicePointKind::OilDipstick => "Part_UMZ417_Dipstick",
-            ServicePointKind::OilFiller => "Part_UMZ417_ValveCover",
-            ServicePointKind::RadiatorCap => "Part_UMZ417_Radiator",
-            _ => continue,
+        let (name, under_cover) = match point.kind {
+            ServicePointKind::OilDipstick => ("Part_UMZ417_Dipstick", true),
+            ServicePointKind::OilFiller => ("Part_UMZ417_ValveCover", true),
+            ServicePointKind::RadiatorCap => ("Part_UMZ417_Radiator", false),
+            ServicePointKind::FuelFillerLeft => ("Part_Fuel_Tank_Left", false),
+            ServicePointKind::FuelFillerRight => ("Part_Fuel_Tank_Right", false),
+            ServicePointKind::WasteDrum => continue,
         };
-        let shut = registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok()).is_some_and(|p| !p.installed);
+        let shut = part(name).is_some_and(|(p, _)| !p.installed) || (under_cover && covered);
         if shut != disabled {
             if shut {
                 commands.entity(ent).insert(ColliderDisabled);
