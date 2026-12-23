@@ -27,6 +27,7 @@ pub mod socket_behaviour;
 pub mod surface;
 pub mod suspension_physics;
 pub mod tire_physics;
+pub mod tyre_audio;
 pub mod ui;
 pub mod vehicle_mass;
 pub mod wheels;
@@ -73,6 +74,7 @@ impl Plugin for BukhankaGamePlugin {
                 flexible_wiring::FlexibleWiringPlugin,
                 effects::EffectsPlugin,
                 impact_audio::ImpactAudioPlugin,
+                tyre_audio::TyreAudioPlugin,
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,

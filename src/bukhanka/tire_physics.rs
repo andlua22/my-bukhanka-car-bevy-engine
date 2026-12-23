@@ -180,7 +180,6 @@ pub struct VehicleTiresState {
     pub flat_thump_intensity: f32,
     pub hazard_positions: Vec<Vec2>,
     pub thump_phase_prev: f32,
-    pub hiss_cooldown: f32,
 }
 
 impl Default for VehicleTiresState {
@@ -210,7 +209,6 @@ impl Default for VehicleTiresState {
                 Vec2::new(-11.8, 30.5),
             ],
             thump_phase_prev: 0.0,
-            hiss_cooldown: 0.0,
         }
     }
 }
@@ -474,13 +472,6 @@ fn step_tire_hazards_and_wear(
     }
 
     state.any_hissing = any_hiss;
-    if any_hiss {
-        state.hiss_cooldown -= dt;
-        if state.hiss_cooldown <= 0.0 {
-            state.hiss_cooldown = 1.35;
-            hands.push_sfx(MechanicSfx::TireHiss);
-        }
-    }
 
     // Aggregate steering pull, shake, rolling resistance, and grip for `engine_sim.rs`.
     let flat_fl = 1.0 - (state.tires[0].pressure_bar / 2.2).clamp(0.0, 1.0);
