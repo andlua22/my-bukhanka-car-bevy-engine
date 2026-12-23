@@ -1,6 +1,17 @@
+use bevy::light::VolumetricFog;
 use bevy::prelude::*;
 use bevy_atmos::weather::Weather;
-use bevy_atmos::{AtmosPlugin, LookSet, knobs};
+use bevy_atmos::{AtmosCamera, AtmosPlugin, LookSet, knobs};
+
+/// The player camera's volumetric settings.
+pub fn camera_volumetrics() -> VolumetricFog {
+    VolumetricFog {
+        ambient_color: Color::srgb(0.76, 0.82, 0.90),
+        ambient_intensity: 0.05,
+        jitter: 0.5,
+        step_count: 28,
+    }
+}
 
 /// Dynamic weather presets driven through `bevy_atmos`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +101,7 @@ impl Plugin for AtmosWeatherPlugin {
                 (
                     sync_controls_to_atmos.before(LookSet),
                     release_clock.after(LookSet),
+                    apply_fog_toggle.after(LookSet),
                     sync_rain_gloss_on_bukhanka,
                     apply_graphics_toggles,
                 ),
@@ -228,6 +240,27 @@ fn release_clock(mut ctrl: ResMut<AtmosControlState>, tod: Res<bevy_atmos::time:
     ctrl.hour_held = false;
 }
 
+/// A `fog.distance` of 0 only tells atmos to leave the fog alone, so switching the fog off has to
+/// take `DistanceFog` off the camera. When the sun shafts come back atmos puts its own volumetric
+/// settings on the camera, without the ambient light and jitter the game chose.
+fn apply_fog_toggle(
+    mut commands: Commands,
+    ctrl: Res<AtmosControlState>,
+    mut cameras: Query<(Entity, Has<DistanceFog>, Option<&mut VolumetricFog>), With<AtmosCamera>>,
+) {
+    for (camera, has_fog, volumetric) in &mut cameras {
+        if !ctrl.fog_enabled && has_fog {
+            commands.entity(camera).remove::<DistanceFog>();
+        }
+        let ours = camera_volumetrics();
+        if let Some(mut fog) = volumetric
+            && fog.jitter != ours.jitter
+        {
+            *fog = VolumetricFog { step_count: fog.step_count, ..ours };
+        }
+    }
+}
+
 fn sync_rain_gloss_on_bukhanka(
     weather: Res<Weather>,
     mut last_w: Local<f32>,
@@ -295,6 +328,18 @@ mod tests {
         app.update();
         assert!(knobs::is_set("time.hour"), "a stopped clock keeps its hour");
         knobs::set("time.hour", None);
+    }
+
+    #[test]
+    fn fog_off_takes_the_fog_off_the_camera() {
+        let mut app = App::new();
+        app.init_resource::<AtmosControlState>().add_systems(Update, apply_fog_toggle);
+        let camera = app.world_mut().spawn((AtmosCamera, DistanceFog::default())).id();
+        app.update();
+        assert!(app.world().get::<DistanceFog>(camera).is_some());
+        app.world_mut().resource_mut::<AtmosControlState>().fog_enabled = false;
+        app.update();
+        assert!(app.world().get::<DistanceFog>(camera).is_none());
     }
 
     #[test]

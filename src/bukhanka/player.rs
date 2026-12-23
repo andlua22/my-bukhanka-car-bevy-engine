@@ -4,7 +4,6 @@ use bevy::camera::Hdr;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::AccumulatedMouseMotion;
-use bevy::light::VolumetricFog;
 use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceTransmission};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -168,12 +167,7 @@ fn spawn_first_person_player(
                 ScreenSpaceTransmission::default(),
                 ScreenSpaceAmbientOcclusion::default(),
                 TemporalAntiAliasing::default(),
-                VolumetricFog {
-                    ambient_color: Color::srgb(0.76, 0.82, 0.90),
-                    ambient_intensity: 0.05,
-                    jitter: 0.5,
-                    step_count: 28,
-                },
+                super::atmos_weather::camera_volumetrics(),
                 Bloom {
                     intensity: 0.14,
                     ..Bloom::NATURAL
