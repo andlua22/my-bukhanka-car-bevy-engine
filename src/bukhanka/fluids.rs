@@ -26,11 +26,6 @@ impl FluidKind {
         }
     }
 
-    /// Its place in a per-fluid array.
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
     pub fn color(self) -> Color {
         match self {
             Self::MotorOil => Color::srgba(0.06, 0.045, 0.022, 0.96),
@@ -236,8 +231,9 @@ pub struct VehicleFluids {
     pub fuel_valve: FuelTankSelect,
     pub fuel_leak_rate_lps: f32,
 
-    /// Litres that have left a leak and are not yet in a falling drop, by `FluidKind::index`.
-    pub dripping: [f32; 3],
+    /// Litres that have left a leak and are not yet in a falling drop: oil, coolant, then the left
+    /// and the right tank's fuel.
+    pub dripping: [f32; 4],
     /// Coolant that has boiled away as steam.
     pub boiled_off_l: f32,
 
@@ -266,7 +262,7 @@ impl Default for VehicleFluids {
             fuel_valve: FuelTankSelect::Left,
             fuel_leak_rate_lps: 0.0,
 
-            dripping: [0.0; 3],
+            dripping: [0.0; 4],
             boiled_off_l: 0.0,
 
             funnel_mounted_on: None,
@@ -702,15 +698,17 @@ pub fn drain_flow_lps(level: f32) -> f32 {
     0.14 * level.clamp(0.0, 1.0).sqrt()
 }
 
-/// Litres per second lost as `(oil, coolant, gasoline)` through slack fasteners, the drain hole and
-/// the openings of parts that are off the van. `oil_level` is the share of a full sump; `off` is true
-/// for a part that was removed.
+/// Litres per second lost as `[oil, coolant, left tank, right tank]` through slack fasteners, the
+/// drain hole and the openings of parts that are off the van. `oil_level` is the share of a full
+/// sump; what the fuel pump spills comes from the `drawn` tank; `off` is true for a part that was
+/// removed.
 fn leak_rates<'a>(
     oil_level: f32,
+    drawn: FuelTankSelect,
     bolts: impl IntoIterator<Item = &'a BoltSocket>,
     off: impl Fn(&str) -> bool,
-) -> (f32, f32, f32) {
-    let (mut oil, mut coolant, mut fuel) = (0u32, 0u32, 0u32);
+) -> [f32; 4] {
+    let (mut oil, mut coolant, mut pump, mut left, mut right) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut drain = off("Part_UMZ417_DrainPlug");
     for b in bolts {
         if b.tightness >= 0.65 {
@@ -720,23 +718,33 @@ fn leak_rates<'a>(
             drain = true;
         } else if b.name.contains("OilPan") || b.name.contains("OilFilter") {
             oil += 1;
-        } else if b.is_hose_clamp || b.name.contains("Radiator") {
+        } else if b.is_hose_clamp || b.name.contains("_Rad_") {
             coolant += 1;
-        } else if b.name.contains("Fuel") {
-            fuel += 1;
+        } else if b.name.contains("FuelPump") {
+            pump += 1;
+        } else if b.name.contains("TankStrap_L") {
+            left += 1;
+        } else if b.name.contains("TankStrap_R") {
+            right += 1;
         }
     }
     let open_hoses = ["Part_UMZ417_RadiatorHose_Upper", "Part_UMZ417_RadiatorHose_Lower"]
         .into_iter()
         .filter(|n| off(n))
         .count();
-    let oil_lps = if drain { drain_flow_lps(oil_level) } else { 0.0 }
+    let lost_with = |part: &str, lps: f32| if off(part) { lps } else { 0.0 };
+    let oil = if drain { drain_flow_lps(oil_level) } else { 0.0 }
         + oil as f32 * 0.008
-        + if off("Part_UMZ417_OilFilterHousing") { 0.09 } else { 0.0 };
-    let coolant_lps = coolant as f32 * 0.015
-        + if off("Part_UMZ417_Radiator") { 0.18 } else { 0.0 }
-        + open_hoses as f32 * 0.12;
-    (oil_lps, coolant_lps, fuel as f32 * 0.009)
+        + lost_with("Part_UMZ417_OilFilter_Cartridge", 0.06)
+        + lost_with("Part_UMZ417_OilFilterHousing", 0.09)
+        // With no pan there is nothing to hold it at all.
+        + lost_with("Part_UMZ417_OilPan", 0.6);
+    let coolant = coolant as f32 * 0.015 + lost_with("Part_UMZ417_Radiator", 0.18) + open_hoses as f32 * 0.12;
+    let pumped = pump as f32 * 0.009 + lost_with("Part_UMZ417_FuelPump_Mech", 0.03);
+    let tank = |straps: u32, side: FuelTankSelect| {
+        straps as f32 * 0.009 + if drawn == side { pumped } else { 0.0 }
+    };
+    [oil, coolant, tank(left, FuelTankSelect::Left), tank(right, FuelTankSelect::Right)]
 }
 
 pub fn spawn_fluid_droplet(
@@ -787,8 +795,10 @@ fn tick_fluid_leaks_and_streams(
             .and_then(|e| parts_q.get(*e).ok())
             .is_some_and(|p| !p.installed)
     };
+    let [oil_lps, coolant_lps, left_lps, right_lps] =
+        leak_rates(fluids.oil_liters / fluids.oil_max_liters, fluids.fuel_valve, &bolts_q, off);
     (fluids.oil_leak_rate_lps, fluids.coolant_leak_rate_lps, fluids.fuel_leak_rate_lps) =
-        leak_rates(fluids.oil_liters / fluids.oil_max_liters, &bolts_q, off);
+        (oil_lps, coolant_lps, left_lps + right_lps);
     let part_of = |name: &str| registry.parts_by_name.get(name).copied();
     if part_of("Part_UMZ417_HeadGasket").and_then(|e| cond_q.get(e).ok()).is_some_and(|c| c.condition <= 0.0) {
         fluids.coolant_leak_rate_lps += BLOWN_GASKET_LPS;
@@ -824,23 +834,27 @@ fn tick_fluid_leaks_and_streams(
         oil_liters,
         coolant_liters,
         fuel_left_liters,
-        oil_leak_rate_lps,
+        fuel_right_liters,
         coolant_leak_rate_lps,
-        fuel_leak_rate_lps,
         dripping,
         ..
     } = &mut *fluids;
-    dripping[FluidKind::MotorOil.index()] += lose(oil_liters, *oil_leak_rate_lps);
-    dripping[FluidKind::Coolant.index()] += lose(coolant_liters, *coolant_leak_rate_lps);
-    dripping[FluidKind::Gasoline.index()] += lose(fuel_left_liters, *fuel_leak_rate_lps);
+    dripping[0] += lose(oil_liters, oil_lps);
+    dripping[1] += lose(coolant_liters, *coolant_leak_rate_lps);
+    dripping[2] += lose(fuel_left_liters, left_lps);
+    dripping[3] += lose(fuel_right_liters, right_lps);
 
     if emit {
-        for (kind, from) in [
+        for (slot, (kind, from)) in [
             (FluidKind::MotorOil, oil_from),
             (FluidKind::Coolant, Vec3::new(0.0, 0.72, 1.66)),
             (FluidKind::Gasoline, Vec3::new(-0.82, 0.45, -0.35)),
-        ] {
-            let litres = std::mem::take(&mut fluids.dripping[kind.index()]);
+            (FluidKind::Gasoline, Vec3::new(0.82, 0.45, -0.35)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let litres = std::mem::take(&mut fluids.dripping[slot]);
             if litres > 0.0 {
                 spawn_fluid_droplet(&mut commands, &assets, kind, root_tf.transform_point(from), Vec3::ZERO, litres);
             }
@@ -1021,15 +1035,31 @@ mod tests {
     #[test]
     fn the_new_sockets_leak_the_right_fluid() {
         let on = |_: &str| false;
-        let one = |name: &str| leak_rates(1.0, &[slack(name)], on);
+        let from = |drawn, name: &str| leak_rates(1.0, drawn, &[slack(name)], on);
+        let one = |name: &str| from(FuelTankSelect::Left, name);
         for end in ["Upper_01", "Upper_02", "Lower_01", "Lower_02"] {
-            assert_eq!(one(&format!("Socket_Bolt_M6_HoseClamp_{end}")), (0.0, 0.015, 0.0));
+            assert_eq!(one(&format!("Socket_Bolt_M6_HoseClamp_{end}")), [0.0, 0.015, 0.0, 0.0]);
         }
-        assert_eq!(one("Socket_Bolt_M10_DrainPlug"), (0.14, 0.0, 0.0));
-        assert_eq!(one("Socket_Bolt_M8_TP_Band"), (0.0, 0.0, 0.0), "a tailpipe band is not a hose clamp");
-        let tight = BoltSocket { tightness: 1.0, ..slack("Socket_Bolt_M10_DrainPlug") };
-        assert_eq!(leak_rates(1.0, &[tight], on), (0.0, 0.0, 0.0));
-        assert_eq!(leak_rates(1.0, [], |n| n == "Part_UMZ417_DrainPlug"), (0.14, 0.0, 0.0));
-        assert_eq!(leak_rates(1.0, [], |n| n == "Part_UMZ417_RadiatorHose_Lower"), (0.0, 0.12, 0.0));
+        assert_eq!(one("Socket_Bolt_M10_DrainPlug"), [0.14, 0.0, 0.0, 0.0]);
+        assert_eq!(one("Socket_Bolt_M8_Rad_CM1_L"), [0.0, 0.015, 0.0, 0.0]);
+        // Each tank leaks its own fuel; the pump spills what it is drawing.
+        assert_eq!(one("Socket_Bolt_M8_TankStrap_R_01"), [0.0, 0.0, 0.0, 0.009]);
+        assert_eq!(one("Socket_Bolt_M8_TankStrap_L_02"), [0.0, 0.0, 0.009, 0.0]);
+        assert_eq!(one("Socket_Bolt_M8_FuelPump_01"), [0.0, 0.0, 0.009, 0.0]);
+        assert_eq!(from(FuelTankSelect::Right, "Socket_Bolt_M8_FuelPump_01"), [0.0, 0.0, 0.0, 0.009]);
+        assert_eq!(from(FuelTankSelect::Off, "Socket_Bolt_M8_FuelPump_01"), [0.0; 4]);
+        let mut tight = slack("Socket_Bolt_M10_DrainPlug");
+        tight.tightness = 1.0;
+        assert_eq!(leak_rates(1.0, FuelTankSelect::Left, &[tight], on), [0.0; 4]);
+        let without = |part: &str| leak_rates(1.0, FuelTankSelect::Left, [], |n| n == part);
+        for (part, lost) in [
+            ("Part_UMZ417_DrainPlug", [0.14, 0.0, 0.0, 0.0]),
+            ("Part_UMZ417_OilFilter_Cartridge", [0.06, 0.0, 0.0, 0.0]),
+            ("Part_UMZ417_OilPan", [0.6, 0.0, 0.0, 0.0]),
+            ("Part_UMZ417_RadiatorHose_Lower", [0.0, 0.12, 0.0, 0.0]),
+            ("Part_UMZ417_FuelPump_Mech", [0.0, 0.0, 0.03, 0.0]),
+        ] {
+            assert_eq!(without(part), lost, "{part}");
+        }
     }
 }
