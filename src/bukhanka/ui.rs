@@ -1507,7 +1507,9 @@ fn update_hand_and_backpack_hud(
                 .trim_start_matches("Part_Elec_")
                 .trim_start_matches("Part_")
                 .replace('_', " ");
-            **t = format!("In hand: {clean} ({:.1} kg)  ·  Q: Drop  ·  Tab: Menu", item.weight_kg);
+            let left = hands.off_hand.and_then(|e| items_q.get(e).ok()).map(|i| format!("  ·  Left: {}", i.label));
+            let left = left.unwrap_or_default();
+            **t = format!("In hand: {clean} ({:.1} kg){left}  ·  Q: Drop  ·  Tab: Menu", item.weight_kg);
         } else {
             **t = "Hands empty  ·  Tab: Menu".to_owned();
         }

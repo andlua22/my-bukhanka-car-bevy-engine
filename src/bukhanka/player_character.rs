@@ -375,6 +375,11 @@ fn animate_fp_body_and_hands(
                 );
                 let rot = Quat::from_euler(EulerRot::XYZ, -0.10 + use_osc * 0.22, -0.18, use_osc * 0.72);
                 (pos, rot)
+            } else if hands.off_hand.is_some() {
+                // Left hand holds the bolts up beside the tool.
+                let pos = Vec3::new(-0.24 + breath_x, -0.24 + breath_y, -0.42 + walk_swing_z * 0.3);
+                let rot = Quat::from_euler(EulerRot::XYZ, -0.10, 0.20, 0.05);
+                (pos, rot)
             } else {
                 // Left hand relaxes low off-side while working with one-hand tool.
                 let pos = Vec3::new(-0.32 + breath_x, -0.40 + breath_y, -0.34 + walk_swing_z);

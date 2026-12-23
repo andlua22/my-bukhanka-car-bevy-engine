@@ -564,6 +564,7 @@ fn update_interaction_raycast(
     if let Some(held) = hands.carried() {
         // Exclude the held part AND all its child collider/socket sensors so they never steal the crosshair ray!
         let mut stack = vec![held];
+        stack.extend(hands.off_hand);
         while let Some(e) = stack.pop() {
             excluded.push(e);
             if let Ok(chs) = rq.children_q.get(e) {
@@ -3131,6 +3132,82 @@ mod tests {
         let left = r.global(spare).translation;
         let middle = lay + Vec3::X * 0.5;
         assert!(left.abs_diff_eq(middle, 0.2), "the worn one is where the van's own was seen: {left}");
+    }
+
+    #[test]
+    fn a_tool_in_the_right_hand_leaves_the_left_for_one_stack_of_bolts() {
+        let mut r = Rig::new();
+        let origin = add_storage(&mut r);
+        let wrench = named(&mut r, "Tool_Wrench_13mm");
+        let off = |r: &Rig| r.app.world().resource::<HandsState>().off_hand;
+        let count = |r: &Rig, e: Entity| r.app.world().get::<LooseFastener>(e).unwrap().count;
+        let at = Vec3::new(-6.0, 1.0, 3.0);
+        let grab = |r: &mut Rig, origin: Entity| {
+            let t = r.aim(origin, at + Vec3::new(0.0, 0.4, 0.5), at);
+            assert_eq!(t.kind, InteractKind::Item, "{t:?}");
+            r.click();
+        };
+
+        take(&mut r, origin, wrench);
+        let stack = bolts(&mut r, 13, 3);
+        r.run(3);
+        grab(&mut r, origin);
+        assert_eq!((r.hand(), off(&r)), (Some(wrench), Some(stack)));
+        assert!(r.app.world().resource::<HandsState>().held_kg > 0.2 + 2.9 * 0.02);
+        // Held in the left, it is not in the way of the crosshair.
+        let left = r.global(stack).translation;
+        let eye = r.global(r.cam).translation;
+        let t = r.aim(origin, eye, left);
+        assert_ne!(t.entity, Some(stack), "{t:?}");
+
+        // More of the same size join it; another size does not.
+        let more = bolts(&mut r, 13, 2);
+        r.run(3);
+        grab(&mut r, origin);
+        assert_eq!(count(&r, stack), 5);
+        assert!(r.app.world().get_entity(more).is_err());
+        let other = bolts(&mut r, 17, 2);
+        r.run(3);
+        grab(&mut r, origin);
+        assert_eq!((r.hand(), off(&r), count(&r, other)), (Some(wrench), Some(stack), 2));
+
+        // The tool put down, the bolts are in the right hand.
+        r.aim(r.root, Vec3::new(-9.0, 1.5, -6.0), Vec3::new(-12.0, 1.5, -6.0));
+        press(&mut r, KeyCode::KeyQ);
+        assert_eq!((r.hand(), off(&r)), (Some(stack), None));
+        // And taking a tool moves them over again.
+        take(&mut r, origin, wrench);
+        assert_eq!(off(&r), Some(stack));
+    }
+
+    #[test]
+    fn a_bolt_goes_from_the_left_hand_into_its_hole() {
+        let mut r = Rig::new();
+        let mirror = r.part("Part_Body_Mirror_L");
+        let root = r.root;
+        let socket = r.app.world().get::<DetachablePart>(mirror).unwrap().required_bolts[0];
+        r.loosen(mirror);
+        r.app.world_mut().get_mut::<BoltSocket>(socket).unwrap().occupied = false;
+        let bolt = DOOR + MIRROR + MIRROR_BOLT;
+        let eye = bolt + Vec3::new(-1.2, -0.5, 0.0);
+        hold(&mut r, Some(WorkshopKind::Wrench(10)));
+        let wrench = r.hand();
+        let pair = LooseFastener { size: 10, count: 2 };
+        let left = r.app.world_mut().spawn((pair, pair.item(), Transform::IDENTITY, Visibility::default())).id();
+        r.app.world_mut().resource_mut::<HandsState>().off_hand = Some(left);
+        assert_eq!(r.aim(root, eye, bolt).kind, InteractKind::Bolt);
+        r.click();
+        let state = |r: &Rig| {
+            let b = r.app.world().get::<BoltSocket>(socket).unwrap();
+            (b.occupied, b.tightness)
+        };
+        assert_eq!(state(&r), (true, 0.0));
+        assert_eq!(r.app.world().get::<LooseFastener>(left).unwrap().count, 1);
+        assert_eq!(r.hand(), wrench);
+        // The next click is the wrench's.
+        r.run(30);
+        r.click();
+        assert!((state(&r).1 - 0.25).abs() < 1e-4, "{:?}", state(&r));
     }
 
     #[test]

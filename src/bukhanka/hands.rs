@@ -4,7 +4,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::engine_sim::EngineSimState;
-use super::inventory::HandsState;
+use super::inventory::{HandsState, WorkshopKind};
 use super::player::PlayerCamera;
 
 /// The most one hand carries.
@@ -72,6 +72,30 @@ pub fn start_drag(commands: &mut Commands, hands: &mut HandsState, thing: Entity
     hands.drag_distance = distance.clamp(1.0, 2.0);
     // Taken by its far end it starts further off than the hands let go at: it gets room to come in.
     hands.drag_limit = (distance + 0.5).max(LET_GO_M);
+}
+
+/// A tool that one hand holds and works with, so that the other may hold bolts.
+pub fn leaves_a_hand_free(kind: WorkshopKind) -> bool {
+    use WorkshopKind as K;
+    matches!(
+        kind,
+        K::Wrench(_)
+            | K::Ratchet(_)
+            | K::Socket(_)
+            | K::Screwdriver
+            | K::SparkPlugWrench
+            | K::LugWrench
+            | K::Hammer
+            | K::Pliers
+            | K::OilFilterWrench
+    )
+}
+
+/// With the right hand empty what the left holds moves over: Q, F and the sockets work on the right.
+pub fn promote_off_hand(mut hands: ResMut<HandsState>) {
+    if hands.main_hand.is_none() && hands.off_hand.is_some() {
+        hands.main_hand = hands.off_hand.take();
+    }
 }
 
 pub fn let_go_of_drag(commands: &mut Commands, hands: &mut HandsState) {

@@ -31,7 +31,9 @@ use super::detach::{
     ClearOfVehicle, SOLID_LAYERS, item_material, let_go, loose_layers, pulled_back, seen_from, stops_items,
 };
 use super::body_layout::DoorwayCollider;
-use super::hands::{CarryClass, Dragged, carry, drag_heavy, let_go_of_drag, start_drag};
+use super::hands::{
+    CarryClass, Dragged, carry, drag_heavy, leaves_a_hand_free, let_go_of_drag, promote_off_hand, start_drag,
+};
 use super::messages::{PartDetached, PartInstalled};
 use super::wrench::{
     Fit, FittedSocket, STROKE_S, ToolAnchors, ToolStroke, bolt_mesh_pose, drop_socket, fit_socket, take_socket_off,
@@ -303,6 +305,8 @@ fn weigh_containers(
 #[derive(Resource, Default, Debug, Clone)]
 pub struct HandsState {
     pub main_hand: Option<Entity>,
+    /// One stack of bolts in the left hand, while the right holds a tool.
+    pub off_hand: Option<Entity>,
     pub worn_backpack: Option<Entity>,
     /// A thing too heavy to lift that the hands pull along, and how far ahead of the player.
     pub dragging: Option<Entity>,
@@ -419,6 +423,7 @@ impl Plugin for PhysicalInventoryPlugin {
                     handle_drop_pack_backpack_keys,
                     tuck_away,
                     take_socket_off,
+                    promote_off_hand,
                     weigh_containers,
                     update_carried_weight,
                 )
@@ -1082,31 +1087,45 @@ fn sync_held_item_transform(
     let pour_rot = Quat::from_rotation_x(-hands.pour_tilt * 1.25);
 
     let cam_tf = cam_gtf.compute_transform();
-    let mut want_pos = cam_tf.transform_point(target_offset);
+    let want_pos = cam_tf.transform_point(target_offset);
     let want_rot = cam_tf.rotation * pour_rot * Quat::from_rotation_z(turn_angle) * base_rot;
+    let mut drawn = [Some((held_ent, want_pos, want_rot)), None];
 
-    // Never through a wall: it is drawn in toward the eye instead.
-    if let Ok(collider) = colliders_q.get(held_ent) {
-        let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
-        let solid = |e| stops_items(e, &sensors_q, &doorways_q);
-        want_pos = pulled_back(&space.p0(), collider, cam_tf.translation, want_pos, want_rot, &filter, &solid);
+    // The bolts in the left hand.
+    if let Some(left) = hands.off_hand {
+        match items_q.get(left) {
+            Ok((item, rest)) => {
+                let at = cam_tf.transform_point(Vec3::new(-0.22 + sway_x, -0.18 + sway_y, -0.40));
+                drawn[1] = Some((left, at, cam_tf.rotation * held_pose(item, rest).1));
+            }
+            Err(_) => hands.off_hand = None,
+        }
     }
 
-    // Sync BOTH Transform AND Avian3D Position/Rotation so physics NEVER overwrites the held item!
-    if let Ok((mut tf, pos_opt, rot_opt, lv_opt, av_opt)) = space.p1().get_mut(held_ent) {
-        tf.translation = want_pos;
-        tf.rotation = want_rot;
-        if let Some(mut p) = pos_opt {
-            p.0 = want_pos;
+    for (ent, mut at, turn) in drawn.into_iter().flatten() {
+        // Never through a wall: it is drawn in toward the eye instead.
+        if let Ok(collider) = colliders_q.get(ent) {
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+            at = pulled_back(&space.p0(), collider, cam_tf.translation, at, turn, &filter, &solid);
         }
-        if let Some(mut r) = rot_opt {
-            r.0 = want_rot;
-        }
-        if let Some(mut lv) = lv_opt {
-            lv.0 = Vec3::ZERO;
-        }
-        if let Some(mut av) = av_opt {
-            av.0 = Vec3::ZERO;
+
+        // Sync BOTH Transform AND Avian3D Position/Rotation so physics NEVER overwrites the held item!
+        if let Ok((mut tf, pos_opt, rot_opt, lv_opt, av_opt)) = space.p1().get_mut(ent) {
+            tf.translation = at;
+            tf.rotation = turn;
+            if let Some(mut p) = pos_opt {
+                p.0 = at;
+            }
+            if let Some(mut r) = rot_opt {
+                r.0 = turn;
+            }
+            if let Some(mut lv) = lv_opt {
+                lv.0 = Vec3::ZERO;
+            }
+            if let Some(mut av) = av_opt {
+                av.0 = Vec3::ZERO;
+            }
         }
     }
 }
@@ -1392,7 +1411,10 @@ fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq
 /// Puts a bolt from the hand into an empty socket of its size, finger-loose.
 fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq: &mut MechQueries) {
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
-    let held = hands.main_hand.filter(|&e| mq.fasteners_q.get(e).is_ok_and(|f| f.size == bolt.size()));
+    let held = [hands.main_hand, hands.off_hand]
+        .into_iter()
+        .flatten()
+        .find(|&e| mq.fasteners_q.get(e).is_ok_and(|f| f.size == bolt.size()));
     let Some((held, mut stack)) = held.and_then(|e| Some((e, mq.fasteners_q.get_mut(e).ok()?))) else {
         hands.notify(format!("This socket takes a {} mm bolt", bolt.size()));
         hands.push_sfx(MechanicSfx::ErrorBuzz);
@@ -1406,10 +1428,16 @@ fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq:
     stack.count -= 1;
     if stack.count == 0 {
         commands.entity(held).despawn();
-        hands.main_hand = None;
+        if hands.main_hand == Some(held) {
+            hands.main_hand = None;
+        } else {
+            hands.off_hand = None;
+        }
     } else {
         commands.entity(held).insert((stack.item(), Mass(stack.mass_kg())));
     }
+    // A button still down does not turn the new bolt at once.
+    hands.bolt_repeat_timer = 0.4;
     hands.push_sfx(MechanicSfx::SwitchClick);
     hands.notify(format!("Fitted a {} mm bolt — tighten it", bolt.size()));
 }
@@ -1749,7 +1777,8 @@ fn handle_mechanic_interactions(
     if target.kind == InteractKind::Bolt && let Some(b_ent) = target.entity {
         let tap_bolt = interact_tap || keys.just_pressed(KeyCode::KeyR);
         if tap_bolt {
-            if held_kind_now == Some(WorkshopKind::Fastener) && mq.bolts_q.get(b_ent).is_ok_and(|(b, _)| !b.occupied) {
+            let bolts_in_hand = held_kind_now == Some(WorkshopKind::Fastener) || hands.off_hand.is_some();
+            if bolts_in_hand && mq.bolts_q.get(b_ent).is_ok_and(|(b, _)| !b.occupied) {
                 fit_bolt(&mut commands, b_ent, &mut hands, &mut mq);
                 return;
             }
@@ -1896,7 +1925,8 @@ fn handle_mechanic_interactions(
                 return;
             }
             // More bolts of the size already in the hand join them.
-            if let Some(held) = hands.main_hand
+            let stack = [hands.main_hand, hands.off_hand].into_iter().flatten().find(|&e| mq.fasteners_q.contains(e));
+            if let Some(held) = stack
                 && let Ok([mut have, mut more]) = mq.fasteners_q.get_many_mut([held, t_ent])
                 && have.size == more.size
             {
@@ -1940,6 +1970,36 @@ fn handle_mechanic_interactions(
                 hands.notify(format!("{} (H takes the socket off)", tool.label));
                 hands.push_sfx(MechanicSfx::RatchetClick);
                 return;
+            }
+            // A tool in the right hand leaves the left for one stack of bolts.
+            if let Some(main) = hands.main_hand
+                && hands.off_hand.is_none()
+                && let Ok([(in_hand, ..), (aimed, ..)]) = mq.items_q.get_many_mut([main, t_ent])
+            {
+                let fastener = |k| k == WorkshopKind::Fastener;
+                let (take_left, move_left) = (
+                    leaves_a_hand_free(in_hand.kind) && fastener(aimed.kind),
+                    fastener(in_hand.kind) && leaves_a_hand_free(aimed.kind),
+                );
+                if take_left {
+                    let label = aimed.label.clone();
+                    if let Ok((locked, at)) = mq.cargo_q.get(t_ent) {
+                        unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
+                    }
+                    commands.entity(t_ent).insert((
+                        RigidBody::Kinematic,
+                        Sensor,
+                        SleepingDisabled,
+                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                    ));
+                    hands.off_hand = Some(t_ent);
+                    hands.push_sfx(MechanicSfx::SwitchClick);
+                    hands.notify(format!("{label} in the left hand"));
+                    return;
+                }
+                if move_left {
+                    hands.off_hand = hands.main_hand.take();
+                }
             }
             if hands.carried().is_some() {
                 hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
@@ -3151,6 +3211,7 @@ fn update_carried_weight(
             Some(base + inside)
         })
         .unwrap_or(0.0);
+    let hand_kg = hand_kg + hands.off_hand.and_then(|e| items_q.get(e).ok()).map_or(0.0, |p| p.weight_kg);
     hands.held_kg = hand_kg;
     hands.carried_weight_kg = hand_kg + bag_kg;
 }
