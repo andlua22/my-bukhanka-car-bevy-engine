@@ -50,7 +50,9 @@ const CORE_M: (f32, f32) = (0.06, 0.25);
 const GAP_M: f32 = 0.01;
 
 /// Where a thing meant to be at `want` ends up on its way there from the eye: short of the first
-/// solid in the way. A thing longer than the wall is far comes to lie past the eye, behind it.
+/// solid in the way, and then off any face that still stands between the eye and a part of it. A
+/// thing longer than the wall is far comes to lie past the eye, behind it; one wider than the room
+/// beside the eye slides off the wall there.
 pub fn pulled_back(
     spatial: &SpatialQuery,
     collider: &Collider,
@@ -68,30 +70,35 @@ pub fn pulled_back(
     half.sort_by(f32::total_cmp);
     let core = Collider::sphere(half[1].clamp(CORE_M.0, CORE_M.1));
     let Ok((dir, len)) = Dir3::new_and_length(want + middle - eye) else { return want };
-    // The whole of it sets out from just behind the eye: from around the eye, a long thing would
-    // already be in the wall it is held toward, and pass it.
-    let turned = collider.aabb(Vec3::ZERO, turn, 0.0);
-    let reach = ((turned.max - turned.min) / 2.0).dot(dir.abs());
-    let config = |max_distance| ShapeCastConfig { max_distance, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
-    // What a shape already overlaps where it sets out is left out of its cast: it would stop it there,
-    // at the face. A wide thing overlaps a wall beside the player, a tall one the roof of the van.
-    let clear_of = |shape: &Collider, at: Vec3, turn: Quat| {
+    let config = ShapeCastConfig { max_distance: len, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
+    // What a shape already overlaps at the eye is left out of its cast: it would stop it there, at
+    // the face. A wide thing overlaps a wall beside the player, a tall one the roof of the van.
+    let cast = |shape: &Collider, from: Vec3, turn: Quat| {
         let mut clear = filter.clone();
-        clear.excluded_entities.extend(spatial.shape_intersections(shape, at, turn, filter));
-        clear
+        clear.excluded_entities.extend(spatial.shape_intersections(shape, from, turn, filter));
+        spatial.cast_shape_predicate(shape, from, turn, dir, &config, &clear, solid)
     };
-    let from = eye - middle - *dir * reach;
-    let whole = spatial.cast_shape_predicate(collider, from, turn, dir, &config(len + reach), &clear_of(collider, from, turn), solid);
-    // Its middle still stops at what the whole of it passed over.
-    let core = spatial.cast_shape_predicate(&core, eye, Quat::IDENTITY, dir, &config(len), &clear_of(&core, eye, Quat::IDENTITY), solid);
-    let stop = [
-        whole.map(|hit| (hit.distance - GAP_M).max(0.0) - reach),
-        core.map(|hit| (hit.distance - GAP_M).max(0.0)),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(len, f32::min);
-    eye - middle + *dir * stop
+    let stop = [cast(collider, eye - middle, turn), cast(&core, eye, Quat::IDENTITY)]
+        .into_iter()
+        .flatten()
+        .map(|hit| (hit.distance - GAP_M).max(0.0))
+        .fold(len, f32::min);
+    let mut at = eye - middle + *dir * stop;
+    // The cast passes over what was left out of it, and the van's walls are few colliders of many
+    // boxes: what still lies between the eye and a corner, edge or face of the thing is found by ray.
+    let seen = seen_from(spatial, eye, filter);
+    let (centre, half) = (around.center(), (around.max - around.min) / 2.0);
+    for i in 0..27 {
+        if i == 13 {
+            continue;
+        }
+        let point = at + turn * (centre + half * (Vec3::new((i % 3) as f32, (i / 3 % 3) as f32, (i / 9) as f32) - Vec3::ONE));
+        let Ok((ray, far)) = Dir3::new_and_length(point - eye) else { continue };
+        if let Some(hit) = spatial.cast_ray_predicate(eye, ray, far, true, &seen, solid) {
+            at += hit.normal * ((eye + *ray * hit.distance - point).dot(hit.normal) + GAP_M).max(0.0);
+        }
+    }
+    at
 }
 
 /// The same filter without what the eye is inside of: it stops no ray from there. A standing eye in
@@ -568,12 +575,45 @@ mod tests {
             let want = Vec3::new(8.05, 1.5, 0.9);
             let beside = pulled_back(&spatial, &wheel, Vec3::new(8.0, 1.5, 1.8), want, Quat::IDENTITY, &filter, &solid);
             let inside = seen_from(&spatial, under_roof, &filter).excluded_entities.len();
-            (held.distance(under_roof), beside.z, inside)
+            (held.distance(under_roof), beside, inside)
         };
         let (held, beside, inside) = app.world_mut().run_system_once(carry).unwrap();
         assert!(held > 0.75, "drawn to {held} m of the eye");
-        assert!((beside - 0.9).abs() < 0.05, "a wide thing by a wall came back to z {beside}");
+        assert!((beside.z - 0.9).abs() < 0.05, "a wide thing by a wall came back to z {}", beside.z);
+        assert!(beside.x + 0.5 < 8.3, "its side is in the wall at x {}", beside.x + 0.5);
         assert_eq!(inside, 1);
+    }
+
+    /// Both happen in the van: the eye is in the roof slab, and a side wall is an arm away.
+    #[test]
+    fn a_held_thing_never_goes_over_the_roof_nor_behind_the_player_at_a_side_wall() {
+        let mut app = room();
+        app.world_mut().spawn((RigidBody::Static, Collider::cuboid(3.0, 0.11, 3.0), Transform::from_xyz(5.0, 1.965, 0.0)));
+        app.world_mut().spawn((RigidBody::Static, Collider::cuboid(0.2, 3.0, 4.0), Transform::from_xyz(8.6, 1.5, 0.0)));
+        for _ in 0..3 {
+            app.update();
+        }
+        let carry = |spatial: SpatialQuery, sensors: Query<(), With<Sensor>>, doorways: Query<&DoorwayCollider>| {
+            let solid = |e| stops_items(e, &sensors, &doorways);
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            // Looking down at a slant, so that the box the thing turns through is wider than the thing.
+            let under_roof = Vec3::new(5.0, 1.92, 0.0);
+            let turn = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.5);
+            let low = under_roof + turn * Vec3::NEG_Z * 1.2;
+            let held = pulled_back(&spatial, &Collider::cuboid(0.8, 0.4, 0.3), under_roof, low, turn, &filter, &solid);
+            // A bumper, the wall 0.5 to the right, the player turned 30 degrees toward it.
+            let eye = Vec3::new(8.0, 1.5, 1.0);
+            let turn = Quat::from_rotation_y(-30f32.to_radians());
+            let want = eye + turn * Vec3::NEG_Z * 1.18;
+            let bumper = pulled_back(&spatial, &Collider::cuboid(1.9, 0.12, 0.15), eye, want, turn, &filter, &solid);
+            (held, bumper, turn, eye)
+        };
+        let (held, bumper, turn, eye) = app.world_mut().run_system_once(carry).unwrap();
+        assert!(held.y < 1.7, "over the roof at y {}", held.y);
+        let ahead = (bumper - eye).dot(turn * Vec3::NEG_Z);
+        assert!(ahead > 0.4, "it came {ahead} m ahead of the eye");
+        let end = bumper + turn * Vec3::X * 0.95;
+        assert!(end.x < 8.5, "its end is in the wall at x {}", end.x);
     }
 
     #[test]
