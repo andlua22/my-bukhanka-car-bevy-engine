@@ -78,7 +78,12 @@ enum Step {
     Drive(f32),
     Rode(&'static str),
     Detach(&'static str),
-    FaceWall,
+    /// At the wall, turned this many degrees off it, the eye this far from its face.
+    FaceWall(f32, f32),
+    /// In the cargo bay, looking aslant and down.
+    InVan,
+    /// How high what is held or set down in the van reaches over its ceiling.
+    Under(&'static str, &'static str),
     Clear(&'static str, &'static str),
     Worn(&'static str),
     Shot(&'static str),
@@ -110,8 +115,16 @@ fn script() -> VecDeque<Step> {
         if thing.starts_with("Part_") {
             s.extend([Detach(thing), Wait(3.0)]);
         }
-        s.extend([Reach(Named(thing), 0), Click, Wait(0.6), FaceWall, Wait(1.0), Clear(thing, "held")]);
-        s.extend([Press(KeyCode::KeyQ), Wait(2.5), Clear(thing, "set down")]);
+        s.extend([Reach(Named(thing), 0), Click, Wait(0.6), FaceWall(0.0, 0.45), Wait(1.0), Clear(thing, "held")]);
+        s.extend([FaceWall(35.0, 0.5), Wait(1.0), Clear(thing, "held aslant"), Shot("at_the_wall"), Wait(0.5)]);
+        s.extend([FaceWall(0.0, 0.45), Wait(0.5), Press(KeyCode::KeyQ), Wait(2.5), Clear(thing, "set down")]);
+    }
+    for thing in ["Part_Drive_RearDriveshaft", "Item_Jerrycan_20L", "Part_Body_Door_FR", "Part_Body_Bumper_Front"] {
+        if thing == "Part_Body_Bumper_Front" {
+            s.extend([Detach(thing), Wait(3.0)]);
+        }
+        s.extend([Reach(Named(thing), 0), Click, Wait(0.6), InVan, Wait(1.0), Under(thing, "held"), Shot("held_in_van"), Wait(0.5)]);
+        s.extend([Press(KeyCode::KeyQ), Wait(2.5), Under(thing, "set down")]);
     }
     s.push(Exit);
     s.into()
@@ -585,7 +598,34 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             let_go(&mut commands, part, spot);
             None
         }
-        Step::FaceWall => {
+        Step::InVan => {
+            let Ok((_, at, rot, ..)) = game.van.single() else { return };
+            let eye = at.0 + rot.0 * Vec3::new(0.15, 1.9, -0.9);
+            probe.view = Some((eye, eye + rot.0 * Vec3::new(0.5, -0.35, -0.8)));
+            None
+        }
+        Step::Under(thing, how) => {
+            let Ok((_, at, rot, ..)) = game.van.single() else { return };
+            let (ceiling, up) = (at.0 + rot.0 * Vec3::Y * 1.91, Dir3::new(rot.0 * Vec3::Y).unwrap());
+            if let Some(entity) = game.named(thing)
+                && let (Ok(shape), Ok(node)) = (game.shapes.get(entity), game.nodes.get(entity))
+            {
+                let node = node.compute_transform();
+                let middle = shape.aabb(node.translation, node.rotation, 0.0).center();
+                let local = shape.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0);
+                println!("QA   {thing} {how}: middle in the van {:.2}, size {:.2}", rot.0.inverse() * (middle - at.0), local.max - local.min);
+            }
+            match game.named(thing) {
+                Some(entity) => println!(
+                    "QA in van, {thing} {how}: reaches {:+.3} m over the ceiling, hand {}",
+                    game.past(entity, ceiling, up),
+                    game.name(game.hands.main_hand)
+                ),
+                None => println!("QA there is no {thing}"),
+            }
+            None
+        }
+        Step::FaceWall(off, away) => {
             let from = Vec3::new(2.0, 1.55, -3.0);
             let filter = SpatialQueryFilter::from_mask(SimLayer::World);
             match game.spatial.cast_ray(from, Dir3::X, 20.0, true, &filter) {
@@ -594,13 +634,21 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     println!("QA wall at x {:.2}", face.x);
                     probe.wall = (face, Dir3::X);
                     // Nose to the wall, looking a little down.
-                    probe.view = Some((face - Vec3::X * 0.45, face - Vec3::Y * 0.2));
+                    let eye = face - Vec3::X * away;
+                    probe.view = Some((eye, eye + Quat::from_rotation_y(off.to_radians()) * Vec3::X * away - Vec3::Y * 0.2));
                 }
                 None => println!("QA FAIL found no wall"),
             }
             None
         }
         Step::Clear(thing, how) => {
+            if let (Some(entity), Some((eye, target))) = (game.named(thing), probe.view)
+                && let (Ok(shape), Ok(at)) = (game.shapes.get(entity), game.nodes.get(entity))
+            {
+                let at = at.compute_transform();
+                let middle = shape.aabb(at.translation, at.rotation, 0.0).center();
+                println!("QA   {thing} {how}: its middle is {:+.2} m ahead of the eye", (middle - eye).dot((target - eye).normalize()));
+            }
             match game.named(thing) {
                 Some(entity) => println!(
                     "QA wall, {thing} {how}: reaches {:+.3} m past the face, hand {}",
