@@ -248,6 +248,48 @@ impl JackState {
     }
 }
 
+/// What a fluid container weighs empty; with what is in it, that is its weight.
+#[derive(Component, Debug)]
+pub struct ItemMass {
+    pub empty_kg: f32,
+}
+
+/// A container is heavy by what is in it, loose or riding as cargo.
+#[allow(clippy::type_complexity)]
+fn weigh_containers(
+    mut q: Query<
+        (
+            &FluidContainer,
+            &ItemMass,
+            &mut PhysicalItem,
+            Option<&mut Mass>,
+            Option<&mut AngularInertia>,
+            Option<&mut CargoLocked>,
+        ),
+        Changed<FluidContainer>,
+    >,
+) {
+    for (content, own, mut item, mass, inertia, locked) in &mut q {
+        let kg = own.empty_kg + content.liters * content.kind.density_kg_per_l();
+        if (kg - item.weight_kg).abs() < 1e-4 {
+            continue;
+        }
+        let share = kg / item.weight_kg.max(0.01);
+        item.weight_kg = kg;
+        if let Some(mut mass) = mass {
+            mass.0 = kg;
+        }
+        if let Some(mut inertia) = inertia {
+            inertia.principal *= share;
+        }
+        // Cargo has no body of its own: the van weighs it by what is written here.
+        if let Some(mut locked) = locked {
+            locked.mass_kg = kg;
+            locked.inertia *= share;
+        }
+    }
+}
+
 /// State of the player's physical hands, worn backpack, tool animation & status feedback toast.
 #[derive(Resource, Default, Debug, Clone)]
 pub struct HandsState {
@@ -362,6 +404,7 @@ impl Plugin for PhysicalInventoryPlugin {
                     handle_mechanic_interactions,
                     super::detach::refit_loose_wheels,
                     handle_drop_pack_backpack_keys,
+                    weigh_containers,
                     update_carried_weight,
                 )
                     .chain(),
@@ -438,7 +481,7 @@ fn classify_workshop_item(name: &str) -> (WorkshopKind, f32, f32, ItemSizeClass,
         ),
         "Item_Canister_Coolant_5L" => (
             WorkshopKind::Coolant5L,
-            5.2,
+            5.6,
             5.0,
             ItemSizeClass::Medium,
             Some(FluidContainer {
@@ -878,7 +921,13 @@ fn place_workshop_props(
         body.insert(&mut commands.entity(ent));
 
         if let Some(fc) = fluid_opt {
-            commands.entity(ent).insert(fc);
+            let empty_kg = match kind {
+                WorkshopKind::Jerrycan20L => 4.0,
+                WorkshopKind::MotorOil5L => 0.4,
+                WorkshopKind::Coolant5L => 0.3,
+                _ => 1.4,
+            };
+            commands.entity(ent).insert((fc, ItemMass { empty_kg }));
         }
         if kind == WorkshopKind::OilDrainPan {
             commands.entity(ent).insert(OilDrainPanMarker);

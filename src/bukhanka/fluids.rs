@@ -36,7 +36,7 @@ impl FluidKind {
         match self {
             Self::MotorOil => 0.88,
             Self::Coolant => 1.06,
-            Self::Gasoline => 0.74,
+            Self::Gasoline => 0.75,
         }
     }
 }

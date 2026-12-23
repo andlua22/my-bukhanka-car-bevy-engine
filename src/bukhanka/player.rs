@@ -3262,5 +3262,41 @@ mod tests {
         r.click();
         assert!(r.installed(stick) && r.hand().is_none());
     }
+
+    #[test]
+    fn a_container_weighs_what_is_in_it() {
+        use crate::bukhanka::cargo::CargoLocked;
+        use crate::bukhanka::inventory::ItemMass;
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        let (can, pan) = (named(&mut r, "Item_Canister_Coolant_5L"), named(&mut r, "Tool_OilDrainPan"));
+        let weight = |r: &Rig, e: Entity| {
+            (r.app.world().get::<PhysicalItem>(e).unwrap().weight_kg, r.app.world().get::<Mass>(e).unwrap().0)
+        };
+        let close = |(a, b): (f32, f32), kg: f32| assert!((a - kg).abs() < 1e-3 && (b - kg).abs() < 1e-3, "{a} {b} {kg}");
+        close(weight(&r, can), 0.3 + 5.0 * 1.06);
+        close(weight(&r, pan), 1.4);
+        r.app.world_mut().get_mut::<FluidContainer>(can).unwrap().liters = 1.0;
+        let mut full = r.app.world_mut().get_mut::<FluidContainer>(pan).unwrap();
+        full.liters = 4.0;
+        r.run(2);
+        close(weight(&r, can), 0.3 + 1.06);
+        close(weight(&r, pan), 1.4 + 4.0 * 0.88);
+        // As cargo it has no body: what the van weighs is what the lock holds.
+        let locked = CargoLocked { local: Transform::IDENTITY, mass_kg: 1.36, com: Vec3::ZERO, inertia: Vec3::ONE };
+        r.app.world_mut().entity_mut(can).remove::<Mass>().insert(locked);
+        r.app.world_mut().get_mut::<FluidContainer>(can).unwrap().liters = 3.0;
+        r.run(2);
+        let locked = r.app.world().get::<CargoLocked>(can).unwrap();
+        assert!((locked.mass_kg - 3.48).abs() < 1e-3, "{}", locked.mass_kg);
+        assert!(r.app.world().get::<Mass>(can).is_none());
+        assert_eq!(r.app.world().get::<ItemMass>(can).unwrap().empty_kg, 0.3);
+    }
+
+    #[test]
+    fn a_full_jerrycan_weighs_nineteen_kilos_and_an_empty_one_four() {
+        let density = crate::bukhanka::fluids::FluidKind::Gasoline.density_kg_per_l();
+        assert_eq!((4.0 + 20.0 * density, density), (19.0, 0.75));
+    }
 }
 
