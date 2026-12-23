@@ -3128,6 +3128,90 @@ mod tests {
         assert!(left.abs_diff_eq(middle, 0.2), "the worn one is where the van's own was seen: {left}");
     }
 
+    fn bolts(r: &mut Rig, size: u8, count: u8) -> Entity {
+        let stack = LooseFastener { size, count };
+        r.app
+            .world_mut()
+            .spawn((
+                stack.item(),
+                stack,
+                Collider::cuboid(0.03, 0.03, 0.03),
+                RigidBody::Kinematic,
+                Sensor,
+                CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                Transform::from_xyz(-6.0, 1.0, 3.0),
+                Visibility::default(),
+            ))
+            .id()
+    }
+
+    #[test]
+    fn the_backpack_shuts_on_the_back_and_opens_where_it_is_set_down() {
+        let mut r = Rig::new();
+        let origin = add_storage(&mut r);
+        let [bag, flap, wrench] = ["Item_Backpack_Canvas", "Part_Backpack_Flap", "Tool_Wrench_13mm"].map(|n| named(&mut r, n));
+        let open = |r: &Rig| r.app.world().get::<HingePart>(flap).unwrap().is_open;
+        r.app.world_mut().get_mut::<HingePart>(flap).unwrap().is_open = true;
+        r.run(90);
+        // Open, its flap is aimed at where it stands up behind the bag.
+        let top = r.global(flap).transform_point(Vec3::new(0.0, -0.1, 0.1));
+        let t = r.aim(origin, top + Vec3::new(0.0, 0.3, 0.6), top);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(flap)), "{t:?}");
+        press(&mut r, KeyCode::KeyB);
+        assert_eq!(r.app.world().resource::<HandsState>().worn_backpack, Some(bag));
+        assert_eq!(r.app.world().get::<Visibility>(bag), Some(&Visibility::Hidden));
+        assert!(!open(&r));
+
+        take(&mut r, origin, wrench);
+        r.aim(origin, Vec3::new(-6.0, 1.6, -4.0), Vec3::new(-9.0, 1.6, -4.0));
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(r.hand(), Some(wrench), "nothing goes into a bag on the back");
+
+        press(&mut r, KeyCode::KeyB);
+        r.run(90);
+        assert_eq!(r.app.world().resource::<HandsState>().worn_backpack, None);
+        assert!(open(&r));
+        assert!((r.global(bag).rotation * Vec3::Y).y > 0.999, "it stands upright");
+        r.aim(bag, Vec3::new(0.0, 0.3, 0.9), Vec3::new(0.0, 0.12, 0.14));
+        press(&mut r, KeyCode::KeyF);
+        assert!(r.hand().is_none() && inside(&r, wrench, bag) && switched_off(&r, wrench));
+        let held = r.app.world().resource::<HandsState>().carried_weight_kg;
+        assert!(held < 0.01, "{held}");
+        press(&mut r, KeyCode::KeyB);
+        let held = r.app.world().resource::<HandsState>().carried_weight_kg;
+        assert!((held - 1.4).abs() < 0.01, "the bag and the wrench on the back: {held}");
+    }
+
+    #[test]
+    fn bolts_pack_eight_to_a_slot_by_size() {
+        let mut r = Rig::new();
+        add_storage(&mut r);
+        let [bag, flap] = ["Item_Backpack_Canvas", "Part_Backpack_Flap"].map(|n| named(&mut r, n));
+        r.app.world_mut().get_mut::<HingePart>(flap).unwrap().is_open = true;
+        r.run(90);
+        let pack = |r: &mut Rig, stack: Entity| {
+            r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(stack);
+            r.aim(bag, Vec3::new(0.0, 0.3, 0.9), Vec3::new(0.0, 0.12, 0.14));
+            press(r, KeyCode::KeyF);
+        };
+        let count = |r: &Rig, e: Entity| r.app.world().get::<LooseFastener>(e).unwrap().count;
+        let stored = |r: &Rig| r.app.world().get::<StorageContainer>(bag).unwrap().stored_items.clone();
+        let [six, five, other] = [(13, 6), (13, 5), (17, 4)].map(|(size, n)| bolts(&mut r, size, n));
+        pack(&mut r, six);
+        pack(&mut r, other);
+        assert_eq!(stored(&r), vec![six, other], "another size takes its own slot");
+        pack(&mut r, five);
+        assert_eq!((count(&r, six), count(&r, five)), (8, 3));
+        assert_eq!(r.hand(), Some(five), "what did not fit stays in the hand");
+        assert_eq!(r.app.world().get::<PhysicalItem>(six).unwrap().stowed_in, Some(bag));
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(stored(&r), vec![six, other, five]);
+        let two = bolts(&mut r, 13, 2);
+        pack(&mut r, two);
+        assert_eq!(count(&r, five), 5);
+        assert!(r.app.world().get_entity(two).is_err() && r.hand().is_none());
+    }
+
     #[test]
     fn a_spare_takes_the_old_parts_slot_and_the_old_part_is_solid_again_on_its_mount() {
         use crate::bukhanka::gearbox_sim::spawn_assembly_socket;

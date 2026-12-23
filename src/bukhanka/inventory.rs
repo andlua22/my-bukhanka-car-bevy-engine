@@ -8,7 +8,7 @@ use super::assets::{
     FastenerLibrary,    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackStage,
     ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
-use super::bolts::{LooseFastener, pullable, spawn_fastener};
+use super::bolts::{HANDFUL, LooseFastener, pullable, spawn_fastener};
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
@@ -38,7 +38,7 @@ use super::wrench::{
     tool_fits, work_the_tool,
 };
 use super::assets::build_convex_collider;
-use super::storage::{LidPick, Stowed, pack_check, slot_pose, stow, tuck_away, unstow};
+use super::storage::{LidPick, Refusal, Stowed, pack_check, slot_pose, stow, tuck_away, unstow};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
 use super::wheels::{index_of, is_tyre, is_wheel, rim_of, tyre_of};
@@ -2737,7 +2737,7 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
-    (rest_q, cargo_q, mut held_cable, colliders_q, sensors_q, doorways_q, parents_q, stowed_q, coms_q): (
+    (rest_q, cargo_q, mut held_cable, colliders_q, sensors_q, doorways_q, parents_q, stowed_q, coms_q, mut fasteners_q): (
         Query<&RestPose>,
         Query<(&CargoLocked, &GlobalTransform)>,
         ResMut<HeldCable>,
@@ -2747,6 +2747,7 @@ fn handle_drop_pack_backpack_keys(
         Query<&ChildOf>,
         Query<&Stowed>,
         Query<&CenterOfMass>,
+        Query<&mut LooseFastener>,
     ),
 ) {
     if !capture.captured || engine.driving_mode {
@@ -2915,12 +2916,16 @@ fn handle_drop_pack_backpack_keys(
                     let solid = |e| stops_items(e, &sensors_q, &doorways_q);
                     place_pos = pulled_back(&spatial_query, collider, cam_gtf.translation(), place_pos, Quat::IDENTITY, &filter, &solid);
                 }
+                // Upright, its front to the player, so that what is in it lies as it was packed.
+                let turn = Quat::from_rotation_y((-fwd_flat.x).atan2(-fwd_flat.z));
                 if let Ok((_, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(bp_ent) {
                     commands.entity(bp_ent).remove::<(Sensor, SleepingDisabled)>().insert((
                         RigidBody::Dynamic,
                         Position(place_pos),
+                        Rotation(turn),
                         loose_layers(),
                     ));
+                    tf.rotation = turn;
                     *vis = Visibility::Visible;
                     tf.translation = place_pos;
                     if let Some(mut lv) = lv_opt {
@@ -2940,42 +2945,40 @@ fn handle_drop_pack_backpack_keys(
                 hands.push_sfx(MechanicSfx::BackpackZip);
                 hands.notify("Placed Canvas Backpack down (open flap to pack/unpack items with F).");
             }
-        } else if let Some(held_ent) = hands.main_hand
-            && let Ok((item, _, mut vis, _, _, _)) = items_q.get_mut(held_ent)
-            && item.kind == WorkshopKind::Backpack
-        {
-            commands.entity(held_ent).insert((
+        } else {
+            let bag = |e: &Entity| items_q.get(*e).is_ok_and(|(item, ..)| item.kind == WorkshopKind::Backpack);
+            let held = hands.main_hand.filter(bag);
+            let aimed = target.entity.and_then(|t| container_of(t, &items_q, &parents_q)).filter(bag);
+            let Some(bag_ent) = held.or(aimed) else {
+                hands.notify("Look at or hold Item_Backpack_Canvas to wear it (B).");
+                return;
+            };
+            if let Ok((locked, at)) = cargo_q.get(bag_ent) {
+                unlock_cargo(&mut commands, bag_ent, locked, at, Vec3::ZERO);
+            }
+            commands.entity(bag_ent).insert((
                 RigidBody::Kinematic,
                 Sensor,
                 SleepingDisabled,
                 CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
             ));
-            *vis = Visibility::Hidden;
-            hands.worn_backpack = Some(held_ent);
-            hands.main_hand = None;
+            if let Ok((_, _, mut vis, ..)) = items_q.get_mut(bag_ent) {
+                *vis = Visibility::Hidden;
+            }
+            // The flap goes shut as it is swung up.
+            for lid in children_q.get(bag_ent).into_iter().flat_map(|c| c.iter()) {
+                if let Ok(mut hinge) = hinges_q.get_mut(lid) {
+                    (hinge.is_open, hinge.progress) = (false, 0.0);
+                    let shut = hinge.closed_rotation;
+                    commands.entity(lid).entry::<Transform>().and_modify(move |mut t| t.rotation = shut);
+                }
+            }
+            if held.is_some() {
+                hands.main_hand = None;
+            }
+            hands.worn_backpack = Some(bag_ent);
             hands.push_sfx(MechanicSfx::BackpackZip);
             hands.notify("Backpack equipped on back!");
-        } else {
-            if let Some(t_ent) = target.entity
-                && let Ok((item, _, mut vis, _, _, _)) = items_q.get_mut(t_ent)
-                && item.kind == WorkshopKind::Backpack
-            {
-                if let Ok((locked, at)) = cargo_q.get(t_ent) {
-                    unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
-                }
-                commands.entity(t_ent).insert((
-                    RigidBody::Kinematic,
-                    Sensor,
-                    SleepingDisabled,
-                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                ));
-                *vis = Visibility::Hidden;
-                hands.worn_backpack = Some(t_ent);
-                hands.push_sfx(MechanicSfx::BackpackZip);
-                hands.notify("Backpack equipped on back!");
-            } else {
-                hands.notify("Look at or hold Item_Backpack_Canvas to wear it (B).");
-            }
         }
         return;
     }
@@ -2985,7 +2988,12 @@ fn handle_drop_pack_backpack_keys(
         let aimed = target.entity.and_then(|t| container_of(t, &items_q, &parents_q));
         let Some(box_ent) = aimed else {
             if hands.main_hand.is_some() {
-                hands.notify("Look at an open toolbox or backpack to pack (F).");
+                let how = if hands.worn_backpack.is_some() {
+                    "Take the backpack off (B) to pack it, or look at an open toolbox (F)."
+                } else {
+                    "Look at an open toolbox or backpack to pack (F)."
+                };
+                hands.notify(how);
             }
             return;
         };
@@ -3026,6 +3034,37 @@ fn handle_drop_pack_backpack_keys(
         let used = cont.stored_items.iter().filter_map(|&e| items_q.get(e).ok()).fold((0.0, 0.0), |(kg, l), (p, ..)| {
             (kg + p.weight_kg, l + p.volume_l)
         });
+        // Bolts first join a handful of their size that is in there, up to eight to a slot.
+        if let Ok(have) = fasteners_q.get(held_ent) {
+            let stack = cont.stored_items.iter().copied().find(|&e| {
+                fasteners_q.get(e).is_ok_and(|s| s.size == have.size && s.count < HANDFUL)
+            });
+            if let Some(stack) = stack
+                && let Ok([mut stored, mut have]) = fasteners_q.get_many_mut([stack, held_ent])
+            {
+                let moved = f32::from(have.count.min(HANDFUL - stored.count));
+                let each = have.item();
+                let (kg, l) = (moved * each.weight_kg / f32::from(have.count), moved * each.volume_l / f32::from(have.count));
+                if used.0 + kg > cont.max_kg + 1e-3 || used.1 + l > cont.max_volume_l + 1e-3 {
+                    hands.notify(if used.0 + kg > cont.max_kg { Refusal::Weight } else { Refusal::Volume }.why(&each.label));
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                let emptied = stored.gather(&mut have);
+                let mut full = stored.item();
+                full.stowed_in = Some(box_ent);
+                commands.entity(stack).insert((full, Mass(stored.mass_kg())));
+                if emptied {
+                    commands.entity(held_ent).despawn();
+                    hands.main_hand = None;
+                } else {
+                    commands.entity(held_ent).insert((have.item(), Mass(have.mass_kg())));
+                }
+                hands.push_sfx(MechanicSfx::BackpackZip);
+                hands.notify(format!("Packed: {} in a slot", stored.label()));
+                return;
+            }
+        }
         let taken: Vec<usize> = cont.stored_items.iter().filter_map(|&e| stowed_q.get(e).ok().map(|s| s.slot)).collect();
         match pack_check(box_kind, cont, used, &taken, thing) {
             Err(refusal) => {
