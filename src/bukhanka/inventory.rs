@@ -1238,6 +1238,7 @@ struct MechQueries<'w, 's> {
     installed: MessageWriter<'w, PartInstalled>,
     hulls: HullSources<'w, 's>,
     cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
+    drums_q: Query<'w, 's, &'static mut FluidContainer, Without<PhysicalItem>>,
     fasteners_q: Query<'w, 's, &'static mut LooseFastener>,
     library: Res<'w, FastenerLibrary>,
     meshes: Res<'w, Assets<Mesh>>,
@@ -1643,23 +1644,32 @@ fn handle_mechanic_interactions(
 
     // Continuous fluid pouring when holding Left Click / R while holding a fluid canister!
     let mut did_pour = false;
+    // The waste drum, if it is what the crosshair is on.
+    let drum = target.entity.filter(|&e| target.kind == InteractKind::FluidPoint && mq.drums_q.contains(e));
     if interact_hold
         && let Some(held_ent) = hands.main_hand
         && let Ok((item, Some(mut cont), _, _)) = mq.items_q.get_mut(held_ent)
-        && matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)
+        // The pan is only ever tipped out over the drum.
+        && (matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)
+            || (item.kind == WorkshopKind::OilDrainPan && drum.is_some()))
         && cont.liters > 0.01
     {
         did_pour = true;
         hands.pour_tilt = (hands.pour_tilt + dt * 5.0).min(1.0);
-        let rate = if item.kind == WorkshopKind::Jerrycan20L { 0.85 } else { 0.45 };
-        let poured = (rate * dt).min(cont.liters);
+        let rate = if matches!(item.kind, WorkshopKind::Jerrycan20L | WorkshopKind::OilDrainPan) { 0.85 } else { 0.45 };
+        let room = drum.and_then(|e| mq.drums_q.get(e).ok()).map_or(f32::INFINITY, |d| d.max_liters - d.liters);
+        let poured = (rate * dt).min(cont.liters).min(room.max(0.0));
         cont.liters -= poured;
         fluids.pouring_active = true;
         fluids.active_pour_kind = Some(cont.kind);
 
         // Route into matching open filler if looking at it, else emit gravity stream!
         let mut caught_by_filler = false;
-        if target.kind == InteractKind::FluidPoint {
+        if let Some(mut drum) = drum.and_then(|e| mq.drums_q.get_mut(e).ok()) {
+            drum.kind = cont.kind;
+            drum.liters += poured;
+            caught_by_filler = true;
+        } else if target.kind == InteractKind::FluidPoint {
             match (cont.kind, target.title.as_str()) {
                 (FluidKind::MotorOil, s) if s.contains("Oil Filler") => {
                     fluids.oil_liters = (fluids.oil_liters + poured).min(fluids.oil_max_liters);

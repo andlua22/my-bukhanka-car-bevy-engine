@@ -1173,6 +1173,7 @@ fn update_interaction_raycast(
                 ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
                 ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
                 ServicePointKind::FuelSelectorValve => ("Fuel Tank Selector Valve".to_owned(), format!("Active: {} | E: Switch L / R / OFF", fluids.fuel_valve.label())),
+                ServicePointKind::WasteDrum => ("Waste Drum".to_owned(), "Hold LMB/R with the drain pan to empty it".to_owned()),
             };
             *target = InteractionTarget {
                 entity: Some(cur),
@@ -1574,6 +1575,7 @@ mod tests {
     };
     use crate::bukhanka::cab_controls::CabControlsState;
     use crate::bukhanka::environment::GarageLightsState;
+    use crate::bukhanka::fluids::FluidKind;
     use crate::bukhanka::inventory::{ItemSizeClass, PhysicalInventoryPlugin};
     use crate::bukhanka::inventory::JackState;
     use crate::bukhanka::socket_behaviour as sockets;
@@ -2945,6 +2947,45 @@ mod tests {
                 assert!((y[0] - 0.11 - h).abs() < 1e-5 && (y[1] - 0.10 - h * 0.5).abs() < 1e-5, "{jack} {h}: {y:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_full_pan_is_emptied_into_the_waste_drum_and_nowhere_else() {
+        let mut r = Rig::new();
+        add_workshop(&mut r);
+        let pan = named(&mut r, "Tool_OilDrainPan");
+        r.app.world_mut().get_mut::<FluidContainer>(pan).unwrap().liters = 4.0;
+        let at = Vec3::new(-8.0, 0.44, 0.0);
+        let drum = r.app.world_mut().spawn((
+            FluidServicePoint { kind: ServicePointKind::WasteDrum },
+            FluidContainer { kind: FluidKind::MotorOil, liters: 0.0, max_liters: 200.0 },
+            RigidBody::Static,
+            Collider::cylinder(0.29, 0.88),
+            Transform::from_translation(at),
+        )).id();
+        r.run(3);
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(pan);
+        let held = |r: &Rig| [pan, drum].map(|e| r.app.world().get::<FluidContainer>(e).unwrap().liters);
+        let hold_button = |r: &mut Rig| {
+            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            r.app.update();
+            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+            for _ in 0..20 {
+                r.app.update();
+            }
+            r.app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        };
+        let origin = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default())).id();
+        r.run(1);
+        // Away from the drum the pan stays level.
+        r.aim(origin, at + Vec3::new(0.0, 1.2, 1.0), at + Vec3::new(3.0, 0.0, 0.0));
+        hold_button(&mut r);
+        assert_eq!(held(&r), [4.0, 0.0]);
+        let t = r.aim(origin, at + Vec3::new(0.0, 1.2, 0.7), at + Vec3::Y * 0.2);
+        assert_eq!((t.kind, t.entity), (InteractKind::FluidPoint, Some(drum)), "{t:?}");
+        hold_button(&mut r);
+        let [left, poured] = held(&r);
+        assert!(poured > 0.1 && (left + poured - 4.0).abs() < 1e-4, "{left} {poured}");
     }
 
     #[test]

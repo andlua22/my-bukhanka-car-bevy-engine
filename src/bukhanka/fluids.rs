@@ -96,6 +96,7 @@ pub enum ServicePointKind {
     FuelFillerLeft,
     FuelFillerRight,
     FuelSelectorValve,
+    WasteDrum,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -803,6 +804,10 @@ fn simulate_droplets_and_puddles(
         // Into a drain pan the drop has passed through the mouth of on this step.
         let mut caught = false;
         for (pan_gtf, mut pan) in &mut pans {
+            // A pan on its side or upside down holds nothing.
+            if pan_gtf.up().y < 0.5 {
+                continue;
+            }
             let pp = pan_gtf.translation();
             let horiz = Vec2::new(at.x - pp.x, at.z - pp.z).length();
             if horiz < 0.25 && at.y <= pp.y + 0.14 && above >= pp.y - 0.06 {

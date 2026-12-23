@@ -1,4 +1,5 @@
 use avian3d::prelude::*;
+use super::fluids::{FluidContainer, FluidKind, FluidServicePoint, ServicePointKind};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{
@@ -18,6 +19,8 @@ use super::surface::SurfaceState;
 pub const SHELF_SIZE: Vec3 = Vec3::new(0.68, 0.04, 3.8);
 pub const SHELF_CENTRE_XZ: Vec2 = Vec2::new(4.42, -1.0);
 pub const SHELF_HEIGHTS: [f32; 4] = [0.45, 1.05, 1.65, 2.25];
+/// Where the open drum for waste stands, its middle.
+const WASTE_DRUM: Vec3 = Vec3::new(3.95, 0.44, -4.35);
 pub const SHELF_POST_SIZE: Vec3 = Vec3::new(0.05, 2.40, 0.05);
 pub const SHELF_POST_X: [f32; 2] = [4.10, 4.74];
 pub const SHELF_POST_Z: [f32; 3] = [-2.85, -1.0, 0.85];
@@ -1278,16 +1281,44 @@ fn setup_garage_and_yard(
     }
 
     // 11. Oil drums & hangable WorkLamp hooks (in pit, beside engine, above workbench).
-    for (idx, pos) in [Vec3::new(3.95, 0.44, -4.35), Vec3::new(4.25, 0.44, -3.55)].iter().enumerate() {
-        commands.spawn((
-            Name::new(format!("Garage_OilDrum_{idx}")),
-            Mesh3d(meshes.add(Cylinder::new(0.29, 0.88))),
-            MeshMaterial3d(drum_red_mat.clone()),
-            RigidBody::Static,
-            Collider::cylinder(0.29, 0.88),
-            Transform::from_translation(*pos),
-        ));
-    }
+    commands.spawn((
+        Name::new("Garage_OilDrum_1"),
+        Mesh3d(meshes.add(Cylinder::new(0.29, 0.88))),
+        MeshMaterial3d(drum_red_mat.clone()),
+        RigidBody::Static,
+        Collider::cylinder(0.29, 0.88),
+        Transform::from_xyz(4.25, 0.44, -3.55),
+    ));
+    // The other stands open for what is drained out of the van: a shell seen from both sides
+    // and a black bottom.
+    let waste_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.16, 0.17, 0.18),
+        perceptual_roughness: 0.55,
+        metallic: 0.6,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let dregs_mat = std_mats.add(StandardMaterial {
+        base_color: Color::srgb(0.02, 0.015, 0.01),
+        perceptual_roughness: 0.15,
+        ..default()
+    });
+    commands.spawn((
+        Name::new("Garage_WasteDrum"),
+        Mesh3d(meshes.add(Cylinder::new(0.29, 0.88).mesh().without_caps())),
+        MeshMaterial3d(waste_mat),
+        RigidBody::Static,
+        Collider::cylinder(0.29, 0.88),
+        Transform::from_translation(WASTE_DRUM),
+        FluidServicePoint { kind: ServicePointKind::WasteDrum },
+        FluidContainer { kind: FluidKind::MotorOil, liters: 0.0, max_liters: 200.0 },
+        children![(
+            Mesh3d(meshes.add(Circle::new(0.288))),
+            MeshMaterial3d(dregs_mat),
+            Transform::from_xyz(0.0, -0.40, 0.0).with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+        )],
+    ));
     for (label, pos) in [
         ("Pit Hook (Underbody)", Vec3::new(-0.46, -0.52, -0.15)),
         ("Workbench Lamp Hook", Vec3::new(-1.55, 1.85, -4.52)),

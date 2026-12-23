@@ -147,3 +147,15 @@ fn the_drain_runs_at_the_plug_and_slower_as_it_empties() {
     run(&mut app, 4.0);
     assert!(app.world().resource::<VehicleFluids>().oil_liters < 0.001);
 }
+
+#[test]
+fn a_pan_on_its_side_catches_nothing() {
+    let mut app = yard();
+    slack_drain_bolt(&mut app);
+    let pan = pan(&mut app, 0.0);
+    let at = Transform::from_xyz(0.045, -1.5, 0.88).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+    app.world_mut().entity_mut(pan).insert((at, GlobalTransform::from(at)));
+    run(&mut app, 10.0);
+    assert_eq!(app.world().get::<FluidContainer>(pan).unwrap().liters, 0.0);
+    assert!(app.world_mut().query::<&SpillDecal>().iter(app.world()).map(|s| s.litres).sum::<f32>() > 0.3);
+}
