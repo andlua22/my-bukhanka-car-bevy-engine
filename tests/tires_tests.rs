@@ -127,3 +127,19 @@ fn rolling_resistance_leaves_a_standing_wheel_alone() {
     drivetrain::integrate_wheel(&mut wheel, 0.0, 0.0, RADIUS, DT);
     assert_eq!(wheel.omega, 0.0);
 }
+
+#[test]
+fn a_wheel_in_the_air_obeys_its_brake_and_runs_down_on_its_own() {
+    let spinning = WheelDynamics { omega: 30.0, ..default() };
+    let mut braked = WheelDynamics { brake_torque: 2_600.0, ..spinning };
+    drivetrain::heavy_air_spin(&mut braked, DT);
+    drivetrain::heavy_air_spin(&mut braked, DT);
+    assert_eq!(braked.omega, 0.0);
+
+    let mut free = spinning;
+    for _ in 0..260 {
+        drivetrain::heavy_air_spin(&mut free, DT);
+    }
+    // 2.6 kg·m² against 0.6 N·m·s/rad: down to 1/e in 4.3 s.
+    assert!((free.omega - 30.0 / std::f32::consts::E).abs() < 0.5, "{}", free.omega);
+}

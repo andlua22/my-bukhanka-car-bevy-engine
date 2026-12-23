@@ -312,7 +312,7 @@ pub fn integrate_wheel_with_stiffness(
     let drag = wheel.rolling_resistance * radius * (wheel.omega / 1.0).tanh();
     let net = wheel.drive_torque - longitudinal_force * radius - drag;
 
-    let mut omega = {
+    let omega = {
         let delta = net / WHEEL_INERTIA * dt;
         if d_fx_d_kappa.abs() > 1.0 && v_ref > 0.05 {
             let denom = 1.0 + dt * (radius * radius * d_fx_d_kappa) / (WHEEL_INERTIA * v_ref);
@@ -325,24 +325,25 @@ pub fn integrate_wheel_with_stiffness(
         }
     };
 
-    if brake_torque > 0.0 {
-        // Pads can only slow the wheel down: the brake may stop it, never spin it backwards.
-        let brake_delta = brake_torque.abs() / WHEEL_INERTIA * dt;
-        omega = if omega.abs() <= brake_delta {
-            0.0
-        } else {
-            omega - omega.signum() * brake_delta
-        };
-    }
-
-    wheel.omega = omega.clamp(-220.0, 220.0);
+    wheel.omega = braked(omega, brake_torque, dt).clamp(-220.0, 220.0);
     wheel.spin_angle = (wheel.spin_angle + wheel.omega * dt) % std::f32::consts::TAU;
 }
 
-/// A wheel with no ground contact still obeys engine torque and its own inertia.
+/// Wheel speed after `dt` of braking. Pads can only slow a wheel: they may stop it, never turn it
+/// backwards.
+fn braked(omega: f32, brake_torque: f32, dt: f32) -> f32 {
+    let lost = brake_torque.abs() / WHEEL_INERTIA * dt;
+    if omega.abs() <= lost { 0.0 } else { omega - omega.signum() * lost }
+}
+
+/// What bearings, oil and air take from a wheel spinning free, N·m per rad/s.
+const FREE_SPIN_DRAG: f32 = 0.6;
+
+/// A wheel with no ground contact still obeys engine torque, its brake and its own inertia.
 pub fn heavy_air_spin(wheel: &mut WheelDynamics, dt: f32) {
     let dt = dt.clamp(0.0005, 0.05);
-    wheel.omega += wheel.drive_torque / WHEEL_INERTIA * dt;
+    let net = wheel.drive_torque - FREE_SPIN_DRAG * wheel.omega;
+    wheel.omega = braked(wheel.omega + net / WHEEL_INERTIA * dt, wheel.brake_torque, dt).clamp(-220.0, 220.0);
     wheel.slip_ratio *= 0.9;
     wheel.slip_angle *= 0.8;
     wheel.spin_angle = (wheel.spin_angle + wheel.omega * dt) % std::f32::consts::TAU;
