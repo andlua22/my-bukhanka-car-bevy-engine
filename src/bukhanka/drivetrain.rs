@@ -10,6 +10,10 @@ use bevy::prelude::*;
 
 use super::engine_sim::DriveMode;
 
+/// Starter motor: its torque at rest, and the crank speed at which it has none left.
+pub const STARTER_STALL_NM: f32 = 55.0;
+pub const STARTER_FREE_RPM: f32 = 220.0;
+
 /// UMZ-4178 (UAZ-452) ratings used as the curve anchors.
 pub const PEAK_TORQUE_NM: f32 = 168.0;
 pub const PEAK_TORQUE_RPM: f32 = 2400.0;
@@ -184,7 +188,8 @@ pub fn step_engine_and_clutch(
     let mut engine_torque = if input.running {
         umz417_torque_nm(rpm_now) * input.throttle * input.filter_power
     } else if input.starter_cranking {
-        55.0
+        // It pushes hardest at rest and not at all once the crank outruns it.
+        STARTER_STALL_NM * (1.0 - rpm_now / STARTER_FREE_RPM).max(0.0)
     } else {
         0.0
     };

@@ -1,6 +1,17 @@
 //! Cold starting: below freezing the UMZ-4178 should not catch on the starter alone.
 
-use my_golf_4_car::bukhanka::engine_sim::{COLD_START_CATCH_CHANCE, cold_start_chance};
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, DetachablePart, VehicleModule};
+use my_golf_4_car::bukhanka::cab_controls::CabControlsState;
+use my_golf_4_car::bukhanka::drivetrain::{DrivetrainState, EngineInputs, step_engine_and_clutch};
+use my_golf_4_car::bukhanka::engine_sim::{
+    COLD_START_CATCH_CHANCE, EngineSimPlugin, EngineSimState, cold_start_chance,
+};
+use my_golf_4_car::bukhanka::environment::MudPatchZones;
+use my_golf_4_car::bukhanka::fluids::VehicleFluids;
+use my_golf_4_car::bukhanka::inventory::HandsState;
+use my_golf_4_car::bukhanka::surface::SurfaceState;
 
 #[test]
 fn frosty_cold_engine_needs_the_choke() {
@@ -28,4 +39,140 @@ fn the_colder_it_is_the_harder_it_starts() {
     let bitter = cold_start_chance(0.5, -3.0, -25.0);
     assert!(mild > bitter, "cold penalty missing: {mild} vs {bitter}");
     assert!(bitter < COLD_START_CATCH_CHANCE, "should need more choke at -25: {bitter}");
+}
+
+const DT: f32 = 1.0 / 60.0;
+
+/// Everything the engine asks for before it will catch.
+const FITTED: [&str; 21] = [
+    "Part_Elec_Battery_12V",
+    "Part_UMZ417_Starter",
+    "Part_UMZ417_IgnitionCoil",
+    "Part_UMZ417_Distributor",
+    "Part_UMZ417_DistributorCap",
+    "Part_UMZ417_DistributorRotor",
+    "Part_UMZ417_Carburetor_K151",
+    "Part_UMZ417_FuelPump_Mech",
+    "Part_UMZ417_FuelFilter",
+    "Part_UMZ417_SparkPlug_1",
+    "Part_UMZ417_SparkPlug_2",
+    "Part_UMZ417_SparkPlug_3",
+    "Part_UMZ417_SparkPlug_4",
+    "Part_UMZ417_Piston_1",
+    "Part_UMZ417_Piston_2",
+    "Part_UMZ417_ConRod_1",
+    "Part_UMZ417_ConRod_2",
+    "Part_UMZ417_Piston_3",
+    "Part_UMZ417_Piston_4",
+    "Part_UMZ417_ConRod_3",
+    "Part_UMZ417_ConRod_4",
+];
+
+/// The cab without its physics: the keys, the engine, and the drivetrain it turns.
+fn cab(coolant_c: f32, air_c: f32, choke: f32, without: &str) -> App {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, EngineSimPlugin))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<BukhankaRegistry>()
+        .init_resource::<VehicleFluids>()
+        .init_resource::<HandsState>()
+        .init_resource::<CabControlsState>()
+        .init_resource::<MudPatchZones>()
+        .insert_resource(SurfaceState { air_temp_c: air_c, ..default() })
+        .insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)))
+        .add_systems(PreUpdate, turn_the_crank);
+    for name in FITTED.iter().filter(|n| **n != without) {
+        let part = DetachablePart {
+            name: (*name).to_owned(),
+            module: VehicleModule::EngineUmz417,
+            installed: true,
+            required_bolts: Vec::new(),
+            mass_kg: 1.0,
+            mount_parent: None,
+            mount_local_tf: Transform::default(),
+        };
+        let e = app.world_mut().spawn(part).id();
+        app.world_mut().resource_mut::<BukhankaRegistry>().parts_by_name.insert((*name).to_owned(), e);
+    }
+    app.world_mut().resource_mut::<DrivetrainState>().engine_omega = 0.0;
+    app.world_mut().resource_mut::<DrivetrainState>().rpm = 0.0;
+    let mut sim = app.world_mut().resource_mut::<EngineSimState>();
+    (sim.driving_mode, sim.ignition_on) = (true, true);
+    (sim.coolant_temp_c, sim.ambient_temp_c, sim.choke) = (coolant_c, air_c, choke);
+    app.finish();
+    app.cleanup();
+    app.update();
+    app
+}
+
+fn turn_the_crank(sim: Res<EngineSimState>, mut drive: ResMut<DrivetrainState>) {
+    let input = EngineInputs {
+        running: sim.running,
+        throttle: sim.throttle,
+        clutch_pedal: sim.clutch,
+        gear: sim.gear,
+        drive_mode: sim.drive_mode,
+        starter_cranking: sim.starter_cranking && sim.starter_powered,
+        filter_power: 1.0,
+        seized: sim.seized,
+    };
+    step_engine_and_clutch(&mut drive, input, [4_000.0; 4], [0.9; 4], 0.372, DT);
+}
+
+fn sim(app: &App) -> &EngineSimState {
+    app.world().resource::<EngineSimState>()
+}
+
+/// Seconds of `X` until it runs, or `None` if it never does in `limit`.
+fn crank(app: &mut App, limit: f32) -> Option<f32> {
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+    for tick in 1..=(limit / DT) as u32 {
+        app.update();
+        if sim(app).running {
+            return Some(tick as f32 * DT);
+        }
+        assert!(sim(app).rpm < 220.0, "the starter spun it to {}", sim(app).rpm);
+    }
+    None
+}
+
+#[test]
+fn at_minus_six_it_starts_only_on_the_choke_and_takes_a_while() {
+    let mut app = cab(-6.0, -6.0, 0.0, "");
+    assert_eq!(crank(&mut app, 10.0), None, "{}", sim(&app).missing_reason);
+    assert!(sim(&app).missing_reason.is_empty(), "{}", sim(&app).missing_reason);
+    let mut app = cab(-6.0, -6.0, 1.0, "");
+    let t = crank(&mut app, 10.0).expect("the choke did not help");
+    assert!((1.0..3.0).contains(&t), "{t}");
+}
+
+#[test]
+fn a_warm_engine_catches_in_under_a_second() {
+    for (coolant, air) in [(22.0, 12.0), (85.0, -10.0)] {
+        let t = crank(&mut cab(coolant, air, 0.0, ""), 5.0).expect("warm engine did not start");
+        assert!((0.55..1.0).contains(&t), "{t}");
+    }
+}
+
+#[test]
+fn letting_go_of_the_starter_begins_the_count_again() {
+    let mut app = cab(-6.0, -6.0, 1.0, "");
+    assert_eq!(crank(&mut app, 1.0), None);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyX);
+    for _ in 0..30 {
+        app.update();
+    }
+    assert_eq!(crank(&mut app, 1.0), None);
+}
+
+#[test]
+fn an_engine_that_cannot_fire_only_turns_as_fast_as_the_starter() {
+    let mut app = cab(22.0, 12.0, 0.0, "Part_UMZ417_IgnitionCoil");
+    assert_eq!(crank(&mut app, 5.0), None);
+    assert!(sim(&app).rpm > 150.0, "{}", sim(&app).rpm);
+    // With no battery the key turns nothing.
+    let mut app = cab(22.0, 12.0, 0.0, "Part_Elec_Battery_12V");
+    assert_eq!(crank(&mut app, 2.0), None);
+    assert_eq!(sim(&app).rpm, 0.0);
 }

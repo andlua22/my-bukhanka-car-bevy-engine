@@ -50,6 +50,10 @@ pub struct EngineSimState {
     pub driving_mode: bool,
     pub ignition_on: bool,
     pub starter_cranking: bool,
+    /// Whether the key has a starter to turn: one fitted, with a battery that can drive it.
+    pub starter_powered: bool,
+    /// How long the cranked engine has been firing without yet running on its own.
+    pub catch_s: f32,
     pub running: bool,
     pub seized: bool,
     pub choke: f32,
@@ -118,6 +122,8 @@ impl Default for EngineSimState {
             driving_mode: false,
             ignition_on: false,
             starter_cranking: false,
+            starter_powered: false,
+            catch_s: 0.0,
             running: false,
             seized: false,
             choke: 0.35,
@@ -395,6 +401,14 @@ pub fn cold_start_chance(choke: f32, coolant_c: f32, ambient_c: f32) -> f32 {
 /// Chance above which the engine catches while cranking.
 pub const COLD_START_CATCH_CHANCE: f32 = 0.72;
 
+/// How long a warm engine must be cranked before it runs.
+pub const CATCH_SECONDS: f32 = 0.6;
+
+/// How long it takes at this coolant temperature: a second longer for one frozen through.
+pub fn catch_seconds(coolant_c: f32) -> f32 {
+    CATCH_SECONDS + ((20.0 - coolant_c) / 26.0).clamp(0.0, 1.0)
+}
+
 fn step_umz417_engine(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -549,22 +563,29 @@ fn step_umz417_engine(
         sim.battery_volts = (sim.battery_volts - dt * 2.0).max(0.0);
     }
 
-    if sim.starter_cranking && has_battery && has_starter && !sim.seized {
+    sim.starter_powered = has_battery && has_starter && sim.battery_volts > 9.0;
+    let mut firing = false;
+    if sim.starter_cranking && sim.starter_powered && !sim.seized {
         // A cold battery sags harder and recovers slower.
         let cold = (-sim.ambient_temp_c).max(0.0);
         sim.battery_volts = (sim.battery_volts - dt * (0.25 + cold * 0.020)).max(9.2);
         // The starter spins the real crank through `drivetrain`, so we only observe the result.
         sim.rpm = drive.rpm;
-        if sim.missing_reason.is_empty() && sim.battery_volts > 10.2 {
-            // Cold engine + cold oil: the choke is what gets it to catch.
-            let chance = cold_start_chance(sim.choke, sim.coolant_temp_c, sim.ambient_temp_c);
-            if chance > COLD_START_CATCH_CHANCE || sim.rpm > 210.0 {
-                sim.running = true;
-            }
-        }
+        // Cold engine + cold oil: the choke is what gets it to catch.
+        firing = !sim.running
+            && sim.missing_reason.is_empty()
+            && sim.battery_volts > 10.2
+            && cold_start_chance(sim.choke, sim.coolant_temp_c, sim.ambient_temp_c) > COLD_START_CATCH_CHANCE;
     } else if !sim.running {
         sim.rpm = drive.rpm;
         sim.battery_volts = sim.battery_volts.lerp(if has_battery { 12.6 } else { 0.0 }, dt * 0.8);
+    }
+
+    // Letting go of the key, or anything that stops it firing, starts the count again.
+    sim.catch_s = if firing { sim.catch_s + dt } else { 0.0 };
+    if firing && sim.catch_s >= catch_seconds(sim.coolant_temp_c) {
+        sim.running = true;
+        sim.catch_s = 0.0;
     }
 
     if sim.running {

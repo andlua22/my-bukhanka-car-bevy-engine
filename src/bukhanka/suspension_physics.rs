@@ -387,7 +387,7 @@ fn step_dynamic_suspension_and_tires(
             clutch_pedal: pedal,
             gear: sim.gear,
             drive_mode: sim.drive_mode,
-            starter_cranking: sim.starter_cranking,
+            starter_cranking: sim.starter_cranking && sim.starter_powered,
             filter_power: engine_health,
             seized: sim.seized,
         },
