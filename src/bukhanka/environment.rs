@@ -359,6 +359,13 @@ fn build_terrain_mesh(mud: &MudPatchZones) -> Mesh {
     mesh
 }
 
+/// Bevy ignores a normal map without a word on a mesh that has no tangents.
+fn with_tangents(mesh: impl Into<Mesh>) -> Mesh {
+    mesh.into()
+        .with_generated_tangents()
+        .expect("indexed triangles with normals and UVs")
+}
+
 fn setup_garage_and_yard(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
@@ -559,7 +566,7 @@ fn setup_garage_and_yard(
     });
 
     // 1. Uneven heightfield outdoor terrain (cut out under garage pit!).
-    let terrain_mesh = build_terrain_mesh(&mud);
+    let terrain_mesh = with_tangents(build_terrain_mesh(&mud));
     let terrain_col = Collider::trimesh_from_mesh(&terrain_mesh)
         .unwrap_or_else(|| Collider::cuboid(230.0, 0.2, 230.0));
     commands.spawn((
@@ -574,7 +581,7 @@ fn setup_garage_and_yard(
     // 2. Concrete apron in front of the garage bay (+Z = 4.9 .. 12.2).
     commands.spawn((
         Name::new("Garage_Apron"),
-        Mesh3d(meshes.add(Cuboid::new(10.6, 0.16, 7.4))),
+        Mesh3d(meshes.add(with_tangents(Cuboid::new(10.6, 0.16, 7.4)))),
         MeshMaterial3d(apron_mat),
         RigidBody::Static,
         Collider::cuboid(10.6, 0.16, 7.4),
@@ -591,7 +598,7 @@ fn setup_garage_and_yard(
     for &(name, pos, size) in slabs {
         commands.spawn((
             Name::new(name),
-            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            Mesh3d(meshes.add(with_tangents(Cuboid::from_size(size)))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(size.x, size.y, size.z),
@@ -611,7 +618,7 @@ fn setup_garage_and_yard(
     for &(name, pos, size) in pit_walls {
         commands.spawn((
             Name::new(name),
-            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            Mesh3d(meshes.add(with_tangents(Cuboid::from_size(size)))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(size.x, size.y, size.z),
@@ -631,7 +638,7 @@ fn setup_garage_and_yard(
         let cz = -3.95 + (i as f32 + 0.5) * step_run;
         commands.spawn((
             Name::new(format!("Pit_Stair_{i}")),
-            Mesh3d(meshes.add(Cuboid::new(1.10, h, step_run))),
+            Mesh3d(meshes.add(with_tangents(Cuboid::new(1.10, h, step_run)))),
             MeshMaterial3d(interior_floor_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(1.10, h, step_run),
@@ -665,7 +672,7 @@ fn setup_garage_and_yard(
     for &(name, pos, size) in walls {
         commands.spawn((
             Name::new(name),
-            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            Mesh3d(meshes.add(with_tangents(Cuboid::from_size(size)))),
             MeshMaterial3d(brick_mat.clone()),
             RigidBody::Static,
             Collider::cuboid(size.x, size.y, size.z),
@@ -711,7 +718,7 @@ fn setup_garage_and_yard(
             ))
             .with_children(|p| {
                 p.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(gate_w, gate_h, 0.07))),
+                    Mesh3d(meshes.add(with_tangents(Cuboid::new(gate_w, gate_h, 0.07)))),
                     MeshMaterial3d(gate_mat.clone()),
                     RigidBody::Static,
                     Collider::cuboid(gate_w, gate_h, 0.07),
@@ -898,7 +905,7 @@ fn setup_garage_and_yard(
     // 9. Wooden workbench along rear-left wall (top surface Y = 0.90 m) + steel legs + pegboard.
     commands.spawn((
         Name::new("Garage_WorkbenchTop"),
-        Mesh3d(meshes.add(Cuboid::new(3.2, 0.08, 0.88))),
+        Mesh3d(meshes.add(with_tangents(Cuboid::new(3.2, 0.08, 0.88)))),
         MeshMaterial3d(wood_mat.clone()),
         RigidBody::Static,
         Collider::cuboid(3.2, 0.08, 0.88),
@@ -916,7 +923,7 @@ fn setup_garage_and_yard(
     }
     commands.spawn((
         Name::new("Garage_WorkbenchShelf"),
-        Mesh3d(meshes.add(Cuboid::new(3.0, 0.04, 0.74))),
+        Mesh3d(meshes.add(with_tangents(Cuboid::new(3.0, 0.04, 0.74)))),
         MeshMaterial3d(wood_mat.clone()),
         RigidBody::Static,
         Collider::cuboid(3.0, 0.04, 0.74),
@@ -977,8 +984,8 @@ fn setup_garage_and_yard(
     }
 
     // 12. Wooden perimeter fence & Soviet pine trees around the yard & off-road track.
-    let post_mesh = meshes.add(Cuboid::new(0.16, 1.4, 0.16));
-    let rail_mesh = meshes.add(Cuboid::new(0.08, 0.10, 4.0));
+    let post_mesh = meshes.add(with_tangents(Cuboid::new(0.16, 1.4, 0.16)));
+    let rail_mesh = meshes.add(with_tangents(Cuboid::new(0.08, 0.10, 4.0)));
     for side in [-1.0_f32, 1.0_f32] {
         let fx = side * 22.0;
         for step in -2..=6 {
@@ -1140,5 +1147,49 @@ fn sync_shop_lights(
                 LinearRgba::BLACK
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The garage and yard as the game builds them, without a window or a renderer.
+    fn built_yard() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<WetMaterial>()
+            .init_asset::<WorldAsset>()
+            .insert_resource(MudPatchZones::default())
+            .add_systems(Startup, setup_garage_and_yard);
+        app.update();
+        app
+    }
+
+    #[test]
+    fn every_normal_mapped_mesh_has_tangents() {
+        let mut app = built_yard();
+        let world = app.world_mut();
+        let mut plain = world.query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>();
+        let mut wet = world.query::<(&Mesh3d, &MeshMaterial3d<WetMaterial>)>();
+        let meshes = world.resource::<Assets<Mesh>>();
+        let mapped = plain
+            .iter(world)
+            .filter(|(_, m)| world.resource::<Assets<StandardMaterial>>().get(&m.0).unwrap().normal_map_texture.is_some())
+            .map(|(mesh, _)| mesh)
+            .chain(
+                wet.iter(world)
+                    .filter(|(_, m)| world.resource::<Assets<WetMaterial>>().get(&m.0).unwrap().base.normal_map_texture.is_some())
+                    .map(|(mesh, _)| mesh),
+            );
+        let mut checked = 0;
+        for mesh in mapped {
+            assert!(meshes.get(&mesh.0).unwrap().contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+            checked += 1;
+        }
+        assert!(checked > 30, "only {checked} normal-mapped meshes found");
     }
 }
