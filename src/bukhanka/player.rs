@@ -920,11 +920,11 @@ fn update_interaction_raycast(
 
     let mut cur = hit_ent;
     for _ in 0..4 {
-        // The spare and its tyre are one wheel to the crosshair: the tyre's proxy covers the rim.
-        if rq.parts_q.get(cur).is_ok_and(|(p, _)| p.installed && p.name == "Part_Wheel_Tire_Spare")
-            && let Ok(spare) = parents_q.get(cur)
+        // A tyre and its rim are one wheel to the crosshair: the tyre's proxy covers the rim.
+        if rq.parts_q.get(cur).is_ok_and(|(p, _)| p.installed && super::wheels::is_tyre(&p.name))
+            && let Ok(rim) = parents_q.get(cur)
         {
-            cur = spare.parent();
+            cur = rim.parent();
         }
         if let Ok((part, _)) = rq.parts_q.get(cur)
             && !sim.driving_mode
@@ -1172,6 +1172,9 @@ fn update_interaction_raycast(
             }
             if item.kind.is_jack() || item.label.contains("Jack") {
                 sub.push_str("  |  G: Pump · Shift+G: Lower");
+            }
+            if rq.parts_q.get(cur).is_ok_and(|(p, _)| super::wheels::is_wheel(&p.name)) {
+                sub.push_str("  |  Shift+E: Lever the tyre off");
             }
             *target = InteractionTarget {
                 entity: Some(cur),
@@ -2406,6 +2409,43 @@ mod tests {
         let rot = r.app.world().get::<Transform>(tyre).unwrap().rotation;
         assert!((rot * Vec3::X).y.abs() > 0.99, "put down on its edge");
         assert!(r.app.world().get::<DetachablePart>(tyre).is_none());
+    }
+
+    #[test]
+    fn a_tyre_comes_off_a_loose_wheel_only_and_goes_back_on() {
+        let mut r = Rig::with_mechanicals();
+        let (spare, tyre, root) = (r.part("Part_Wheel_Spare"), r.part("Part_Wheel_Tire_Spare"), r.root);
+        let shift_click = |r: &mut Rig| {
+            r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+            r.click();
+        };
+        // On its carrier the wheel keeps its tyre, whatever is pressed: it comes off whole.
+        let on_tyre = SPARE + Vec3::new(0.0, 0.0, 0.30);
+        r.aim(root, on_tyre + ABOVE, on_tyre);
+        shift_click(&mut r);
+        assert_eq!(r.hand(), Some(spare));
+        put_down(&mut r);
+        let both = r.app.world().get::<PhysicalItem>(spare).unwrap().weight_kg;
+        let aim_at_wheel = |r: &mut Rig| {
+            let at = r.global(spare).translation;
+            let origin = r.root;
+            let local = r.global(origin).to_matrix().inverse().transform_point3(at);
+            r.aim(origin, local + ABOVE, local)
+        };
+        let t = aim_at_wheel(&mut r);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(spare)), "{t:?}");
+        shift_click(&mut r);
+        r.run(3);
+        assert_eq!(r.hand(), Some(tyre));
+        assert!(!r.installed(tyre) && r.app.world().get::<ChildOf>(tyre).is_none());
+        let rim_alone = r.app.world().get::<PhysicalItem>(spare).unwrap().weight_kg;
+        assert!((both - rim_alone - 15.0).abs() < 0.01, "{both} kg with the tyre, {rim_alone} kg without");
+        aim_at_wheel(&mut r);
+        r.click();
+        r.run(3);
+        assert!(r.hand().is_none() && r.installed(tyre));
+        assert_eq!(r.app.world().get::<ChildOf>(tyre).unwrap().parent(), spare);
+        assert_eq!(r.app.world().get::<PhysicalItem>(spare).unwrap().weight_kg, both);
     }
 
     #[test]

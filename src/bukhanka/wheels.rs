@@ -18,6 +18,7 @@ pub struct WheelSpec {
     pub radius: f32,
     pub is_front: bool,
     pub rim_part_name: &'static str,
+    pub tyre_part_name: &'static str,
     pub spring_part_name: &'static str,
     pub shock_part_name: &'static str,
 }
@@ -29,6 +30,7 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: true,
         rim_part_name: "Part_Wheel_Rim_FL",
+        tyre_part_name: "Part_Wheel_Tire_FL",
         spring_part_name: "Part_Susp_LeafSpring_FL",
         shock_part_name: "Part_Susp_Shock_FL",
     },
@@ -38,6 +40,7 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: true,
         rim_part_name: "Part_Wheel_Rim_FR",
+        tyre_part_name: "Part_Wheel_Tire_FR",
         spring_part_name: "Part_Susp_LeafSpring_FR",
         shock_part_name: "Part_Susp_Shock_FR",
     },
@@ -47,6 +50,7 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: false,
         rim_part_name: "Part_Wheel_Rim_RL",
+        tyre_part_name: "Part_Wheel_Tire_RL",
         spring_part_name: "Part_Susp_LeafSpring_RL",
         shock_part_name: "Part_Susp_Shock_RL",
     },
@@ -56,10 +60,35 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: false,
         rim_part_name: "Part_Wheel_Rim_RR",
+        tyre_part_name: "Part_Wheel_Tire_RR",
         spring_part_name: "Part_Susp_LeafSpring_RR",
         shock_part_name: "Part_Susp_Shock_RR",
     },
 ];
+
+/// Outer radius of a rim without its tyre, m.
+pub const RIM_RADIUS: f32 = 0.2205;
+/// What a bare rim grips with, as a share of the ground's friction.
+pub const BARE_RIM_GRIP: f32 = 0.45;
+
+/// A rim, road wheel or spare, whether or not a tyre is on it.
+pub fn is_wheel(part: &str) -> bool {
+    part.starts_with("Part_Wheel_Rim_") || part == "Part_Wheel_Spare"
+}
+
+pub fn is_tyre(part: &str) -> bool {
+    part.starts_with("Part_Wheel_Tire_")
+}
+
+/// The tyre a rim was made with.
+pub fn tyre_of(rim: &str) -> String {
+    if rim == "Part_Wheel_Spare" { "Part_Wheel_Tire_Spare".to_owned() } else { rim.replace("_Rim_", "_Tire_") }
+}
+
+/// The rim a tyre was made for.
+pub fn rim_of(tyre: &str) -> String {
+    if tyre == "Part_Wheel_Tire_Spare" { "Part_Wheel_Spare".to_owned() } else { tyre.replace("_Tire_", "_Rim_") }
+}
 
 /// Index into `WHEEL_SPECS`, tire telemetry arrays and suspension telemetry arrays.
 pub fn index_of(corner: WheelCorner) -> usize {

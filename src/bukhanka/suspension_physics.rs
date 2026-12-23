@@ -10,6 +10,7 @@ use super::inventory::{HandsState, JackState, MechanicSfx, SimLayer};
 use super::surface;
 use super::drivetrain::{self, DrivetrainState};
 use super::tire_physics::VehicleTiresState;
+use super::wheels::{BARE_RIM_GRIP, RIM_RADIUS};
 
 /// Wheel hub positions live in `wheels.rs` (single source of truth, verified against the GLB).
 pub use super::wheels::{WHEEL_SPECS, WheelSpec};
@@ -224,6 +225,7 @@ fn step_dynamic_suspension_and_tires(
     let mut hit_pts = [Vec3::ZERO; 4];
     let mut hit_norms = [Vec3::Y; 4];
     let mut grounded = [false; 4];
+    let mut radii = [0.0_f32; 4];
 
     // Helper: cast ray strictly ignoring all Sensors (bolts, seats, wires, fluid points) & self!
     let cast_world_ray = |origin: Vec3, max_d: f32| -> Option<RayHitData> {
@@ -285,11 +287,14 @@ fn step_dynamic_suspension_and_tires(
         let mount_w = veh_pos + veh_rot * spec.mount_local;
         let flat = 1.0 - (tires.tires[i].pressure_bar / 2.2).clamp(0.0, 1.0);
         // Missing wheel drops hub down onto bare brake drum (radius ~0.16m)!
-        let eff_radius = if installed {
+        let eff_radius = if !installed {
+            0.160
+        } else if tires.tires[i].tyred {
             spec.radius - flat * 0.085
         } else {
-            0.160
+            RIM_RADIUS
         };
+        radii[i] = eff_radius;
         let max_ray = SPRING_FREE_LEN + eff_radius;
 
         let prev_c = susp.wheels[i].compression;
@@ -396,8 +401,11 @@ fn step_dynamic_suspension_and_tires(
         let surf = surface::sample(wp.x, wp.z, surf_state, mud);
         let wetness = surf_state.wetness;
         let compound = tires.tires[i].compound;
-        let grip = tires.tires[i].grip_multiplier
-            * compound.mu_mul(surf).lerp(compound.mu_mul(surf.soaked()), wetness);
+        let grip = if tires.tires[i].tyred {
+            tires.tires[i].grip_multiplier * compound.mu_mul(surf).lerp(compound.mu_mul(surf.soaked()), wetness)
+        } else {
+            BARE_RIM_GRIP
+        };
         wheel_mu[i] = (surf.mu_at(wetness) * grip).clamp(0.05, 1.15);
         wheel_roll[i] = surf.rolling_resistance_at(wetness);
         in_mud[i] = surf == surface::Surface::Mud;
@@ -465,7 +473,7 @@ fn step_dynamic_suspension_and_tires(
         let roll_res = drivetrain::rolling_resistance(fz, wheel_roll[i], flat, in_mud[i]);
 
         let contact = drivetrain::Contact { v_long, v_lat, mu, normal_force: fz, rolling_resistance: roll_res };
-        let (fx, fy) = drivetrain::step_wheel(wheel, &contact, brake_torque, spec.radius, dt);
+        let (fx, fy) = drivetrain::step_wheel(wheel, &contact, brake_torque, radii[i], dt);
         susp.wheels[i].slip_lat = v_lat;
 
         let hold = drivetrain::stick(

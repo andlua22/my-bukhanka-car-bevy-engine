@@ -174,6 +174,11 @@ pub fn check_removal_interlock(
             .count()
     };
 
+    // A tyre is levered off a wheel that lies on the ground.
+    if super::wheels::is_tyre(part_name) && installed(&super::wheels::rim_of(part_name)) {
+        return Err("Take the wheel off first: the tyre comes off its rim on the ground.".to_owned());
+    }
+
     // Air Filter assembly order: Wingnut -> Lid -> Element -> Base.
     if part_name == "Part_UMZ417_AirFilter_Lid" && installed("Part_UMZ417_AirFilter_Wingnut") {
         return Err("Unscrew & remove Air Filter Wingnut first!".to_owned());

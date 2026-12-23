@@ -225,6 +225,10 @@ impl Yard {
         self.app.world().get::<Position>(self.van).unwrap().0
     }
 
+    fn rotation(&self) -> Quat {
+        self.app.world().get::<Rotation>(self.van).unwrap().0
+    }
+
     /// How far the van gets in `seconds`, once it has settled on its springs.
     fn creep(mut self, seconds: f32) -> f32 {
         self.run(3.0);
@@ -250,4 +254,18 @@ fn without_the_handbrake_the_van_rolls_down_the_slope() {
     yard.app.world_mut().resource_mut::<EngineSimState>().handbrake = false;
     let moved = yard.creep(3.0);
     assert!(moved > 1.0, "moved {moved} m");
+}
+
+/// A rim without its tyre is 15 cm smaller and lets that corner down.
+#[test]
+fn a_bare_rim_lowers_its_corner() {
+    let mount = WHEEL_SPECS[0].mount_local;
+    let mut yard = Yard::new(0.0, 0.0, 0.0);
+    yard.run(3.0);
+    let tyred = yard.position() + yard.rotation() * mount;
+    yard.app.world_mut().resource_mut::<VehicleTiresState>().tires[0].tyred = false;
+    yard.run(4.0);
+    let bare = yard.position() + yard.rotation() * mount;
+    println!("front-left mount {:.3} -> {:.3} m", tyred.y, bare.y);
+    assert!((0.07..0.16).contains(&(tyred.y - bare.y)), "dropped {}", tyred.y - bare.y);
 }

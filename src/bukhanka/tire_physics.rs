@@ -1,7 +1,7 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
-use super::assets::{BukhankaRegistry, WheelCorner};
+use super::assets::{BukhankaRegistry, DetachablePart, WheelCorner};
 use super::engine_sim::EngineSimState;
 use super::environment::terrain_height_at;
 use super::inventory::{HandsState, MechanicSfx};
@@ -125,6 +125,8 @@ pub struct TireSnapshot {
     pub tread_wear: f32,
     pub grip_multiplier: f32,
     pub compound: TireCompound,
+    /// False for a rim that runs without its tyre.
+    pub tyred: bool,
 }
 
 /// Shared tire physics readout consumed by `engine_sim.rs`, `effects.rs`, and `ui.rs`.
@@ -149,10 +151,10 @@ impl Default for VehicleTiresState {
     fn default() -> Self {
         Self {
             tires: [
-                TireSnapshot { corner: WheelCorner::FrontLeft, pressure_bar: 2.2, punctured: false, tread_wear: 0.05, grip_multiplier: 1.0, compound: TireCompound::Winter },
-                TireSnapshot { corner: WheelCorner::FrontRight, pressure_bar: 2.2, punctured: false, tread_wear: 0.06, grip_multiplier: 1.0, compound: TireCompound::Winter },
-                TireSnapshot { corner: WheelCorner::RearLeft, pressure_bar: 2.2, punctured: false, tread_wear: 0.08, grip_multiplier: 1.0, compound: TireCompound::Winter },
-                TireSnapshot { corner: WheelCorner::RearRight, pressure_bar: 2.2, punctured: false, tread_wear: 0.07, grip_multiplier: 1.0, compound: TireCompound::Winter },
+                TireSnapshot { corner: WheelCorner::FrontLeft, pressure_bar: 2.2, punctured: false, tread_wear: 0.05, grip_multiplier: 1.0, compound: TireCompound::Winter, tyred: true },
+                TireSnapshot { corner: WheelCorner::FrontRight, pressure_bar: 2.2, punctured: false, tread_wear: 0.06, grip_multiplier: 1.0, compound: TireCompound::Winter, tyred: true },
+                TireSnapshot { corner: WheelCorner::RearLeft, pressure_bar: 2.2, punctured: false, tread_wear: 0.08, grip_multiplier: 1.0, compound: TireCompound::Winter, tyred: true },
+                TireSnapshot { corner: WheelCorner::RearRight, pressure_bar: 2.2, punctured: false, tread_wear: 0.07, grip_multiplier: 1.0, compound: TireCompound::Winter, tyred: true },
             ],
             spare_pressure_bar: 2.2,
             spare_available: true,
@@ -331,6 +333,8 @@ fn attach_tire_components(
 fn step_tire_hazards_and_wear(
     time: Res<Time>,
     sim: Res<EngineSimState>,
+    registry: Res<BukhankaRegistry>,
+    parts_q: Query<&DetachablePart>,
     mut state: ResMut<VehicleTiresState>,
     mut hands: ResMut<HandsState>,
     mut tires_q: Query<&mut TireState>,
@@ -391,13 +395,20 @@ fn step_tire_hazards_and_wear(
         ts.recompute_grip();
 
         let idx = VehicleTiresState::corner_index(ts.corner);
+        let tyred = registry
+            .parts_by_name
+            .get(spec_for(ts.corner).tyre_part_name)
+            .and_then(|&e| parts_q.get(e).ok())
+            .is_none_or(|p| p.installed);
         state.tires[idx] = TireSnapshot {
             corner: ts.corner,
-            pressure_bar: ts.pressure_bar,
-            punctured: ts.punctured,
+            // A bare rim is not a flat tyre: nothing of one pulls, shakes or thumps.
+            pressure_bar: if tyred { ts.pressure_bar } else { 2.2 },
+            punctured: tyred && ts.punctured,
             tread_wear: ts.tread_wear,
             grip_multiplier: ts.grip_multiplier,
             compound: ts.compound,
+            tyred,
         };
     }
 

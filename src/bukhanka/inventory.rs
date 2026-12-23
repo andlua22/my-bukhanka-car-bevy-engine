@@ -25,6 +25,7 @@ use super::detach::{
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
 use super::tire_physics::FootPumpProp;
+use super::wheels::{is_tyre, is_wheel, tyre_of};
 
 /// Explicit Avian3D collision layers so dropped/held tools NEVER push or launch the player into the sky!
 #[derive(PhysicsLayer, Default, Clone, Copy, Debug)]
@@ -319,6 +320,7 @@ impl Plugin for PhysicalInventoryPlugin {
                     animate_hinges_and_jack,
                     animate_hinge_followers,
                     handle_mechanic_interactions,
+                    super::detach::refit_loose_wheels,
                     handle_drop_pack_backpack_keys,
                     update_carried_weight,
                 )
@@ -1023,7 +1025,7 @@ struct MechQueries<'w, 's> {
     parts_q: Query<'w, 's, &'static mut DetachablePart>,
     tires_q: Query<'w, 's, &'static mut super::tire_physics::TireState>,
     ctrls_q: Query<'w, 's, &'static CabControl>,
-    asm_q: Query<'w, 's, &'static PartAssemblySocket>,
+    asm_q: Query<'w, 's, (Entity, &'static PartAssemblySocket)>,
     proxies_q: Query<'w, 's, &'static ChildOf, With<ParsedColliderProxy>>,
     detached: MessageWriter<'w, PartDetached>,
     installed: MessageWriter<'w, PartInstalled>,
@@ -1492,8 +1494,59 @@ fn handle_mechanic_interactions(
         .main_hand
         .and_then(|e| mq.items_q.get(e).ok().map(|(p, _, _, _)| p.kind));
 
-    match target.kind {
+    let (mut kind, mut t_ent) = (target.kind, t_ent);
+    // A tyre in the hand goes onto a bare rim that lies loose, through the socket the old one left.
+    if kind == InteractKind::Item
+        && let Some(held) = hands.main_hand
+        && mq.parts_q.get(held).is_ok_and(|p| is_tyre(&p.name))
+        && let Some((socket, _)) = mq.asm_q.iter().find(|(_, a)| a.part_entity == held && a.mount_parent == Some(t_ent))
+    {
+        (kind, t_ent) = (InteractKind::AssemblySocket, socket);
+    }
+
+    match kind {
         InteractKind::Item => {
+            // A wheel lying loose: the pump works on it, and Shift levers its tyre off.
+            let wheel = mq.parts_q.get(t_ent).ok().filter(|p| is_wheel(&p.name)).map(|p| p.name.clone());
+            if let Some(wheel) = wheel {
+                if held_kind == Some(WorkshopKind::FootPump) {
+                    if let Ok(mut tire) = mq.tires_q.get_mut(t_ent) {
+                        super::tire_physics::pump_or_repair_tire(&mut tire, &mut hands);
+                    }
+                    return;
+                }
+                if keys.pressed(KeyCode::ShiftLeft) {
+                    if hands.main_hand.is_some() {
+                        hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
+                        hands.push_sfx(MechanicSfx::ErrorBuzz);
+                        return;
+                    }
+                    if mq.cargo_q.get(t_ent).is_ok() {
+                        hands.notify("Take the wheel out of the van first.");
+                        hands.push_sfx(MechanicSfx::ErrorBuzz);
+                        return;
+                    }
+                    let tyre = registry.parts_by_name.get(&tyre_of(&wheel)).copied().and_then(|e| {
+                        let p = mq.parts_q.get(e).ok().filter(|p| p.installed && p.mount_parent == Some(t_ent))?;
+                        Some((e, p.name.clone(), p.mount_local_tf))
+                    });
+                    let Some((tyre, name, mount)) = tyre else {
+                        hands.notify("No tyre on this rim.");
+                        hands.push_sfx(MechanicSfx::ErrorBuzz);
+                        return;
+                    };
+                    let at = held_transform(&cam_q, &name);
+                    let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+                    if detach_part(&mut commands, world, &mq.hulls, tyre, at, true).is_none() {
+                        return;
+                    }
+                    spawn_assembly_socket(&mut commands, tyre, name, Some(t_ent), mount);
+                    hands.main_hand = Some(tyre);
+                    hands.push_sfx(MechanicSfx::MetalDrop);
+                    hands.notify("Levered the tyre off the rim.");
+                    return;
+                }
+            }
             // Toggle Toolbox lid / Backpack flap if clicking directly while empty-handed or holding non-storable.
             // A door that lies on the floor is not a lid: it is picked up below.
             if mq.parts_q.get(t_ent).is_err()
@@ -1689,7 +1742,7 @@ fn handle_mechanic_interactions(
             }
         }
         InteractKind::AssemblySocket => {
-            let Ok(asm) = mq.asm_q.get(t_ent) else {
+            let Ok((_, asm)) = mq.asm_q.get(t_ent) else {
                 return;
             };
             // The spare goes on an unbolted hub in place of the wheel that was there: that wheel is

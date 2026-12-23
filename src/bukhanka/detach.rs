@@ -7,7 +7,9 @@ use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, DetachablePart};
 use super::inventory::{PhysicalItem, SimLayer, WorkshopKind};
-use super::messages::PartDetached;
+use super::cargo::CargoLocked;
+use super::messages::{PartDetached, PartInstalled};
+use super::wheels::{is_tyre, rim_of};
 use super::part_spec::{ImpactMaterial, carry_class, part_spec};
 
 /// A thing lying loose: it rests on the world, on other items and in the cargo bay.
@@ -354,6 +356,30 @@ pub fn detach_part(
     ));
     body.insert(&mut entity);
     Some(body)
+}
+
+/// A loose wheel is shaped and weighed again when its tyre comes off or goes on.
+pub fn refit_loose_wheels(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    mut detached: MessageReader<PartDetached>,
+    mut installed: MessageReader<PartInstalled>,
+    hulls: HullSources,
+    parts: Query<&DetachablePart>,
+    mut items: Query<&mut PhysicalItem, Without<CargoLocked>>,
+) {
+    let changed = detached.read().map(|m| &m.name).chain(installed.read().map(|m| &m.name));
+    for name in changed.filter(|n| is_tyre(n)) {
+        let Some(&rim) = registry.parts_by_name.get(&rim_of(name)) else { continue };
+        if parts.get(rim).is_ok_and(|p| p.installed) {
+            continue;
+        }
+        let Ok(mut item) = items.get_mut(rim) else { continue };
+        let Some(body) = hulls.part(rim, &parts) else { continue };
+        item.weight_kg = body.mass_kg;
+        item.size = carry_class(body.mass_kg);
+        body.insert(&mut commands.entity(rim));
+    }
 }
 
 /// Lets a held body go at `at`, to fall and collide with the world and other items.
