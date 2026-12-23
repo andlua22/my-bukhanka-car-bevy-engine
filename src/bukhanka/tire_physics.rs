@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use super::assets::{BukhankaRegistry, DetachablePart, WheelCorner};
 use super::engine_sim::EngineSimState;
 use super::environment::terrain_height_at;
+use super::i18n::LocKey;
 use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
 use super::surface::Surface;
 use super::wheels::{index_of, is_tyre, mount_world, rim_of, spec_for, tyre_of};
@@ -59,6 +60,16 @@ impl TireCompound {
         }
     }
 
+    pub fn key(self) -> LocKey {
+        match self {
+            Self::Summer => LocKey::TyreSummer,
+            Self::Winter => LocKey::TyreWinter,
+            Self::Studded => LocKey::TyreStudded,
+            Self::Chains => LocKey::TyreChains,
+        }
+    }
+
+    /// The compound in a loose tyre's `PhysicalItem::label`: an id, `inventory::item_name` reads it.
     pub fn label(self) -> &'static str {
         match self {
             Self::Summer => "Summer",
@@ -428,7 +439,7 @@ fn step_tire_hazards_and_wear(
                     ts.punctured = true;
                     ts.leak_rate_bar_s = 0.26;
                     hz.triggered_cooldown = 4.0;
-                    hands.notify(format!("PUNCTURE! {:?} hit a sharp rock/nail!", ts.corner));
+                    hands.notify(LocKey::TyrePuncture.with(ts.corner.key()));
                     hands.push_sfx(MechanicSfx::TireHiss);
                 }
             }
@@ -443,7 +454,7 @@ fn step_tire_hazards_and_wear(
             if ts.tread_wear > 0.94 && !ts.punctured {
                 ts.punctured = true;
                 ts.leak_rate_bar_s = 0.45;
-                hands.notify(format!("BLOWOUT! Worn {:?} tire blew!", ts.corner));
+                hands.notify(LocKey::TyreBlowout.with(ts.corner.key()));
                 hands.push_sfx(MechanicSfx::TireHiss);
             }
         }
@@ -633,12 +644,17 @@ pub fn pump_or_repair_tire(
         tire.pressure_bar = (tire.pressure_bar + 0.55).min(tire.target_bar);
         hands.use_anim_timer = 0.35;
         hands.push_sfx(MechanicSfx::JackPump);
-        hands.notify(format!("Patched {:?} puncture & pumped to {:.1} bar!", tire.corner, tire.pressure_bar));
+        hands.notify(LocKey::TyrePatched.with(tire.corner.key()).with(format!("{:.1}", tire.pressure_bar)));
     } else {
         tire.pressure_bar = (tire.pressure_bar + 0.45).min(tire.target_bar);
         hands.use_anim_timer = 0.30;
         hands.push_sfx(MechanicSfx::TireHiss);
-        hands.notify(format!("Pumped {:?} -> {:.1} / {:.1} bar", tire.corner, tire.pressure_bar, tire.target_bar));
+        hands.notify(
+            LocKey::TyrePumped
+                .with(tire.corner.key())
+                .with(format!("{:.1}", tire.pressure_bar))
+                .with(format!("{:.1}", tire.target_bar)),
+        );
     }
     tire.recompute_grip();
 }

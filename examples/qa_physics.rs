@@ -33,6 +33,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .init_resource::<Probe>()
         .add_systems(PreUpdate, ignore_input.after(InputSystems))
         .add_systems(Update, probe)

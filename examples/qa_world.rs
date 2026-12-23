@@ -110,6 +110,7 @@ fn main() {
             ..default()
         }))
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Qa { dir, shots, step: 0, frame: 0, primed: false })
         .init_resource::<View>()
         .add_systems(PreUpdate, ignore_input.after(InputSystems))

@@ -6,6 +6,7 @@
 //!
 //! `cargo run --example qa_engine -- OUT_DIR`
 
+use std::sync::LazyLock;
 use std::collections::VecDeque;
 
 use avian3d::prelude::{ColliderAabb, ColliderDisabled};
@@ -17,16 +18,30 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::transform::TransformSystems;
 use bevy::window::PresentMode;
 use my_golf_4_car::BukhankaGamePlugin;
-use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, BukhankaRoot, DetachablePart};
+use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, BukhankaRoot, DetachablePart, WiringConnector};
 use my_golf_4_car::bukhanka::detach::{DetachWorld, HullSources, detach_part, let_go};
 use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
-use my_golf_4_car::bukhanka::flexible_wiring::{CablePlug, FlexibleWiringState, Harness};
+use my_golf_4_car::bukhanka::flexible_wiring::{CablePlug, FlexibleWiringState, Harness, HeldCable};
 use my_golf_4_car::bukhanka::fluids::{FluidServicePoint, ServicePointKind};
 use my_golf_4_car::bukhanka::gearbox_sim::{ENGINE_BLOCK, PartAssemblySocket, blocking_bolts_for_part, rides_on_block};
 use my_golf_4_car::bukhanka::gearbox_sim::PartCondition;
-use my_golf_4_car::bukhanka::inventory::{HandsState, InteractionTarget, PhysicalItem};
+use my_golf_4_car::bukhanka::inventory::{HandsState, InteractKind, InteractionTarget, PhysicalItem};
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 const DIPSTICK: &str = "Part_UMZ417_Dipstick";
 
@@ -110,6 +125,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             steps,
             since: 0.0,
@@ -209,6 +225,8 @@ struct Game<'w, 's> {
     conditions: Query<'w, 's, &'static PartCondition>,
     plugs: Query<'w, 's, (Entity, &'static CablePlug)>,
     off_colliders: Query<'w, 's, (), With<ColliderDisabled>>,
+    held: Res<'w, HeldCable>,
+    conns: Query<'w, 's, &'static WiringConnector>,
 }
 
 impl Game<'_, '_> {
@@ -407,7 +425,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 };
                 println!(
                     "QA UNREACHABLE {name} {:?}: the crosshair last said '{}' | {}",
-                    what, game.target.title, game.target.subtitle
+                    what, EN.format(&game.target.title), lines(&game.target)
                 );
                 probe.reached = false;
                 None
@@ -427,11 +445,14 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     return;
                 }
                 probe.frames = 0;
-                if !probe.seen.contains(&game.target.title) {
-                    let title = game.target.title.clone();
+                if !probe.seen.contains(&EN.format(&game.target.title)) {
+                    let title = EN.format(&game.target.title);
                     probe.seen.push(title);
                 }
-                if game.target.subtitle.contains("Pull the wire off") && probe.wire.is_none() {
+                let one_wire = game.held.held.is_none()
+                    && game.target.kind == InteractKind::Connector
+                    && game.target.entity.and_then(|e| game.conns.get(e).ok()).is_some_and(|c| game.harness.ends_at(&c.name).count() == 1);
+                if one_wire && probe.wire.is_none() {
                     probe.wire = game.target.entity;
                 }
                 if game.target.entity == Some(entity) {
@@ -478,7 +499,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                         probe.steps.push_front(Step::Dump(n));
                     }
                 } else {
-                    println!("QA refused {name} (reached {}): {}", probe.reached, game.hands.toast_msg);
+                    println!("QA refused {name} (reached {}): {}", probe.reached, en(game.hands.toast.as_ref()));
                 }
                 None
             }
@@ -491,7 +512,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             } else if waited < 0.8 {
                 Some(Step::Unscrew(name))
             } else {
-                println!("QA unscrewed {name}: off {}, {}", !game.installed(&name), game.hands.toast_msg);
+                println!("QA unscrewed {name}: off {}, {}", !game.installed(&name), en(game.hands.toast.as_ref()));
                 // The tool goes down before the part is picked up.
                 if game.hands.main_hand.is_some() && !game.holding(&name) {
                     probe.steps.push_front(Step::Dump(60));
@@ -577,7 +598,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 loose.len(),
                 game.sim.misfire_count,
                 game.sim.air_filter_ok,
-                game.hands.toast_msg
+                en(game.hands.toast.as_ref())
             );
             for i in 1..=4 {
                 let part = game.part(&format!("Part_UMZ417_SparkPlug_{i}"));
@@ -661,9 +682,9 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                             (bolt.occupied, bolt.tightness) = (true, 1.0);
                         }
                     }
-                    println!("QA fitted {name}: {}", game.hands.toast_msg);
+                    println!("QA fitted {name}: {}", en(game.hands.toast.as_ref()));
                 } else {
-                    println!("QA NOT fitted {name}: {}", game.hands.toast_msg);
+                    println!("QA NOT fitted {name}: {}", en(game.hands.toast.as_ref()));
                     if game.holding(&name) {
                         probe.steps.push_front(Step::Dump(48));
                     }
@@ -685,7 +706,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             if t.floor() != (t - time.delta_secs()).floor() {
                 println!(
                     "QA   starting {t:.0} s: running {}, rpm {:.0}, ignition {}, blocker '{}'",
-                    game.sim.running, game.sim.rpm, game.sim.ignition_on, game.sim.missing_reason
+                    game.sim.running, game.sim.rpm, game.sim.ignition_on, en(game.sim.missing_reason.as_ref())
                 );
             }
             if t < 6.0 {
@@ -693,7 +714,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             } else {
                 println!(
                     "QA start: running {}, rpm {:.0}, blocker '{}', battery {:.1} V",
-                    game.sim.running, game.sim.rpm, game.sim.missing_reason, game.sim.battery_volts
+                    game.sim.running, game.sim.rpm, en(game.sim.missing_reason.as_ref()), game.sim.battery_volts
                 );
                 probe.starter = false;
                 probe.tap_ignition = true;

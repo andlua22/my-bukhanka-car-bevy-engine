@@ -6,6 +6,7 @@ use super::assets::{
 use super::engine_sim::EngineSimState;
 use super::flexible_wiring::Harness;
 use super::fluids::VehicleFluids;
+use super::i18n::LocKey;
 use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
 
 /// 3-position ignition cylinder state turned via `Part_Switch_IgnitionKey`.
@@ -15,16 +16,6 @@ pub enum IgnitionPos {
     Off,
     Acc,
     Start,
-}
-
-impl IgnitionPos {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "OFF",
-            Self::Acc => "ACC / ON",
-            Self::Start => "START",
-        }
-    }
 }
 
 /// Time from the start of one intermittent stroke to the start of the next.
@@ -41,12 +32,12 @@ pub enum WiperMode {
 }
 
 impl WiperMode {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Off => "OFF",
-            Self::Intermittent => "INTERMITTENT",
-            Self::Slow => "SLOW",
-            Self::Fast => "FAST",
+            Self::Off => LocKey::CabWiperOff,
+            Self::Intermittent => LocKey::CabWiperIntermittent,
+            Self::Slow => LocKey::CabWiperSlow,
+            Self::Fast => LocKey::CabWiperFast,
         }
     }
 
@@ -118,22 +109,22 @@ pub enum CabControlKind {
 }
 
 impl CabControlKind {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::IgnitionKey => "Ignition Key",
-            Self::HeadlightsSwitch => "Headlights Pull Switch",
-            Self::WipersSwitch => "Windshield Wipers Switch",
-            Self::HeaterFanSwitch => "Heater Fan Switch",
-            Self::CabinLightSwitch => "Cabin Dome Light Switch",
-            Self::ChokeLever => "Choke Knob (Підсос)",
-            Self::FuelTankSelector => "Fuel Tank Selector Valve",
-            Self::WindowCrankL => "Driver Window Crank",
-            Self::WindowCrankR => "Passenger Window Crank",
+            Self::IgnitionKey => LocKey::CabIgnitionKey,
+            Self::HeadlightsSwitch => LocKey::CabHeadlightsSwitch,
+            Self::WipersSwitch => LocKey::CabWipersSwitch,
+            Self::HeaterFanSwitch => LocKey::CabHeaterFanSwitch,
+            Self::CabinLightSwitch => LocKey::CabCabinLightSwitch,
+            Self::ChokeLever => LocKey::CabChokeKnob,
+            Self::FuelTankSelector => LocKey::CabFuelTankSelector,
+            Self::WindowCrankL => LocKey::CabWindowCrankDriver,
+            Self::WindowCrankR => LocKey::CabWindowCrankPassenger,
             Self::DoghouseLatch(i) => match i {
-                1 => "Doghouse Latch #1 (FL)",
-                2 => "Doghouse Latch #2 (RL)",
-                3 => "Doghouse Latch #3 (FR)",
-                _ => "Doghouse Latch #4 (RR)",
+                1 => LocKey::CabDoghouseLatchFl,
+                2 => LocKey::CabDoghouseLatchRl,
+                3 => LocKey::CabDoghouseLatchFr,
+                _ => LocKey::CabDoghouseLatchRr,
             },
         }
     }
@@ -285,23 +276,19 @@ pub fn trigger_cab_control(
                 sim.ignition_on = false;
                 sim.running = false;
                 cab.key_hold_start = false;
-                hands.notify("Ignition Key -> OFF");
+                hands.notify(LocKey::CabKeyOff);
             } else {
                 match cab.ignition_pos {
                     IgnitionPos::Off => {
                         cab.ignition_pos = IgnitionPos::Acc;
                         sim.ignition_on = true;
-                        hands.notify("Ignition Key -> ACC (gauges & cabin power ON)");
+                        hands.notify(LocKey::CabKeyAcc);
                     }
                     // Held there only while the button is: `handle_driving_inputs` cranks.
                     IgnitionPos::Acc | IgnitionPos::Start => {
                         cab.key_hold_start = true;
                         sim.ignition_on = true;
-                        hands.notify(if sim.running {
-                            "The engine is running (Shift+click: OFF)"
-                        } else {
-                            "Ignition Key -> START (keep the button held; Shift+click: OFF)"
-                        });
+                        hands.notify(if sim.running { LocKey::CabKeyAlreadyRunning } else { LocKey::CabKeyStart });
                     }
                 }
             }
@@ -310,56 +297,44 @@ pub fn trigger_cab_control(
         CabControlKind::HeadlightsSwitch => {
             sim.headlights_on = !sim.headlights_on;
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(if sim.headlights_on {
-                "Headlights, Taillights & Dash Backlight ON"
-            } else {
-                "Headlights OFF"
-            });
+            hands.notify(if sim.headlights_on { LocKey::CabLightsOn } else { LocKey::CabLightsOff });
         }
         CabControlKind::WipersSwitch => {
             cab.wiper_mode = cab.wiper_mode.next();
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(format!("Windshield Wipers -> {}", cab.wiper_mode.label()));
+            hands.notify(LocKey::CabWipersSet.with(cab.wiper_mode.key()));
         }
         CabControlKind::HeaterFanSwitch => {
             cab.heater_fan_on = !cab.heater_fan_on;
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(if cab.heater_fan_on {
-                "Cab Heater Fan ON"
-            } else {
-                "Cab Heater Fan OFF"
-            });
+            hands.notify(if cab.heater_fan_on { LocKey::CabHeaterFanOn } else { LocKey::CabHeaterFanOff });
         }
         CabControlKind::CabinLightSwitch => {
             cab.cabin_light_on = !cab.cabin_light_on;
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(if cab.cabin_light_on {
-                "Cabin Dome Light ON"
-            } else {
-                "Cabin Dome Light OFF"
-            });
+            hands.notify(if cab.cabin_light_on { LocKey::CabDomeLightOn } else { LocKey::CabDomeLightOff });
         }
         CabControlKind::ChokeLever => {
             let delta = if shift_held { -0.25 } else { 0.25 };
             // All the way out, the next click pushes it home.
             sim.choke = if !shift_held && sim.choke >= 0.99 { 0.0 } else { (sim.choke + delta).clamp(0.0, 1.0) };
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(format!("Choke (Підсос): {:.0}%", sim.choke * 100.0));
+            hands.notify(LocKey::CabChokeSet.with(format!("{:.0}", sim.choke * 100.0)));
         }
         CabControlKind::FuelTankSelector => {
             fluids.fuel_valve = fluids.fuel_valve.next();
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(format!("Fuel Tank Valve -> {}", fluids.fuel_valve.label()));
+            hands.notify(LocKey::CabFuelValveSet.with(fluids.fuel_valve.key()));
         }
         CabControlKind::WindowCrankL => {
             cab.window_crank_l_turns = (cab.window_crank_l_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, WINDOW_CRANK_TURNS);
             hands.push_sfx(MechanicSfx::RatchetClick);
-            hands.notify(format!("Driver window: {:.0}% open", cab.window_crank_l_turns / WINDOW_CRANK_TURNS * 100.0));
+            hands.notify(LocKey::CabWindowDriverOpen.with(format!("{:.0}", cab.window_crank_l_turns / WINDOW_CRANK_TURNS * 100.0)));
         }
         CabControlKind::WindowCrankR => {
             cab.window_crank_r_turns = (cab.window_crank_r_turns + if shift_held { -0.5 } else { 0.5 }).clamp(0.0, WINDOW_CRANK_TURNS);
             hands.push_sfx(MechanicSfx::RatchetClick);
-            hands.notify(format!("Passenger window: {:.0}% open", cab.window_crank_r_turns / WINDOW_CRANK_TURNS * 100.0));
+            hands.notify(LocKey::CabWindowPassengerOpen.with(format!("{:.0}", cab.window_crank_r_turns / WINDOW_CRANK_TURNS * 100.0)));
         }
         CabControlKind::DoghouseLatch(i) => {
             let idx = (i.saturating_sub(1) as usize).min(3);
@@ -367,11 +342,11 @@ pub fn trigger_cab_control(
             hands.push_sfx(MechanicSfx::SwitchClick);
             let rem = cab.latched_count();
             hands.notify(if cab.doghouse_latched[idx] {
-                format!("Doghouse Latch #{i} LATCHED ({rem}/4 locked)")
+                LocKey::CabLatchLatched.with(i).with(rem)
             } else if rem == 0 {
-                format!("Doghouse Latch #{i} OPEN — cover unlocked!")
+                LocKey::CabLatchCoverFree.with(i)
             } else {
-                format!("Doghouse Latch #{i} OPEN ({rem}/4 still locked)")
+                LocKey::CabLatchOpen.with(i).with(rem)
             });
         }
     }

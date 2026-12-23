@@ -4,6 +4,8 @@
 //!
 //! `cargo run --example qa_parts -- OUT_DIR`
 
+use std::sync::LazyLock;
+
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
@@ -23,6 +25,15 @@ use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::shelf_items::{ShopDisplay, SpawnedId};
 use my_golf_4_car::bukhanka::wear::torque_factor;
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 /// Places the eye is tried from, in the van's frame: over the engine from the cab.
 const EYES: [Vec3; 6] = [
@@ -133,6 +144,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             script: script(), step: 0, since: 0.0, out, view: None, trying: 0, click: false, shift: false, drop: false, engine: false,
         })
@@ -284,8 +296,8 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             println!(
                 "QA reach {what:?}: {} ('{}' | {})",
                 if hit { "yes" } else { "NO" },
-                game.target.title,
-                game.target.subtitle,
+                EN.format(&game.target.title),
+                lines(&game.target),
             );
             probe.trying = 0;
         }

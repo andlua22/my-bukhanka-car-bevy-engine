@@ -5,6 +5,7 @@ use bevy_atmos::{AtmosCamera, AtmosPlugin, LookSet, knobs};
 
 use super::engine_sim::EngineSimState;
 use super::environment::on_garage_pad;
+use super::i18n::LocKey;
 
 /// The player camera's volumetric settings.
 pub fn camera_volumetrics() -> VolumetricFog {
@@ -17,7 +18,7 @@ pub fn camera_volumetrics() -> VolumetricFog {
 }
 
 /// Dynamic weather presets driven through `bevy_atmos`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum WeatherPreset {
     #[default]
     Clear,
@@ -28,13 +29,13 @@ pub enum WeatherPreset {
 }
 
 impl WeatherPreset {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Clear => "Clear",
-            Self::Overcast => "Overcast",
-            Self::FoggyMorning => "Foggy Morning",
-            Self::Rain => "Rain",
-            Self::Snowfall => "Snowfall",
+            Self::Clear => LocKey::WeatherClear,
+            Self::Overcast => LocKey::WeatherOvercast,
+            Self::FoggyMorning => LocKey::WeatherFoggyMorning,
+            Self::Rain => LocKey::WeatherRain,
+            Self::Snowfall => LocKey::WeatherSnowfall,
         }
     }
 

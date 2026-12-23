@@ -14,10 +14,12 @@ pub mod environment;
 pub mod flexible_wiring;
 pub mod fluids;
 pub mod hands;
+pub mod i18n;
 pub mod impact_audio;
 pub mod gearbox_sim;
 pub mod inventory;
 pub mod jacks;
+pub mod loc_keys;
 pub mod messages;
 pub mod mud;
 pub mod climate;
@@ -29,6 +31,7 @@ pub mod player_character;
 pub mod shelf_items;
 pub mod storage;
 pub mod socket_behaviour;
+pub mod state;
 pub mod surface;
 pub mod suspension_physics;
 pub mod tire_physics;
@@ -44,22 +47,13 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
-/// Top-level Bukhanka simulator states.
-#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SimState {
-    #[default]
-    Walk,
-    Drive,
-    Paused,
-}
-
 /// Core plugin assembling the full UAZ-452 "Bukhanka" real-life mechanic & 4x4 simulator.
 pub struct BukhankaGamePlugin;
 
 impl Plugin for BukhankaGamePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Time::<Fixed>::from_hz(60.0))
-            .init_state::<SimState>()
+            .init_resource::<i18n::Loc>()
             .init_resource::<drivetrain::DrivetrainState>()
             .add_plugins((
                 PhysicsPlugins::default(),
@@ -89,7 +83,7 @@ impl Plugin for BukhankaGamePlugin {
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,
-                ui::GameUiPlugin,
+                (ui::GameUiPlugin, state::AppStatePlugin),
             ));
     }
 }

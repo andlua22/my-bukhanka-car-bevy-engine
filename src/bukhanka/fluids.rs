@@ -8,6 +8,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use super::engine_heat::BLOWN_GASKET_LPS;
 use super::gearbox_sim::PartCondition;
+use super::i18n::LocKey;
 use super::assets::{HingePart, BoltSocket, BukhankaRegistry, DetachablePart};
 use super::environment::terrain_height_at;
 
@@ -20,11 +21,11 @@ pub enum FluidKind {
 }
 
 impl FluidKind {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::MotorOil => "Motor Oil",
-            Self::Coolant => "Coolant",
-            Self::Gasoline => "Gasoline",
+            Self::MotorOil => LocKey::FluidMotorOil,
+            Self::Coolant => LocKey::FluidCoolant,
+            Self::Gasoline => LocKey::FluidGasoline,
         }
     }
 
@@ -99,16 +100,16 @@ pub fn dipstick_wet_m(oil_l: f32) -> f32 {
 }
 
 /// What the wet end says against the marks.
-pub fn dipstick_reading(oil_l: f32) -> &'static str {
+pub fn dipstick_reading(oil_l: f32) -> LocKey {
     let wet = dipstick_wet_m(oil_l);
     if wet <= 0.0 {
-        "the stick comes out dry!"
+        LocKey::FluidDipstickDry
     } else if wet < DIPSTICK_MIN_M {
-        "oil only below the lower mark."
+        LocKey::FluidDipstickLow
     } else if wet <= DIPSTICK_MAX_M + 1e-4 {
-        "oil between the marks."
+        LocKey::FluidDipstickOk
     } else {
-        "oil above the upper mark."
+        LocKey::FluidDipstickHigh
     }
 }
 
@@ -198,11 +199,11 @@ pub enum FuelTankSelect {
 }
 
 impl FuelTankSelect {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Left => "Left Tank",
-            Self::Right => "Right Tank",
-            Self::Off => "OFF",
+            Self::Left => LocKey::FluidTankLeft,
+            Self::Right => LocKey::FluidTankRight,
+            Self::Off => LocKey::FluidTankOff,
         }
     }
 

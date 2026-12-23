@@ -1,0 +1,150 @@
+//! Where the program is: loading, at the main menu, playing, or paused under the overlay.
+
+use bevy::input::InputSystems;
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::prelude::*;
+use bevy_kira_audio::prelude::*;
+
+use super::assets::BukhankaRegistry;
+use super::audio::{AmbientChan, EngineChan, SfxChan};
+use super::player::LookCaptureState;
+
+#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppState {
+    /// The loading screen.
+    #[default]
+    Boot,
+    MainMenu,
+    InGame,
+}
+
+#[derive(SubStates, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[source(AppState = AppState::InGame)]
+pub enum PlayState {
+    #[default]
+    Running,
+    /// The tabs are open and the world stands still.
+    Overlay,
+}
+
+/// Inserted by probes and tools: loading ends in play, not at the main menu.
+#[derive(Resource)]
+pub struct SkipMainMenu;
+
+/// What happens only while a game is on, never behind the main menu.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InWorld;
+
+/// The least time the loading screen is up, so that it does not flash.
+const BOOT_MIN_S: f32 = 2.5;
+
+/// Tests add single plugins without this one: nothing there is gated.
+pub struct AppStatePlugin;
+
+impl Plugin for AppStatePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_state::<AppState>()
+            .add_sub_state::<PlayState>()
+            .configure_sets(Update, InWorld.run_if(in_state(AppState::InGame)))
+            .add_systems(
+                PreUpdate,
+                (
+                    toggle_overlay.run_if(in_state(AppState::InGame)),
+                    mute_game_input.run_if(not(in_state(PlayState::Running))),
+                )
+                    .chain()
+                    .after(InputSystems),
+            )
+            .add_systems(Update, leave_boot.run_if(in_state(AppState::Boot)))
+            .add_systems(OnEnter(PlayState::Running), take_the_cursor)
+            .add_systems(OnExit(PlayState::Running), free_the_cursor)
+            .add_systems(OnEnter(PlayState::Overlay), stop_the_world)
+            .add_systems(OnExit(PlayState::Overlay), start_the_world);
+    }
+}
+
+fn leave_boot(
+    time: Res<Time>,
+    registry: Res<BukhankaRegistry>,
+    skip: Option<Res<SkipMainMenu>>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if registry.vehicle_ready && registry.tools_ready && time.elapsed_secs() > BOOT_MIN_S {
+        // There is no main menu to go to yet.
+        let _ = skip;
+        next.set(AppState::InGame);
+    }
+}
+
+fn toggle_overlay(
+    keys: Res<ButtonInput<KeyCode>>,
+    now: Option<Res<State<PlayState>>>,
+    mut next: ResMut<NextState<PlayState>>,
+) {
+    let Some(now) = now else { return };
+    if !(keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::Escape)) || bevy_atmos::editor::open() {
+        return;
+    }
+    next.set(match now.get() {
+        PlayState::Running => PlayState::Overlay,
+        PlayState::Overlay => PlayState::Running,
+    });
+}
+
+/// Outside play the game hears nothing: no walking, no driving, no switches. The widgets of the
+/// menus read the input messages, which this leaves alone.
+fn mute_game_input(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+) {
+    keys.reset_all();
+    mouse.reset_all();
+    motion.delta = Vec2::ZERO;
+}
+
+fn take_the_cursor(mut capture: ResMut<LookCaptureState>) {
+    (capture.captured, capture.menu_open) = (true, false);
+}
+
+fn free_the_cursor(mut capture: ResMut<LookCaptureState>) {
+    (capture.captured, capture.menu_open) = (false, true);
+}
+
+/// Stops the clock that physics, orders, fluids and the time of day run on, and the looping sounds,
+/// which do not follow it.
+fn stop_the_world(
+    mut time: ResMut<Time<Virtual>>,
+    engine: Option<Res<AudioChannel<EngineChan>>>,
+    sfx: Option<Res<AudioChannel<SfxChan>>>,
+    ambient: Option<Res<AudioChannel<AmbientChan>>>,
+) {
+    time.pause();
+    if let Some(channel) = engine {
+        channel.pause();
+    }
+    if let Some(channel) = sfx {
+        channel.pause();
+    }
+    if let Some(channel) = ambient {
+        channel.pause();
+    }
+}
+
+fn start_the_world(
+    mut time: ResMut<Time<Virtual>>,
+    engine: Option<Res<AudioChannel<EngineChan>>>,
+    sfx: Option<Res<AudioChannel<SfxChan>>>,
+    ambient: Option<Res<AudioChannel<AmbientChan>>>,
+) {
+    time.unpause();
+    if let Some(channel) = engine {
+        channel.resume();
+    }
+    if let Some(channel) = sfx {
+        channel.resume();
+    }
+    if let Some(channel) = ambient {
+        channel.resume();
+    }
+}

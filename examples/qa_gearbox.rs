@@ -3,6 +3,8 @@
 //!
 //! `cargo run --example qa_gearbox -- OUT_DIR`
 
+use std::sync::LazyLock;
+
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
@@ -19,6 +21,20 @@ use my_golf_4_car::bukhanka::gearbox_sim::PartAssemblySocket;
 use my_golf_4_car::bukhanka::inventory::{HandsState, InteractionTarget, PhysicalItem};
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 /// Places the eye is tried from, in the van's frame: over the gearbox from the cab, then under it.
 const EYES: [Vec3; 12] = [
@@ -169,6 +185,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             script: script(), step: 0, since: 0.0, out, view: None, trying: 0, click: false, shift: false, drop: false, lever: false,
         })
@@ -314,8 +331,8 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 if hit { "yes" } else { "NO" },
                 probe.trying,
                 van.affine().inverse().transform_point3(eye),
-                game.target.title,
-                game.target.subtitle,
+                EN.format(&game.target.title),
+                lines(&game.target),
             );
             probe.trying = 0;
         }
@@ -358,7 +375,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 "QA {what}: gear {}, hand {}, toast '{}'",
                 game.sim.gear,
                 game.hands.main_hand.and_then(|e| game.names.get(e).ok()).map_or("nothing", |n| n.as_str()),
-                if game.hands.toast_timer > 0.0 { game.hands.toast_msg.as_str() } else { "" },
+                if game.hands.toast_timer > 0.0 { en(game.hands.toast.as_ref()) } else { String::new() },
             );
             game.sim.driving_mode = false;
         }

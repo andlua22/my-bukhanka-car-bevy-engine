@@ -4,6 +4,8 @@
 //!
 //! `cargo run --example qa_tyres -- OUT_DIR`
 
+use std::sync::LazyLock;
+
 use avian3d::prelude::*;
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
@@ -23,6 +25,15 @@ use my_golf_4_car::bukhanka::suspension_physics::SuspensionState;
 use my_golf_4_car::bukhanka::tire_physics::TireState;
 use my_golf_4_car::bukhanka::vehicle_mass::VehicleMassReadout;
 use my_golf_4_car::bukhanka::wheels::WHEEL_SPECS;
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
 
 const JACKS: [(JackKind, &str); 3] =
     [(JackKind::Bottle2T, "bottle 2T"), (JackKind::Bottle5T, "bottle 5T"), (JackKind::FloorTrolley, "trolley")];
@@ -103,6 +114,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             script: script(), step: 0, since: 0.0, out, mark: (Vec3::ZERO, Quat::IDENTITY, 0.0, 0.0),
             jack_rest: 0.0, braking: false, driving: false, view: None, slowest: f32::MAX, stopped_at: None,
@@ -321,7 +333,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 if game.suspension.wheels[corner].grounded { "on the ground" } else { "in the air" },
                 (at.0 - probe.mark.0).xz().length(),
                 if holding { "still on the jack" } else { "off the jack" },
-                game.hands.toast_msg,
+                en(game.hands.toast.as_ref()),
             );
         }
         Step::Unjack(which) => {

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart, ENCLOSED_ENGINE_PARTS};
 use super::engine_sim::EngineSimState;
+use super::i18n::{Arg, LocKey, Msg};
 use super::inventory::{HandsState, MechanicSfx};
 use super::suspension_physics::SuspensionState;
 
@@ -99,9 +100,8 @@ fn in_the_way(part: &str, state: impl Fn(&str) -> Option<bool>) -> Vec<&'static 
     STRIP_ORDER[..depth].iter().flat_map(|rank| rank.iter().copied()).filter(|&n| state(n) == Some(true)).collect()
 }
 
-fn listed(parts: &[&str]) -> String {
-    let names: Vec<String> = parts.iter().map(|n| super::player::short_label(&n.replace("Gearbox_", ""))).collect();
-    names.join(", ")
+fn listed(parts: &[&str]) -> Arg {
+    Arg::List(parts.iter().map(|&n| Arg::name(n)).collect())
 }
 
 /// Whether a part of the gearbox is what a bare hand reaching for it means. The bolts behind it
@@ -131,54 +131,65 @@ pub fn rides_on_block(part: &str) -> bool {
 }
 
 /// Engine parts for a message: the four of a kind are counted, and a long list is cut short.
-fn engine_list(parts: &[&str]) -> String {
+fn engine_list(parts: &[&str]) -> Arg {
     const SHOWN: usize = 6;
-    let mut kinds: Vec<(String, usize)> = Vec::new();
-    for part in parts {
-        let short = part.trim_start_matches("Part_UMZ417_");
-        let kind = short.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_').replace('_', " ");
-        match kinds.iter_mut().find(|(k, _)| *k == kind) {
-            Some((_, n)) => *n += 1,
-            None => kinds.push((kind, 1)),
+    // Each kind with the first part of it and how many there are.
+    let mut kinds: Vec<(&str, &str, usize)> = Vec::new();
+    for &part in parts {
+        let kind = part.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_');
+        match kinds.iter_mut().find(|(k, _, _)| *k == kind) {
+            Some((_, _, n)) => *n += 1,
+            None => kinds.push((kind, part, 1)),
         }
     }
-    let shown: Vec<String> = kinds
-        .iter()
-        .take(SHOWN)
-        .map(|(k, n)| if *n > 1 { format!("{k} x{n}") } else { k.clone() })
-        .collect();
-    let more: usize = kinds.iter().skip(SHOWN).map(|(_, n)| n).sum();
+    let shown = Arg::List(kinds.iter().take(SHOWN).map(|&(kind, first, n)| counted(kind, first, n)).collect());
+    let more: usize = kinds.iter().skip(SHOWN).map(|(_, _, n)| n).sum();
     match more {
-        0 => shown.join(", "),
-        _ => format!("{} and {more} more", shown.join(", ")),
+        0 => shown,
+        _ => LocKey::GearAndMore.with(shown).with(more).into(),
     }
 }
 
+/// `n` parts of one `kind`, of which `first` is one.
+fn counted(kind: &str, first: &str, n: usize) -> Arg {
+    if n == 1 {
+        return Arg::name(first);
+    }
+    let msg = match kind {
+        "Part_UMZ417_Piston" => LocKey::GearPistons.with(n),
+        "Part_UMZ417_ConRod" => LocKey::GearConRods.with(n),
+        "Part_UMZ417_SparkPlug" => LocKey::GearSparkPlugs.with(n),
+        _ => LocKey::GearTimes.with(Arg::name(first)).with(n),
+    };
+    msg.into()
+}
+
 /// Why a removed part cannot go back yet.
-pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Option<String> {
+pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Option<Msg> {
     let on = |n: &str| state(n) == Some(true);
     if rides_on_block(part) && state(ENGINE_BLOCK) == Some(false) {
-        return Some("Fit the engine block first!".to_owned());
+        return Some(LocKey::GearFitBlockFirst.into());
     }
     if part == "Part_UMZ417_AirFilter_Element" && on("Part_UMZ417_AirFilter_Lid") {
-        return Some("Remove Air Filter Lid first!".to_owned());
+        return Some(LocKey::GearTakeOffFirst.with(Arg::name("Part_UMZ417_AirFilter_Lid")));
     }
     if part == "Part_UMZ417_DistributorRotor" && on("Part_UMZ417_DistributorCap") {
-        return Some("Remove Distributor Cap first!".to_owned());
+        return Some(LocKey::GearTakeOffFirst.with(Arg::name("Part_UMZ417_DistributorCap")));
     }
     // Behind all of its covers its bolts could not be reached.
     if let Some((_, covers)) = ENCLOSED_ENGINE_PARTS.iter().find(|(n, _)| *n == part)
         && covers.iter().all(|&c| on(c))
     {
         // Any one of them off lets the part in.
-        return Some(format!("Take off first: {}.", listed(covers).replace(", ", " or ")));
+        let key = if covers.len() > 1 { LocKey::GearTakeOffOneOf } else { LocKey::GearTakeOffFirst };
+        return Some(key.with(listed(covers)));
     }
     if part != CASE && STRIP_ORDER.iter().any(|rank| rank.contains(&part)) && state(CASE) == Some(false) {
-        return Some("Fit the gearbox case first!".to_owned());
+        return Some(LocKey::GearFitCaseFirst.into());
     }
     let outer = in_the_way(part, &state);
     if !outer.is_empty() {
-        return Some(format!("Take off first: {}.", listed(&outer)));
+        return Some(LocKey::GearTakeOffFirst.with(listed(&outer)));
     }
     // What carries the rest goes back before it: innermost first.
     let depth = STRIP_ORDER.iter().position(|rank| rank.contains(&part))?;
@@ -188,7 +199,7 @@ pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Opti
         .flat_map(|rank| rank.iter().copied())
         .filter(|&n| CARRIERS.contains(&n) && state(n) == Some(false))
         .collect();
-    (part != CASE && !inner.is_empty()).then(|| format!("Fit first: {}.", listed(&inner)))
+    (part != CASE && !inner.is_empty()).then(|| LocKey::GearFitFirst.with(listed(&inner)))
 }
 
 /// The shafts and bearings everything else in the box sits on. A gear or a synchroniser may be
@@ -263,7 +274,7 @@ const BUMP_PER_STEP: f32 = 0.01;
 /// Live mechanical health and gear-shift grind diagnostics of the 4-speed gearbox.
 #[derive(Resource, Default, Debug, Clone)]
 pub struct GearboxState {
-    pub last_grind_msg: String,
+    pub last_grind_msg: Option<Msg>,
     pub grind_flash_timer: f32,
     pub grind_sfx_cooldown: f32,
     /// Cached snapshot of installed + condition for every gearbox & consumable part.
@@ -316,7 +327,7 @@ impl GearboxState {
 
     /// Returns `Ok(())` if the requested gear (`-1`, `0`, `1..=4`) can physically engage,
     /// otherwise returns an exact mechanical failure message describing the missing/broken part.
-    pub fn check_gear_engage(&self, gear: i8) -> Result<(), String> {
+    pub fn check_gear_engage(&self, gear: i8) -> Result<(), Msg> {
         if gear == 0 {
             return Ok(());
         }
@@ -329,48 +340,23 @@ impl GearboxState {
             "Part_Drive_Bearing_Rear",
         ] {
             if !self.part_ok(core, 0.15) {
-                return Err(format!("Gearbox GRINDS — missing/broken {core}!"));
+                return Err(LocKey::GearCoreGrinds.with(Arg::name(core)));
             }
         }
-        match gear {
-            -1 => {
-                if !self.part_ok("Part_Drive_Gear_Reverse", 0.15) {
-                    return Err("Reverse GRINDS — Gear_Reverse missing or stripped!".to_owned());
-                }
-            }
-            1 => {
-                if !self.part_ok("Part_Drive_Gear_1st", 0.15) {
-                    return Err("1st gear GRINDS — Gear_1st missing or stripped!".to_owned());
-                }
-                if !self.part_ok("Part_Drive_Synchro_1_2", 0.15) {
-                    return Err("1st gear POPS OUT — Synchro_1_2 missing or worn!".to_owned());
-                }
-            }
-            2 => {
-                if !self.part_ok("Part_Drive_Gear_2nd", 0.15) {
-                    return Err("2nd gear GRINDS — Gear_2nd missing or stripped!".to_owned());
-                }
-                if !self.part_ok("Part_Drive_Synchro_1_2", 0.15) {
-                    return Err("2nd gear POPS OUT — Synchro_1_2 missing or worn!".to_owned());
-                }
-            }
-            3 => {
-                if !self.part_ok("Part_Drive_Gear_3rd", 0.15) {
-                    return Err("3rd gear GRINDS — Gear_3rd missing or stripped!".to_owned());
-                }
-                if !self.part_ok("Part_Drive_Synchro_3_4", 0.15) {
-                    return Err("3rd gear POPS OUT — Synchro_3_4 missing or worn!".to_owned());
-                }
-            }
-            4 => {
-                if !self.part_ok("Part_Drive_Gear_4th", 0.15) {
-                    return Err("4th gear GRINDS — Gear_4th missing or stripped!".to_owned());
-                }
-                if !self.part_ok("Part_Drive_Synchro_3_4", 0.15) {
-                    return Err("4th gear POPS OUT — Synchro_3_4 missing or worn!".to_owned());
-                }
-            }
-            _ => {}
+        let (wheel, synchro) = gear_parts(gear);
+        if let Some(wheel) = wheel
+            && !self.part_ok(wheel, 0.15)
+        {
+            let msg = match gear {
+                -1 => Msg::from(LocKey::GearReverseGrinds),
+                _ => LocKey::GearGrinds.with(gear),
+            };
+            return Err(msg.with(Arg::name(wheel)));
+        }
+        if let Some(synchro) = synchro
+            && !self.part_ok(synchro, 0.15)
+        {
+            return Err(LocKey::GearPopsOut.with(gear).with(Arg::name(synchro)));
         }
         Ok(())
     }
@@ -383,7 +369,7 @@ pub fn check_removal_interlock(
     parts_q: &Query<&DetachablePart>,
     bolts_q: &Query<(&BoltSocket, Option<&Children>)>,
     registry: &BukhankaRegistry,
-) -> Result<(), String> {
+) -> Result<(), Msg> {
     let installed = |n: &str| {
         registry
             .parts_by_name
@@ -412,62 +398,59 @@ pub fn check_removal_interlock(
         left.sort_unstable();
         if !left.is_empty() {
             // Nothing of the flywheel shows to say so while the housing is over it.
-            let hidden = if left.contains(&"Part_UMZ417_Flywheel") && installed("Part_Drive_Bellhousing") {
-                " The flywheel is inside the bellhousing."
-            } else {
-                ""
-            };
-            return Err(format!("Still on the engine ({}): {}.{hidden}", left.len(), engine_list(&left)));
+            let hidden = left.contains(&"Part_UMZ417_Flywheel") && installed("Part_Drive_Bellhousing");
+            let key = if hidden { LocKey::GearStillOnEngineFlywheel } else { LocKey::GearStillOnEngine };
+            return Err(key.with(left.len()).with(engine_list(&left)));
         }
         let tight: usize = BLOCK_BOLTS.iter().map(|&b| bolts_tight(b)).sum();
         if tight > 0 {
-            return Err(format!("Undo {tight} engine mount and bellhousing bolts first (17mm)!"));
+            return Err(LocKey::GearUndoBlockBolts.with(tight));
         }
     }
 
     // A tyre is levered off a wheel that lies on the ground.
     if super::wheels::is_tyre(part_name) && installed(&super::wheels::rim_of(part_name)) {
-        return Err("Take the wheel off first: the tyre comes off its rim on the ground.".to_owned());
+        return Err(LocKey::GearWheelOffFirst.into());
     }
 
     // Air Filter assembly order: Wingnut -> Lid -> Element -> Base.
     if part_name == "Part_UMZ417_AirFilter_Lid" && installed("Part_UMZ417_AirFilter_Wingnut") {
-        return Err("Unscrew & remove Air Filter Wingnut first!".to_owned());
+        return Err(LocKey::GearUnscrewFirst.with(Arg::name("Part_UMZ417_AirFilter_Wingnut")));
     }
     if part_name == "Part_UMZ417_AirFilter_Element" && installed("Part_UMZ417_AirFilter_Lid") {
-        return Err("Remove Air Filter Lid first!".to_owned());
+        return Err(LocKey::GearTakeOffFirst.with(Arg::name("Part_UMZ417_AirFilter_Lid")));
     }
     if part_name == "Part_UMZ417_AirFilter_Base" && installed("Part_UMZ417_AirFilter_Element") {
-        return Err("Pull out pleated Air Filter Element first!".to_owned());
+        return Err(LocKey::GearPullOutFirst.with(Arg::name("Part_UMZ417_AirFilter_Element")));
     }
 
     // Distributor order: Cap -> Rotor.
     if part_name == "Part_UMZ417_DistributorRotor" && installed("Part_UMZ417_DistributorCap") {
-        return Err("Remove Distributor Cap first!".to_owned());
+        return Err(LocKey::GearTakeOffFirst.with(Arg::name("Part_UMZ417_DistributorCap")));
     }
 
     // Oil filter order: spin-on Cartridge -> Housing (4x M8 flange bolts).
     if part_name == "Part_UMZ417_OilFilterHousing" && installed("Part_UMZ417_OilFilter_Cartridge") {
-        return Err("Unscrew Oil Filter Cartridge first (use Oil Filter Wrench)!".to_owned());
+        return Err(LocKey::GearOilFilterFirst.with(Arg::name("Part_UMZ417_OilFilter_Cartridge")));
     }
 
     // Gearbox order: the cover and retainer bolts, then `STRIP_ORDER`.
     if part_name == "Part_Drive_Gearbox_TopCover" {
         let tight = bolts_tight("GBTop");
         if tight > 0 {
-            return Err(format!("Unbolt {tight} gearbox top-cover M8 bolts first (13mm)!"));
+            return Err(LocKey::GearUnboltTopCover.with(tight));
         }
     }
     if part_name == "Part_Drive_Gearbox_FrontRetainer" {
         let tight = bolts_tight("GBRet");
         if tight > 0 {
-            return Err(format!("Unbolt {tight} front retainer M8 bolts first (13mm)!"));
+            return Err(LocKey::GearUnboltRetainer.with(tight));
         }
     }
     let state = |n: &str| registry.parts_by_name.get(n).and_then(|e| parts_q.get(*e).ok()).map(|p| p.installed);
     let outer = in_the_way(part_name, state);
     if !outer.is_empty() {
-        return Err(format!("Take off first: {}.", listed(&outer)));
+        return Err(LocKey::GearTakeOffFirst.with(listed(&outer)));
     }
 
     Ok(())
@@ -603,13 +586,13 @@ fn step_gearbox_engagement_and_wear(
                 gb.grind_sfx_cooldown = 0.65;
             }
             hands.notify(reason.clone());
-            gb.last_grind_msg = reason;
+            gb.last_grind_msg = Some(reason);
             gb.grind_flash_timer = 2.5;
             // Pop cleanly back out to neutral!
             sim.lever_gap = gap_above(sim.gear - 1);
             sim.gear = 0;
         } else {
-            gb.last_grind_msg = reason;
+            gb.last_grind_msg = Some(reason);
         }
     }
 
@@ -627,7 +610,7 @@ fn step_gearbox_engagement_and_wear(
         if p > 0.0 && gb.roll() < p * dt {
             sim.lever_gap = gap_above(sim.gear - 1);
             sim.gear = 0;
-            hands.notify("The gear jumps out!");
+            hands.notify(LocKey::GearJumpsOut);
             hands.push_sfx(MechanicSfx::GearGrind);
             return;
         }
@@ -663,9 +646,11 @@ mod tests {
     fn a_part_does_not_go_in_behind_its_covers() {
         let with = |off: &'static [&str]| move |n: &str| Some(!off.contains(&n));
         let refused = install_blocker("Part_UMZ417_Flywheel", with(&["Part_UMZ417_Flywheel"]));
-        assert_eq!(refused.as_deref(), Some("Take off first: Bellhousing."));
+        let named = |names: &[&str]| Arg::List(names.iter().map(|&n| Arg::name(n)).collect());
+        assert_eq!(refused, Some(LocKey::GearTakeOffFirst.with(named(&["Part_Drive_Bellhousing"]))));
         let piston = install_blocker("Part_UMZ417_Piston_1", with(&["Part_UMZ417_Piston_1"]));
-        assert_eq!(piston.as_deref(), Some("Take off first: CylinderHead or OilPan."));
+        let either = named(&["Part_UMZ417_CylinderHead", "Part_UMZ417_OilPan"]);
+        assert_eq!(piston, Some(LocKey::GearTakeOffOneOf.with(either)));
         let off = &["Part_UMZ417_Flywheel", "Part_Drive_Bellhousing"];
         assert_eq!(install_blocker("Part_UMZ417_Flywheel", with(off)), None);
         assert!(install_blocker("Part_UMZ417_RockerShaft", with(&["Part_UMZ417_RockerShaft"])).is_some());
@@ -683,7 +668,8 @@ mod tests {
         assert_eq!(gb.check_gear_engage(4), Ok(()));
         for broken in [(false, 1.0), (true, 0.1)] {
             gb.installed_cache.insert("Part_Drive_Gear_4th".to_owned(), broken);
-            assert!(gb.check_gear_engage(4).is_err_and(|e| e.contains("Gear_4th")));
+            let grinds = LocKey::GearGrinds.with(4_i8).with(Arg::name("Part_Drive_Gear_4th"));
+            assert_eq!(gb.check_gear_engage(4), Err(grinds));
             assert_eq!(gb.check_gear_engage(3), Ok(()), "the other gears do not need it");
         }
     }
@@ -736,7 +722,9 @@ mod tests {
             ["Part_Drive_Gearbox_FrontRetainer", "Part_Drive_InputShaft", "Part_Drive_Synchro_1_2", "Part_Drive_Synchro_3_4"],
         );
         assert_eq!(in_the_way(CASE, cover_off).len(), GEARBOX_PARTS.len() - 3, "all but the case, cover and bearing");
-        assert!(install_blocker("Part_Drive_Gear_1st", |_| Some(true)).is_some_and(|m| m.contains("TopCover")));
+        let behind = install_blocker("Part_Drive_Gear_1st", |_| Some(true)).unwrap();
+        assert_eq!(behind.key, LocKey::GearTakeOffFirst);
+        assert!(matches!(&behind.args[..], [Arg::List(parts)] if parts.contains(&Arg::name(TOP_COVER))), "{behind:?}");
         // The box can be closed with a gear left out.
         assert_eq!(install_blocker(TOP_COVER, |n| Some(n != TOP_COVER && n != "Part_Drive_Gear_1st")), None);
     }
@@ -776,12 +764,20 @@ mod tests {
         assert_eq!(gb.pedal(1.0), 0.0);
     }
 
+    const CARRIERS_INNERMOST_FIRST: [&str; 4] = [
+        "Part_Drive_Bearing_Front",
+        "Part_Drive_Bearing_Rear",
+        "Part_Drive_CounterShaft",
+        "Part_Drive_OutputShaft",
+    ];
+
     #[test]
     fn the_bearings_and_shafts_go_back_before_what_sits_on_them() {
         // The box stripped to its bare case.
         let bare = |n: &str| Some(n == CASE);
         let blocker = install_blocker("Part_Drive_InputShaft", bare).unwrap();
-        assert!(blocker.starts_with("Fit first: Bearing"), "{blocker}");
+        let carriers = Arg::List(CARRIERS_INNERMOST_FIRST.map(Arg::name).to_vec());
+        assert_eq!(blocker, LocKey::GearFitFirst.with(carriers));
         assert!(install_blocker(TOP_COVER, bare).is_some());
         assert!(install_blocker("Part_Drive_Bearing_Rear", bare).is_none());
         // A gear may be left out: the box closes without first.
@@ -851,11 +847,12 @@ mod tests {
                 )
                 .unwrap()
         };
-        assert_eq!(lift(&mut world), Err("Still on the engine (3): OilPan, Piston x2.".to_owned()));
+        let left = Arg::List(vec![Arg::name("Part_UMZ417_OilPan"), LocKey::GearPistons.with(2_usize).into()]);
+        assert_eq!(lift(&mut world), Err(LocKey::GearStillOnEngine.with(3_usize).with(left)));
         for e in on_it {
             world.get_mut::<DetachablePart>(e).unwrap().installed = false;
         }
-        assert_eq!(lift(&mut world), Err("Undo 3 engine mount and bellhousing bolts first (17mm)!".to_owned()));
+        assert_eq!(lift(&mut world), Err(LocKey::GearUndoBlockBolts.with(3_usize)));
         // The pushrod cover's screws may stay tight.
         for &e in &bolts[..3] {
             world.get_mut::<BoltSocket>(e).unwrap().tightness = 0.0;
@@ -868,13 +865,17 @@ mod tests {
         let parts: Vec<String> =
             ["A", "B_1", "B_2", "C", "D", "E", "F", "G", "H"].iter().map(|n| format!("Part_UMZ417_{n}")).collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-        assert_eq!(engine_list(&parts), "A, B x2, C, D, E, F and 2 more");
+        let one = |n: &str| Arg::name(format!("Part_UMZ417_{n}"));
+        let two_b = LocKey::GearTimes.with(one("B_1")).with(2_usize).into();
+        let shown = Arg::List(vec![one("A"), two_b, one("C"), one("D"), one("E"), one("F")]);
+        let cut: Arg = LocKey::GearAndMore.with(shown).with(2_usize).into();
+        assert_eq!(engine_list(&parts), cut);
     }
 
     #[test]
     fn nothing_of_the_engine_goes_back_in_mid_air() {
         let block_out = |n: &str| Some(n != ENGINE_BLOCK);
-        assert_eq!(install_blocker("Part_UMZ417_Piston_1", block_out).as_deref(), Some("Fit the engine block first!"));
+        assert_eq!(install_blocker("Part_UMZ417_Piston_1", block_out), Some(LocKey::GearFitBlockFirst.into()));
         assert_eq!(install_blocker("Part_UMZ417_RadiatorHose_Upper", block_out), None);
         assert_eq!(install_blocker(ENGINE_BLOCK, block_out), None);
     }

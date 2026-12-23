@@ -1,6 +1,7 @@
 //! Delivery loop: the HUD line has to tell the player where to go and what it pays.
 
 use bevy::prelude::*;
+use my_golf_4_car::bukhanka::i18n::{Arg, LocKey};
 use my_golf_4_car::bukhanka::orders::{Order, OrderKind, OrdersState, order_status_line};
 
 fn sample_order() -> Order {
@@ -27,9 +28,10 @@ fn status_line_names_destination_reward_and_clock() {
     let mut state = OrdersState::default();
     state.active = Some(sample_order());
     let line = order_status_line(&state, Vec3::new(0.0, 0.5, 0.0));
-    assert!(line.contains("пилорама"), "destination missing: {line}");
-    assert!(line.contains("1630"), "reward missing: {line}");
-    assert!(line.contains("02:05"), "clock missing: {line}");
+    assert_eq!(line.key, LocKey::OrderStatus);
+    assert_eq!(line.args[1], Arg::from(LocKey::OrderSawmill), "destination missing: {line:?}");
+    assert_eq!(line.args[3], Arg::from(1630_i32), "reward missing: {line:?}");
+    assert_eq!(line.args[4], Arg::from("02:05"), "clock missing: {line:?}");
 }
 
 #[test]
@@ -46,5 +48,6 @@ fn idle_state_counts_down_to_the_next_job() {
     let mut state = OrdersState::default();
     state.next_job_in = 4.5;
     let line = order_status_line(&state, Vec3::ZERO);
-    assert!(line.contains('4') || line.contains('5'), "countdown missing: {line}");
+    assert_eq!(line.key, LocKey::OrderNextIn);
+    assert!(line.args == [Arg::from("4")] || line.args == [Arg::from("5")], "countdown missing: {line:?}");
 }

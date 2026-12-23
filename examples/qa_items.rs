@@ -3,6 +3,8 @@
 //!
 //! `cargo run --example qa_items [OUT_DIR] [hill]`, where `hill` stops after the drive.
 
+use std::sync::LazyLock;
+
 use avian3d::prelude::*;
 use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
@@ -18,6 +20,15 @@ use my_golf_4_car::bukhanka::environment::terrain_height_at;
 use my_golf_4_car::bukhanka::inventory::PhysicalItem;
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::vehicle_mass::VehicleMassReadout;
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
 
 /// Where a thing is let go, in the van's frame.
 const SPOTS: [(&str, Vec3); 4] = [
@@ -77,6 +88,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe { out, hill_only: std::env::args().nth(2).is_some(), ..default() })
         .add_systems(PreUpdate, ignore_input.after(InputSystems))
         .add_systems(Update, probe)
@@ -219,7 +231,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 println!(
                     "QA drive z {:.1} height {:.2} speed {:.2} m/s pitch {pitch:+.1} deg gear {} rpm {:.0} throttle {:.2} running {} {}",
                     at.0.z, at.0.y, linear.0.length(), game.sim.gear, game.sim.rpm, game.sim.throttle,
-                    game.sim.running, game.sim.missing_reason
+                    game.sim.running, en(game.sim.missing_reason.as_ref())
                 );
                 if at.0.z > 38.0 && at.0.z < 46.0 {
                     let out = probe.out.clone();

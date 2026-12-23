@@ -11,6 +11,7 @@ use std::f32::consts::TAU;
 
 use super::assets::{BukhankaRegistry, DetachablePart};
 use super::engine_sim::EngineSimState;
+use super::i18n::{Arg, LocKey};
 use super::inventory::SimLayer;
 use super::player::PlayerCamera;
 
@@ -136,30 +137,30 @@ impl Harness {
     }
 
     /// Pulls an end off. One end of every wire stays put, so this refuses the second.
-    pub fn pull(&mut self, at: HeldEnd) -> Result<(), &'static str> {
+    pub fn pull(&mut self, at: HeldEnd) -> Result<(), LocKey> {
         if self.at(at.cable, at.end).is_none() {
             return Ok(());
         }
         if self.at(at.cable, at.end.other()).is_none() {
-            return Err("Its other end is already hanging: push that one on first.");
+            return Err(LocKey::WireOtherEndHanging);
         }
         if self.at(at.cable, at.end) == Some(GROUND) {
-            return Err("The earth lug is bolted to the block.");
+            return Err(LocKey::WireEarthBolted);
         }
         self.ends[at.cable][at.end.index()] = None;
         Ok(())
     }
 
     /// Pushes a loose end onto a terminal. The wrong one of the right kind is allowed.
-    pub fn plug(&mut self, at: HeldEnd, terminal: &'static str) -> Result<(), &'static str> {
+    pub fn plug(&mut self, at: HeldEnd, terminal: &'static str) -> Result<(), LocKey> {
         if terminal == GROUND || terminal_gauge(terminal) != Some(CABLE_SPECS[at.cable].gauge) {
-            return Err("That terminal is for another kind of wire.");
+            return Err(LocKey::WireWrongKind);
         }
         if self.at(at.cable, at.end.other()) == Some(terminal) {
-            return Err("The other end of this wire is already there.");
+            return Err(LocKey::WireOtherEndThere);
         }
         if !takes_several(terminal) && self.occupied(terminal) {
-            return Err("Something is already plugged in there.");
+            return Err(LocKey::WireTaken);
         }
         self.ends[at.cable][at.end.index()] = Some(terminal);
         Ok(())
@@ -231,7 +232,12 @@ pub fn nearest_end<'a>(
     ends.min_by(|a, b| off_ray(a).total_cmp(&off_ray(b)))
 }
 
-/// What a wire is called to the player: "HV Spark 1" for `Wire_HV_Spark_1`.
+/// The id of a wire, "Wire_HV_Spark_1": what its name in the player's language goes by.
+pub fn cable_id(cable: usize) -> &'static str {
+    CABLE_SPECS[cable].name
+}
+
+/// A wire for logs and tests: "HV Spark 1" for `Wire_HV_Spark_1`.
 pub fn cable_label(cable: usize) -> String {
     CABLE_SPECS[cable].name.trim_start_matches("Wire_").replace('_', " ")
 }
@@ -853,7 +859,7 @@ fn step_and_rebuild_cables(
             let at = clamp_reach(anchor, hand, state.reach(i));
             if at.distance(hand) > HAND_SLIP_M {
                 held.held = None;
-                hands.notify(format!("The {} wire pulls out of your hand.", cable_label(i)));
+                hands.notify(LocKey::WireSlipsOut.with(Arg::name(cable_id(i))));
             } else {
                 pins[end.index()] = Some(at);
             }

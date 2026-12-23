@@ -13,6 +13,7 @@ use super::environment::{MudPatchZones, is_in_mud};
 use super::fluids::{FuelTankSelect, VehicleFluids};
 use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition, gap_above, gear_parts, grinds};
+use super::i18n::{LocKey, Msg};
 use super::surface::Surface;
 use super::wear::{
     BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, worn,
@@ -27,11 +28,11 @@ pub enum DriveMode {
 }
 
 impl DriveMode {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::TwoWd => "2WD",
-            Self::FourWdHigh => "4WD H",
-            Self::FourWdLow => "4WD L",
+            Self::TwoWd => LocKey::EngDriveTwoWd,
+            Self::FourWdHigh => LocKey::EngDriveFourWdHigh,
+            Self::FourWdLow => LocKey::EngDriveFourWdLow,
         }
     }
 
@@ -87,8 +88,8 @@ pub struct EngineSimState {
     pub wheel_spin: f32,
     pub mud_factor: f32,
 
-    // Diagnostic blocker text if engine fails to start.
-    pub missing_reason: String,
+    // Why the engine fails to start, if something stops it.
+    pub missing_reason: Option<Msg>,
     pub has_v_belt: bool,
     /// The alternator turns and its cable reaches the battery.
     pub charging: bool,
@@ -155,7 +156,7 @@ impl Default for EngineSimState {
             wheel_spin: 0.0,
             mud_factor: 0.0,
 
-            missing_reason: String::new(),
+            missing_reason: None,
             has_v_belt: true,
             charging: true,
             spark_wire_short: false,
@@ -284,7 +285,7 @@ fn shift(
     // The neutral beyond the refused gear, and the one short of it.
     let beyond = gap_above(if step > 0 { want } else { want - 1 });
     let short = gap_above(if step > 0 { want - 1 } else { want });
-    let mut refuse = |sim: &mut EngineSimState, gap: (i8, i8), message: String| {
+    let mut refuse = |sim: &mut EngineSimState, gap: (i8, i8), message: Msg| {
         hands.notify(message);
         hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
         sim.lever_gap = gap;
@@ -311,9 +312,9 @@ fn shift(
         sim.gear = want;
     } else if clutch_down && step > 0 && input < output * gear_ratio(want) {
         // The clutch is down and the van is too fast for this gear: the next one up may go in.
-        refuse(sim, beyond, "GRIND! Too fast for that gear.".to_owned());
+        refuse(sim, beyond, LocKey::EngGrindTooFast.into());
     } else {
-        refuse(sim, short, "GRIND! Match the revs or press the clutch.".to_owned());
+        refuse(sim, short, LocKey::EngGrindMatchRevs.into());
     }
 }
 
@@ -336,7 +337,7 @@ pub(crate) fn handle_driving_inputs(
     // Allow headlight toggle (`L`) anytime, even outside inspecting the front!
     if keys.just_pressed(KeyCode::KeyL) {
         sim.headlights_on = !sim.headlights_on;
-        hands.notify(if sim.headlights_on { "Headlights ON" } else { "Headlights OFF" });
+        hands.notify(if sim.headlights_on { LocKey::EngHeadlightsOn } else { LocKey::EngHeadlightsOff });
     }
     // The key springs back from START as soon as the click that holds it there ends, or the engine
     // runs. On foot `E` holds it as the button does.
@@ -354,7 +355,7 @@ pub(crate) fn handle_driving_inputs(
     if keys.just_pressed(KeyCode::KeyF) && sim.cab_toggle_cooldown <= 0.0 {
         sim.driving_mode = false;
         sim.cab_toggle_cooldown = 0.40;
-        hands.notify("Exited UAZ-452 cab");
+        hands.notify(LocKey::EngExitedCab);
         return;
     }
 
@@ -363,13 +364,13 @@ pub(crate) fn handle_driving_inputs(
         if !sim.ignition_on {
             sim.running = false;
         }
-        hands.notify(if sim.ignition_on { "Ignition ON" } else { "Ignition OFF" });
+        hands.notify(if sim.ignition_on { LocKey::EngIgnitionOn } else { LocKey::EngIgnitionOff });
     }
     sim.starter_cranking =
         sim.ignition_on && (keys.pressed(KeyCode::KeyX) || cab.key_hold_start) && !sim.seized;
 
     if keys.just_pressed(KeyCode::ShiftLeft) && gb.pedal(1.0) < 0.5 {
-        hands.notify("The clutch pedal does nothing: no throwout bearing.");
+        hands.notify(LocKey::EngNoThrowoutBearing);
     }
     let step = i8::from(keys.just_pressed(KeyCode::KeyE)) - i8::from(keys.just_pressed(KeyCode::KeyQ));
     if step != 0 {
@@ -380,15 +381,15 @@ pub(crate) fn handle_driving_inputs(
     }
     if keys.just_pressed(KeyCode::KeyT) {
         sim.drive_mode = sim.drive_mode.next();
-        hands.notify(format!("Transfer Case -> {}", sim.drive_mode.label()));
+        hands.notify(LocKey::EngTransferCase.with(sim.drive_mode.key()));
     }
     if keys.just_pressed(KeyCode::KeyV) {
         fluids.fuel_valve = fluids.fuel_valve.next();
-        hands.notify(format!("Fuel Valve -> {}", fluids.fuel_valve.label()));
+        hands.notify(LocKey::EngFuelValve.with(fluids.fuel_valve.key()));
     }
     if keys.just_pressed(KeyCode::Space) {
         sim.handbrake = !sim.handbrake;
-        hands.notify(if sim.handbrake { "Handbrake ON" } else { "Handbrake RELEASED" });
+        hands.notify(if sim.handbrake { LocKey::EngHandbrakeOn } else { LocKey::EngHandbrakeOff });
     }
     let pull = i8::from(keys.pressed(KeyCode::KeyC)) - i8::from(keys.pressed(KeyCode::KeyZ));
     if pull != 0 {
@@ -521,33 +522,33 @@ fn step_umz417_engine(
     let no_gasket = taken_off("Part_UMZ417_HeadGasket");
 
     sim.missing_reason = if sim.seized {
-        "ENGINE SEIZED! Cylinder 4 needs a new piston and connecting rod.".to_owned()
+        Some(LocKey::EngSeized.into())
     } else if reversed {
-        "Battery is connected backwards!".to_owned()
+        Some(LocKey::EngBatteryReversed.into())
     } else if !has_battery {
-        "Check 12V Battery & cables!".to_owned()
+        Some(LocKey::EngCheckBattery.into())
     } else if !has_starter {
-        "Missing Starter motor!".to_owned()
+        Some(LocKey::EngNoStarter.into())
     } else if !has_coil {
-        "Missing Ignition Coil or its wires!".to_owned()
+        Some(LocKey::EngNoCoil.into())
     } else if !has_dist_body || !has_dist_cap {
-        "Missing Distributor or Distributor Cap!".to_owned()
+        Some(LocKey::EngNoDistributor.into())
     } else if dist_rotor_cond.is_none_or(|c| c < ROTOR_DEAD) {
-        "Missing or burnt Distributor Rotor!".to_owned()
+        Some(LocKey::EngNoRotor.into())
     } else if !whole {
-        "Missing pistons or connecting rods!".to_owned()
+        Some(LocKey::EngNoPistons.into())
     } else if no_gasket {
-        "Missing Head Gasket!".to_owned()
+        Some(LocKey::EngNoHeadGasket.into())
     } else if !has_carb || !has_fuel_pump {
-        "Missing Carburetor K-151 / Fuel Pump!".to_owned()
+        Some(LocKey::EngNoCarbOrPump.into())
     } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < FUEL_FILTER_BLOCKED) {
-        "Missing or completely clogged Fuel Filter!".to_owned()
+        Some(LocKey::EngNoFuelFilter.into())
     } else if tank_off || fluids.active_fuel_liters() <= 0.02 {
-        format!("No fuel ({})!", fluids.fuel_valve.label())
+        Some(LocKey::EngNoFuel.with(fluids.fuel_valve.key()))
     } else if missing_sparks >= 3 {
-        "Too many missing/worn spark plugs or HV wires!".to_owned()
+        Some(LocKey::EngNoSpark.into())
     } else {
-        String::new()
+        None
     };
 
     // Dirty filters and a dead cylinder make it run lumpy; `wear::torque_factor` takes the power.
@@ -602,7 +603,7 @@ fn step_umz417_engine(
         sim.rpm = drive.rpm;
         // Cold engine + cold oil: the choke is what gets it to catch.
         firing = !sim.running
-            && sim.missing_reason.is_empty()
+            && sim.missing_reason.is_none()
             && sim.battery_volts > 10.2
             && cold_start_chance(sim.choke, sim.coolant_temp_c, sim.ambient_temp_c) > COLD_START_CATCH_CHANCE;
     } else if !sim.running {
@@ -618,7 +619,7 @@ fn step_umz417_engine(
     }
 
     if sim.running {
-        if !sim.ignition_on || sim.seized || !sim.missing_reason.is_empty() {
+        if !sim.ignition_on || sim.seized || sim.missing_reason.is_some() {
             sim.running = false;
         } else {
             // Crank speed is produced by `drivetrain` (torque curve + clutch + wheels); what is

@@ -13,10 +13,11 @@ use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
 use super::flexible_wiring::{
-    CableEnd, CablePlug, DynamicWireCable, FlexibleWiringState, Harness, HeldCable, HeldEnd, cable_label,
+    CableEnd, CablePlug, DynamicWireCable, FlexibleWiringState, Harness, HeldCable, HeldEnd, cable_id,
     nearest_end, terminal_name,
 };
 use super::impact_audio::QuietFor;
+use super::i18n::{Arg, LocKey, Msg};
 use super::fluids::{
     CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE, ServicePointKind,
     FUNNEL_MOUTH_M, FUNNEL_STEM_M, RAG_L, SpillDecal, VehicleFluids, pour_amount, puddle_radius, ray_miss, slick_scale, spawn_fluid_droplet, wipe_litres,
@@ -82,12 +83,12 @@ pub enum JackKind {
 }
 
 impl JackKind {
-    pub fn specs(self) -> (f32, f32, f32, &'static str) {
+    pub fn specs(self) -> (f32, f32, f32, LocKey) {
         // (max_lift_m, step_lift_m, max_force_N, label)
         match self {
-            Self::Bottle2T => (0.28, 0.07, 24_000.0, "Bottle Jack (2T)"),
-            Self::Bottle5T => (0.38, 0.075, 38_000.0, "Heavy Bottle Jack (5T)"),
-            Self::FloorTrolley => (0.46, 0.09, 48_000.0, "Trolley Floor Jack (3.5T)"),
+            Self::Bottle2T => (0.28, 0.07, 24_000.0, LocKey::InvJackBottle2T),
+            Self::Bottle5T => (0.38, 0.075, 38_000.0, LocKey::InvJackBottle5T),
+            Self::FloorTrolley => (0.46, 0.09, 48_000.0, LocKey::InvJackTrolley),
         }
     }
 }
@@ -362,7 +363,7 @@ pub struct HandsState {
     pub pour_tilt: f32,
     /// The switch just clicked, and how long the hand stays out to it.
     pub touch: Option<(Entity, f32)>,
-    pub toast_msg: String,
+    pub toast: Option<Msg>,
     pub toast_timer: f32,
     /// Brief one-shot SFX requests consumed by `FxAudioPlugin`.
     pub pending_sfx: VecDeque<MechanicSfx>,
@@ -391,8 +392,8 @@ impl HandsState {
         self.main_hand.or(self.dragging)
     }
 
-    pub fn notify(&mut self, msg: impl Into<String>) {
-        self.toast_msg = msg.into();
+    pub fn notify(&mut self, msg: impl Into<Msg>) {
+        self.toast = Some(msg.into());
         self.toast_timer = 2.6;
     }
 
@@ -403,13 +404,56 @@ impl HandsState {
     }
 }
 
-/// What the player's center-screen raycast is currently looking at.
-#[derive(Resource, Default, Debug, Clone)]
+/// What the player's center-screen raycast is currently looking at, for the HUD to show.
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub struct InteractionTarget {
     pub entity: Option<Entity>,
-    pub title: String,
-    pub subtitle: String,
     pub kind: InteractKind,
+    pub title: Msg,
+    /// What there is to know about it, the most telling first.
+    pub info: Vec<Msg>,
+    /// What the keys do to it, three at most.
+    pub actions: Vec<Msg>,
+    /// What it takes to work on it.
+    pub tool: Option<ToolReq>,
+    /// The fasteners holding it: tight and in all.
+    pub bolts: Option<(u8, u8)>,
+    /// From 0 to 1.
+    pub condition: Option<f32>,
+    pub pressure_bar: Option<f32>,
+    pub leak: bool,
+    /// False where what the hands hold cannot go.
+    pub valid: bool,
+}
+
+impl Default for InteractionTarget {
+    fn default() -> Self {
+        Self {
+            entity: None,
+            kind: InteractKind::None,
+            title: Msg::default(),
+            info: Vec::new(),
+            actions: Vec::new(),
+            tool: None,
+            bolts: None,
+            condition: None,
+            pressure_bar: None,
+            leak: false,
+            valid: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolReq {
+    /// A wrench or socket of this many millimetres.
+    Wrench(u8),
+    LugWrench,
+    Screwdriver,
+    OilFilterWrench,
+    SparkPlugWrench,
+    FootPump,
+    Rag,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,8 +676,8 @@ pub(crate) fn axle_removal_blockers(
     jack: &JackState,
     is_part_installed: impl Fn(&str) -> bool,
     is_bolt_tight: impl Fn(Entity) -> bool,
-) -> (Vec<String>, Vec<Entity>, bool) {
-    let mut steps = Vec::new();
+) -> (Vec<Msg>, Vec<Entity>, bool) {
+    let mut steps: Vec<Msg> = Vec::new();
     let mut bolts = Vec::new();
     let push_matching_bolts = |prefixes: &[&str], out: &mut Vec<Entity>| -> usize {
         let mut added = 0;
@@ -670,12 +714,12 @@ pub(crate) fn axle_removal_blockers(
         )
     };
 
-    let mut wheel_list = Vec::new();
-    if is_part_installed(wl) { wheel_list.push(if is_front { "FL" } else { "RL" }); }
-    if is_part_installed(wr) { wheel_list.push(if is_front { "FR" } else { "RR" }); }
+    let mut wheel_list: Vec<Arg> = Vec::new();
+    if is_part_installed(wl) { wheel_list.push(c_l.key().into()); }
+    if is_part_installed(wr) { wheel_list.push(c_r.key().into()); }
     if !wheel_list.is_empty() {
         push_matching_bolts(lug_p, &mut bolts);
-        steps.push(format!("Wheels ({}, 21mm)", wheel_list.join("/")));
+        steps.push(LocKey::InvBlockWheels.with(Arg::List(wheel_list)));
     }
 
     let ds_bolts = if is_part_installed(ds) {
@@ -684,7 +728,7 @@ pub(crate) fn axle_removal_blockers(
         0
     };
     if ds_bolts > 0 {
-        steps.push(format!("Driveshaft bolts ({ds_bolts}×17mm)"));
+        steps.push(LocKey::InvBlockDriveshaft.with(ds_bolts));
     }
 
     let mut shock_bolts = 0;
@@ -695,17 +739,17 @@ pub(crate) fn axle_removal_blockers(
         shock_bolts += push_matching_bolts(&[shock_p[1]], &mut bolts);
     }
     if shock_bolts > 0 {
-        steps.push(format!("Shock bottom bolts ({shock_bolts}×19mm)"));
+        steps.push(LocKey::InvBlockShocks.with(shock_bolts));
     }
 
     let ubolts = push_matching_bolts(ubolt_p, &mut bolts);
     if ubolts > 0 {
-        steps.push(format!("Leaf U-bolts ({ubolts}×19mm)"));
+        steps.push(LocKey::InvBlockUBolts.with(ubolts));
     }
 
     let supported_by_jack = jack.is_corner_lifted(c_l, 0.08) || jack.is_corner_lifted(c_r, 0.08);
     if !supported_by_jack {
-        steps.push("Lift axle with Jack (G)".to_owned());
+        steps.push(LocKey::InvBlockJack.into());
     }
 
     (steps, bolts, supported_by_jack)
@@ -719,27 +763,50 @@ pub(crate) fn is_sealed_glass(name: &str) -> bool {
         || name.starts_with("Part_Door_Glass_")
 }
 
-/// Actionable UX hint for structural chassis parts that cannot be detached by hand.
-pub(crate) fn structural_part_hint(name: &str) -> Option<(&'static str, &'static str)> {
-    match name {
-        "Part_Frame_Ladder" => Some((
-            "Structural ladder frame · Holds engine, tanks, springs, axles & body",
-            "Ladder Frame is the chassis base — unbolt attached parts (fuel tanks, exhaust, springs, drivetrain) instead.",
-        )),
-        "Part_Body_MainShell" => Some((
-            "Main body shell · Remove doors, bumpers, grille, lights, mirrors or wipers",
-            "Main Body Shell stays on frame — open/unbolt doors, bumpers, grille, lights, mirrors & wipers instead.",
-        )),
-        "Part_Body_Seat_Driver" => Some((
-            "E / Click: Sit & Drive · Shift+E (when unbolted): Remove seat",
-            "Driver Seat — E/Click to sit & drive, or unbolt & Shift+E to remove.",
-        )),
+/// Actionable UX hint for structural chassis parts that cannot be detached by hand: what the
+/// crosshair says of one, and what a click on it says.
+pub(crate) fn structural_part_hint(name: &str) -> Option<(Msg, Msg)> {
+    let (hover, click) = match name {
+        "Part_Frame_Ladder" => (LocKey::InvFrameHover, LocKey::InvFrameClick),
+        "Part_Body_MainShell" => (LocKey::InvShellHover, LocKey::InvShellClick),
+        "Part_Body_Seat_Driver" => (LocKey::InvSeatHover, LocKey::InvSeatClick),
         // Targetable like any part, but the driving code would not notice one gone.
-        "Part_Pedal_Clutch" | "Part_Pedal_Brake" | "Part_Pedal_Gas" => Some((
-            "Pedal · Fixed to its bracket",
-            "Pedals stay on their brackets.",
-        )),
+        "Part_Pedal_Clutch" | "Part_Pedal_Brake" | "Part_Pedal_Gas" => (LocKey::InvPedalHover, LocKey::InvPedalClick),
+        _ => return None,
+    };
+    Some((hover.into(), click.into()))
+}
+
+/// What to call an item by its `PhysicalItem::label`: the labels that code makes up are told apart
+/// here, and anything else is looked up in the name tables.
+pub fn item_name(label: &str) -> Arg {
+    if label == "Ratchet Handle" {
+        return Arg::name("Tool_Ratchet_Handle");
+    }
+    if let Some(mm) = label.strip_prefix("Ratchet + ").and_then(|rest| rest.strip_suffix(" mm")) {
+        return LocKey::InvRatchetWithSocket.with(mm).into();
+    }
+
+    let (tyre, punctured) = label.strip_suffix(" (punctured)").map_or((label, false), |tyre| (tyre, true));
+    let tyre = match tyre {
+        "Summer Tyre" => Some(LocKey::InvTyreSummer),
+        "Winter Tyre" => Some(LocKey::InvTyreWinter),
+        "Studded Tyre" | "Studded Winter Tyre" => Some(LocKey::InvTyreStudded),
+        "Chains Tyre" => Some(LocKey::InvTyreChains),
         _ => None,
+    };
+    if let Some(tyre) = tyre {
+        return if punctured { LocKey::InvTyrePunctured.with(tyre).into() } else { tyre.into() };
+    }
+
+    // `LooseFastener::label()`: "lug nut", "lug nuts ×3", "13 mm bolt", "13 mm bolts ×3".
+    let (thing, count) = label.split_once(" ×").map_or((label, None), |(thing, count)| (thing, Some(count)));
+    match (thing, count, thing.strip_suffix(" mm bolt"), thing.strip_suffix(" mm bolts")) {
+        ("lug nut", None, ..) => LocKey::InvLugNut.into(),
+        ("lug nuts", Some(count), ..) => LocKey::InvLugNuts.with(count).into(),
+        (_, None, Some(mm), _) => LocKey::InvBolt.with(mm).into(),
+        (_, Some(count), _, Some(mm)) => LocKey::InvBolts.with(mm).with(count).into(),
+        _ => Arg::name(label),
     }
 }
 
@@ -1199,7 +1266,7 @@ fn click_hinge(h: &mut HingePart, cab: &CabControlsState, hands: &mut HandsState
     match super::cab_controls::work_hinge(h, cab) {
         Ok(()) => hands.push_sfx(MechanicSfx::DoorSlam),
         Err(rem) => {
-            hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+            hands.notify(LocKey::InvUnlatchDoghouse.with(rem));
             hands.push_sfx(MechanicSfx::ErrorBuzz);
         }
     }
@@ -1336,7 +1403,6 @@ fn handle_wire_click(
     camera: Option<&GlobalTransform>,
 ) {
     let terminal = mq.conns_q.get(target).ok().and_then(|c| terminal_name(&c.name));
-    let short = |t: &str| t.trim_start_matches("Conn_").replace('_', " ");
     if let Some(end) = mq.held_cable.held {
         let Some(terminal) = terminal else {
             return;
@@ -1352,14 +1418,14 @@ fn handle_wire_click(
             .and_then(|other| Some(world(other)?.distance(world(terminal)?)));
         let reach = mq.wiring.as_ref().map_or(f32::INFINITY, |w| w.reach(end.cable));
         let result = if span.is_some_and(|d| d > reach) {
-            Err("The wire is too short to reach there.")
+            Err(LocKey::InvWireTooShort)
         } else {
             mq.harness.plug(end, terminal)
         };
         match result {
             Ok(()) => {
                 mq.held_cable.held = None;
-                hands.notify(format!("{} wire pushed onto {}.", cable_label(end.cable), short(terminal)));
+                hands.notify(LocKey::InvWirePlugged.with(Arg::name(cable_id(end.cable))).with(Arg::name(terminal)));
                 hands.push_sfx(MechanicSfx::SwitchClick);
             }
             Err(why) => {
@@ -1370,7 +1436,7 @@ fn handle_wire_click(
         return;
     }
     if hands.main_hand.is_some() {
-        hands.notify("Hands full! Put the item down (Q) to handle a wire.");
+        hands.notify(LocKey::InvHandsFullWire);
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return;
     }
@@ -1394,7 +1460,7 @@ fn handle_wire_click(
     match mq.harness.pull(end) {
         Ok(()) => {
             mq.held_cable.held = Some(end);
-            hands.notify(format!("Holding the {} wire. Aim at a terminal to push it on.", cable_label(end.cable)));
+            hands.notify(LocKey::InvWireHeld.with(Arg::name(cable_id(end.cable))));
             hands.push_sfx(MechanicSfx::SwitchClick);
         }
         Err(why) => {
@@ -1431,15 +1497,15 @@ fn chain_wheel(
             hands.main_hand = None;
             commands.entity(chains).insert(Visibility::Hidden);
             commands.entity(chains).insert_recursive::<Children>(ColliderDisabled);
-            hands.notify("Chains on. Shift+click the wheel empty-handed to take them off.");
+            hands.notify(LocKey::InvChainsOn);
         }
-        (Some(_), _) => hands.notify(if tyred { "This wheel has its chains on." } else { "Chains go over a tyre." }),
+        (Some(_), _) => hands.notify(if tyred { LocKey::InvChainsAlready } else { LocKey::InvChainsNeedTyre }),
         (None, Some(chains)) if shift && hands.main_hand.is_none() => {
             state.chains = None;
             hands.main_hand = Some(chains);
             commands.entity(chains).insert(Visibility::Visible);
             commands.entity(chains).remove_recursive::<Children, ColliderDisabled>();
-            hands.notify("Chains off.");
+            hands.notify(LocKey::InvChainsOff);
         }
         _ => return false,
     }
@@ -1485,7 +1551,7 @@ fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq
     hands.stroke = None;
     hands.use_anim_timer = 0.26;
     hands.push_sfx(MechanicSfx::RatchetClick);
-    hands.notify(format!("Drew out the {size} mm bolt — it dropped"));
+    hands.notify(LocKey::InvBoltDrawnOut.with(size));
 }
 
 /// Puts a bolt from the hand into an empty socket of its size, finger-loose.
@@ -1496,7 +1562,7 @@ fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq:
         .flatten()
         .find(|&e| mq.fasteners_q.get(e).is_ok_and(|f| f.size == bolt.size()));
     let Some((held, mut stack)) = held.and_then(|e| Some((e, mq.fasteners_q.get_mut(e).ok()?))) else {
-        hands.notify(format!("This socket takes a {} mm bolt", bolt.size()));
+        hands.notify(LocKey::InvSocketTakesBolt.with(bolt.size()));
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return;
     };
@@ -1519,7 +1585,7 @@ fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq:
     // A button still down does not turn the new bolt at once.
     hands.bolt_repeat_timer = 0.4;
     hands.push_sfx(MechanicSfx::SwitchClick);
-    hands.notify(format!("Fitted a {} mm bolt — tighten it", bolt.size()));
+    hands.notify(LocKey::InvBoltFitted.with(bolt.size()));
 }
 
 /// A stroke cut short leaves its bolt where its tightness says.
@@ -1549,7 +1615,7 @@ fn apply_bolt_turn(
     };
     if !bolt.occupied {
         if !from_hold {
-            hands.notify(format!("Empty socket — hold a {} mm bolt and click to fit it", bolt.size()));
+            hands.notify(LocKey::InvEmptySocket.with(bolt.size()));
             hands.push_sfx(MechanicSfx::ErrorBuzz);
         }
         return BoltTurn::Refused;
@@ -1560,20 +1626,20 @@ fn apply_bolt_turn(
         let (tightness, mm) = (bolt.tightness, bolt.wrench_mm);
         settle_stroke(hands, mq);
         start_stroke(hands, bolt_ent, (tightness, tightness), loosening, true);
-        hands.notify(format!("It slips: this head is {mm} mm."));
+        hands.notify(LocKey::InvBoltSlips.with(mm));
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return BoltTurn::Slipped;
     }
     if fit != Fit::Yes {
         if !from_hold {
             hands.notify(if bolt.is_wheel_lug.is_some() {
-                "Requires Cross Lug Wrench (Tool_LugWrench_Cross)!".to_owned()
+                Msg::from(LocKey::InvNeedLugWrench)
             } else if bolt.is_hose_clamp {
-                "Requires Flat Screwdriver for hose clamp!".to_owned()
+                Msg::from(LocKey::InvNeedClampScrewdriver)
             } else if fit == Fit::NoSocket {
-                format!("The ratchet needs a socket: click the {} mm one with it in hand.", bolt.wrench_mm)
+                LocKey::InvRatchetNeedsSocket.with(bolt.wrench_mm)
             } else {
-                format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm)
+                LocKey::InvNeedWrenchOrSocket.with(bolt.wrench_mm)
             });
             hands.push_sfx(MechanicSfx::ErrorBuzz);
         }
@@ -1593,11 +1659,7 @@ fn apply_bolt_turn(
             return BoltTurn::Pull;
         }
         if !from_hold {
-            hands.notify(if loosening {
-                "Bolt already loose (0%) — unbolt remaining or pull part off!"
-            } else {
-                "Bolt fully tightened (100%)!"
-            });
+            hands.notify(if loosening { LocKey::InvBoltAlreadyLoose } else { LocKey::InvBoltFullyTight });
             hands.push_sfx(MechanicSfx::SwitchClick);
         }
         return BoltTurn::Refused;
@@ -1611,19 +1673,16 @@ fn apply_bolt_turn(
     start_stroke(hands, bolt_ent, (prev, next), loosening, false);
     hands.use_anim_timer = 0.26;
     hands.push_sfx(MechanicSfx::RatchetClick);
-    let done = format!(
-        "{} {}mm  |  Tightness {:.0}%",
-        if loosening { "Loosened" } else { "Tightened" },
-        bolt.wrench_mm,
-        bolt.tightness * 100.0
-    );
+    let done = if loosening { LocKey::InvBoltLoosened } else { LocKey::InvBoltTightened }
+        .with(bolt.wrench_mm)
+        .with(format!("{:.0}", bolt.tightness * 100.0));
     // Lugs always turn. A wheel that still carries the van is only warned about.
     let carrying = bolt.is_wheel_lug.filter(|&corner| {
         loosening && mq.susp.as_ref().is_none_or(|s| s.wheels[index_of(corner)].grounded)
     });
     if let Some(corner) = carrying {
         mq.jack_pad_hint.trigger(corner, 5.0);
-        hands.notify(format!("{done}  |  The wheel is on the ground: jack it up (G) before the last nut!"));
+        hands.notify(LocKey::InvWheelOnGround.with(done));
     } else {
         hands.notify(done);
     }
@@ -1665,7 +1724,7 @@ fn handle_mechanic_interactions(
         fluids.pouring_active = false;
         if interact_tap {
             let_go_of_drag(&mut commands, &mut hands);
-            hands.notify("Let go.");
+            hands.notify(LocKey::InvLetGo);
         }
         return;
     }
@@ -1676,7 +1735,7 @@ fn handle_mechanic_interactions(
         && target.kind != InteractKind::Connector
         && mq.held_cable.held.take().is_some()
     {
-        hands.notify("Let go of the wire.");
+        hands.notify(LocKey::InvLetGoWire);
         return;
     }
 
@@ -1732,10 +1791,10 @@ fn handle_mechanic_interactions(
                 at.scale = slick_scale(spill.radius, spill.aspect);
                 if spill.litres <= 1e-6 {
                     commands.entity(spill_ent).despawn();
-                    hands.notify("Wiped up.");
+                    hands.notify(LocKey::InvWipedUp);
                 }
             } else {
-                hands.notify("The rag is full: wring it out over the waste drum.");
+                hands.notify(LocKey::InvRagFull);
             }
         } else if target.kind == InteractKind::FluidPoint
             && let Ok(mut drum) = mq.drums_q.get_mut(t_ent)
@@ -1802,23 +1861,23 @@ fn handle_mechanic_interactions(
         } else if let Some((at, pos, funnel, _)) = filler {
             let room = fluids.room_at(at);
             if at.takes() != Some(kind) {
-                hands.notify(format!("{} does not go in there.", kind.label()));
+                hands.notify(LocKey::InvDoesNotGoThere.with(kind.key()));
             } else if room <= 0.0 {
-                hands.notify("It is full.");
+                hands.notify(LocKey::InvFillerFull);
             } else if flowing {
                 let share = if funnel { 1.0 } else { 1.0 - SPILL_SHARE };
                 taken = pour_amount(rate, dt, cont.liters, room / share);
                 fluids.fill(at, taken * share);
                 if share < 1.0 {
                     spawn_fluid_droplet(&mut commands, fluid_assets.as_ref(), kind, pos, Vec3::ZERO, taken * (1.0 - share));
-                    hands.notify("Some runs down the outside: a funnel would stop that.");
+                    hands.notify(LocKey::InvSpills);
                 }
                 // The stream into the neck, seen and nothing more.
                 spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, 0.0);
             }
         } else if target.kind == InteractKind::FluidPoint {
             // The crosshair names a filler but the spout is not over it: nothing is tipped.
-            hands.notify("Hold the spout over the neck: aim at its middle.");
+            hands.notify(LocKey::InvSpoutOverNeck);
         } else if flowing {
             taken = pour_amount(rate, dt, cont.liters, f32::INFINITY);
             spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, taken);
@@ -1842,7 +1901,7 @@ fn handle_mechanic_interactions(
     // Pump (`G`) or lower (`Shift+G`) the nearest placed hydraulic jack (2T Bottle, 5T Bottle, or Trolley Floor Jack)!
     // No tool is worked with a load in both hands.
     if keys.just_pressed(KeyCode::KeyG) && carry(hands.held_kg) != CarryClass::OneHand {
-        hands.notify("Both hands are full: set it down first.");
+        hands.notify(LocKey::InvBothHandsFull);
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return;
     }
@@ -1876,10 +1935,10 @@ fn handle_mechanic_interactions(
                 aj.lift_target = (aj.lift_target - aj.step_lift).max(0.0);
                 if aj.lift_target <= 0.005 {
                     aj.lift_target = 0.0;
-                    hands.notify(format!("{name} lowered onto ground."));
+                    hands.notify(LocKey::InvJackLowered.with(name));
                     hands.push_sfx(MechanicSfx::DoorSlam);
                 } else {
-                    hands.notify(format!("{name} lowered to {:.0} cm", aj.lift_target * 100.0));
+                    hands.notify(LocKey::InvJackLoweredTo.with(name).with(format!("{:.0}", aj.lift_target * 100.0)));
                     hands.push_sfx(MechanicSfx::SwitchClick);
                 }
             } else if aj.lift_target < aj.max_lift - 0.005 {
@@ -1888,28 +1947,27 @@ fn handle_mechanic_interactions(
                 if let Some((corner, axle)) = super::jacks::under(local, aj.kind) {
                     aj.lift_target = (aj.lift_target + aj.step_lift).min(aj.max_lift);
                     (aj.placed_corner, aj.lift_axle_pair) = (corner, axle);
-                    let what = match (corner, axle) {
-                        (Some(corner), _) => format!("{corner:?}"),
-                        (None, Some(true)) => "Front Axle".to_owned(),
-                        _ => "Rear Axle".to_owned(),
+                    let what: Arg = match (corner, axle) {
+                        (Some(corner), _) => corner.key().into(),
+                        (None, Some(true)) => Arg::name("Part_Axle_Front"),
+                        _ => Arg::name("Part_Axle_Rear"),
                     };
                     let slope = engine.veh_pitch.abs().max(engine.veh_roll.abs());
                     // Once lifted the van leans, so only the first pump can judge the ground.
                     let slope = if aj.lift_target <= aj.step_lift { slope } else { 0.0 };
                     match super::jacks::warning(engine.handbrake, slope) {
                         Some(warning) => hands.notify(warning),
-                        None => hands.notify(format!(
-                            "{name} pumped: {what} up {:.0} cm (Shift+G: lower)",
-                            aj.lift_target * 100.0
-                        )),
+                        None => hands.notify(
+                            LocKey::InvJackPumped.with(name).with(what).with(format!("{:.0}", aj.lift_target * 100.0)),
+                        ),
                     }
                     hands.push_sfx(MechanicSfx::JackPump);
                 } else {
-                    hands.notify("Place Jack on a GREEN axle/frame zone first!");
+                    hands.notify(LocKey::InvJackNeedsZone);
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                 }
             } else {
-                hands.notify(format!("{name} at max lift ({:.0} cm) — Shift+G to lower!", aj.max_lift * 100.0));
+                hands.notify(LocKey::InvJackAtMax.with(name).with(format!("{:.0}", aj.max_lift * 100.0)));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
             return;
@@ -1993,11 +2051,7 @@ fn handle_mechanic_interactions(
             (aj.lift_height, aj.lift_target, aj.saddle) = (0.0, 0.0, None);
         }
         hands.main_hand = None;
-        hands.notify(format!(
-            "Placed {} at {} — G: pump · Shift+G: lower!",
-            jk.specs().3,
-            mq.jack_preview.zone_label
-        ));
+        hands.notify(LocKey::InvJackPlaced.with(jk.specs().3).with(mq.jack_preview.zone));
         return;
     }
 
@@ -2036,12 +2090,12 @@ fn handle_mechanic_interactions(
                 }
                 if keys.pressed(KeyCode::ShiftLeft) {
                     if hands.main_hand.is_some() {
-                        hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
+                        hands.notify(LocKey::InvHandsFullDropOrPack);
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
                         return;
                     }
                     if mq.cargo_q.get(t_ent).is_ok() {
-                        hands.notify("Take the wheel out of the van first.");
+                        hands.notify(LocKey::InvWheelOutOfVan);
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
                         return;
                     }
@@ -2050,7 +2104,7 @@ fn handle_mechanic_interactions(
                         Some((e, p.name.clone(), p.mount_local_tf))
                     });
                     let Some((tyre, name, mount)) = tyre else {
-                        hands.notify("No tyre on this rim.");
+                        hands.notify(LocKey::InvNoTyreOnRim);
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
                         return;
                     };
@@ -2062,7 +2116,7 @@ fn handle_mechanic_interactions(
                     spawn_assembly_socket(&mut commands, tyre, name, Some(t_ent), mount);
                     hands.main_hand = Some(tyre);
                     hands.push_sfx(MechanicSfx::MetalDrop);
-                    hands.notify("Levered the tyre off the rim.");
+                    hands.notify(LocKey::InvTyreLevered);
                     return;
                 }
             }
@@ -2091,7 +2145,7 @@ fn handle_mechanic_interactions(
                     commands.entity(t_ent).insert((more.item(), Mass(more.mass_kg())));
                 }
                 commands.entity(held).insert((have.item(), Mass(have.mass_kg())));
-                hands.notify(format!("Holding {}", have.label()));
+                hands.notify(LocKey::InvHolding.with(item_name(&have.label())));
                 hands.push_sfx(MechanicSfx::SwitchClick);
                 return;
             }
@@ -2118,7 +2172,7 @@ fn handle_mechanic_interactions(
                     return;
                 };
                 fit_socket(&mut commands, (held, &mut tool, &mut anchors), (t_ent, &mut part, own));
-                hands.notify(format!("{} (H takes the socket off)", tool.label));
+                hands.notify(LocKey::InvSocketOnRatchet.with(item_name(&tool.label)));
                 hands.push_sfx(MechanicSfx::RatchetClick);
                 return;
             }
@@ -2145,7 +2199,7 @@ fn handle_mechanic_interactions(
                     ));
                     hands.off_hand = Some(t_ent);
                     hands.push_sfx(MechanicSfx::SwitchClick);
-                    hands.notify(format!("{label} in the left hand"));
+                    hands.notify(LocKey::InvInLeftHand.with(item_name(&label)));
                     return;
                 }
                 if move_left {
@@ -2153,7 +2207,7 @@ fn handle_mechanic_interactions(
                 }
             }
             if hands.carried().is_some() {
-                hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
+                hands.notify(LocKey::InvHandsFullDropOrPack);
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
@@ -2183,7 +2237,7 @@ fn handle_mechanic_interactions(
                     };
                     start_drag(&mut commands, &mut hands, t_ent, distance);
                     hands.push_sfx(MechanicSfx::MetalDrop);
-                    hands.notify(format!("Too heavy to lift ({kg:.0} kg): walk to drag it, click or Q lets go."));
+                    hands.notify(LocKey::InvTooHeavyDrag.with(format!("{kg:.0}")));
                     return;
                 }
                 // Make held item a non-colliding Sensor AND disable sleeping so physics holds it strictly in hand!
@@ -2194,27 +2248,19 @@ fn handle_mechanic_interactions(
                     CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
                 ));
                 hands.main_hand = Some(t_ent);
-                let clean_lbl = item
-                    .label
-                    .trim_start_matches("Part_Body_")
-                    .trim_start_matches("Part_UMZ417_")
-                    .trim_start_matches("Part_Drive_")
-                    .trim_start_matches("Part_Elec_")
-                    .trim_start_matches("Part_")
-                    .replace('_', " ");
-                hands.notify(format!("Picked up {clean_lbl} ({:.1} kg) — Q: Place anywhere", item.weight_kg));
+                hands.notify(LocKey::InvPickedUp.with(item_name(&item.label)).with(format!("{:.1}", item.weight_kg)));
             }
         }
         InteractKind::LightSwitch => {
             lights.on = !lights.on;
             hands.push_sfx(MechanicSfx::SwitchClick);
-            hands.notify(if lights.on { "Shop lamps ON" } else { "Shop lamps OFF" });
+            hands.notify(if lights.on { LocKey::InvShopLampsOn } else { LocKey::InvShopLampsOff });
         }
         InteractKind::Gate => {
             if let Ok(mut g) = mq.gates_q.get_mut(t_ent) {
                 g.is_open = !g.is_open;
                 hands.push_sfx(MechanicSfx::DoorSlam);
-                hands.notify(if g.is_open { "Garage gate opened" } else { "Garage gate closed" });
+                hands.notify(if g.is_open { LocKey::InvGateOpened } else { LocKey::InvGateClosed });
             }
         }
         InteractKind::DoorHandle => {
@@ -2248,12 +2294,12 @@ fn handle_mechanic_interactions(
             if let Some((name, mount_parent, mount_local_tf)) = detach_info {
                 if name == "Part_Body_EngineDoghouse" && !cab.all_doghouse_unlatched() {
                     let rem = cab.latched_count();
-                    hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+                    hands.notify(LocKey::InvUnlatchDoghouse.with(rem));
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
                 if hands.main_hand.is_some() {
-                    hands.notify("Hands full! Place/Drop (Q) current item to pull this panel off.");
+                    hands.notify(LocKey::InvPanelHandsFull);
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2269,7 +2315,7 @@ fn handle_mechanic_interactions(
                 spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
                 hands.main_hand = Some(t_ent);
                 hands.push_sfx(MechanicSfx::MetalDrop);
-                hands.notify(format!("Removed {} into hands! Q: Place anywhere  ·  Green socket: Reinstall", name.trim_start_matches("Part_Body_").replace('_', " ")));
+                hands.notify(LocKey::InvPanelRemoved.with(Arg::name(&name)));
                 return;
             }
 
@@ -2299,9 +2345,7 @@ fn handle_mechanic_interactions(
                             .map(|(b, _)| b.wrench_mm)
                             .unwrap_or(13);
                         mq.bolt_warn.trigger(tight, 6.0);
-                        hands.notify(format!(
-                            "{rem}/{tot} hinge fasteners still tight — {mm}mm wrench (glowing amber). Unbolt them all, then E to lift the panel off!"
-                        ));
+                        hands.notify(LocKey::InvHingeStillTight.with(rem).with(tot).with(mm));
                         hands.push_sfx(MechanicSfx::RatchetClick);
                     }
                 }
@@ -2347,7 +2391,7 @@ fn handle_mechanic_interactions(
                     tyre.is_none_or(|p| p.installed)
                 };
                 if !tyred(&asm.part_name) || !mq.parts_q.get(held).is_ok_and(|p| tyred(&p.name)) {
-                    hands.notify("Both wheels need their tyres on before one can stand in for the other.");
+                    hands.notify(LocKey::InvBothWheelsTyred);
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2365,7 +2409,7 @@ fn handle_mechanic_interactions(
                     && mq.names_q.get(held).is_ok_and(|n| interchangeable(n, &asm.part_name))
             });
             if stand_in.is_none() && other_tyre.is_none() && spare.is_none() && hands.carried() != Some(asm.part_entity) {
-                hands.notify(format!("Hold {} to install here!", super::player::short_label(&asm.part_name)));
+                hands.notify(LocKey::InvHoldToInstall.with(Arg::name(&asm.part_name)));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
@@ -2454,7 +2498,7 @@ fn handle_mechanic_interactions(
                     off.set_tyre(was);
                 }
                 let_go(&mut commands, held, at);
-                hands.notify("Tyre on the rim; the one that was there lies where it was.");
+                hands.notify(LocKey::InvTyreSwapped);
                 return;
             }
             if let (Some(held), Some(at)) = (spare, left_at) {
@@ -2490,8 +2534,12 @@ fn handle_mechanic_interactions(
                     }
                 }
                 let pct = mq.cond_q.get(part_ent).map_or(100, |c| c.pct());
-                let what = if pct >= 100 { format!("New {part_label}") } else { format!("{part_label} ({pct}%)") };
-                hands.notify(format!("{what} fitted; the old one is where this one was."));
+                let fitted = Arg::name(&asm.part_name);
+                hands.notify(if pct >= 100 {
+                    LocKey::InvFittedNew.with(fitted)
+                } else {
+                    LocKey::InvFittedUsed.with(fitted).with(pct)
+                });
                 return;
             }
             if let (Some(held), Some(at)) = (stand_in, left_at) {
@@ -2502,17 +2550,17 @@ fn handle_mechanic_interactions(
                     std::mem::swap(&mut on.chains, &mut off.chains);
                 }
                 let_go(&mut commands, held, at);
-                hands.notify("Wheel on. Bolt its nuts; the one you took off lies where it was.");
+                hands.notify(LocKey::InvWheelSwapped);
                 return;
             }
             let bolted = case_bolt_prefix(&asm.part_name).is_some()
                 || mq.parts_q.get(part_ent).is_ok_and(|p| !p.required_bolts.is_empty());
-            let next = match (sealed_glass, bolted) {
-                (true, _) => " Its rubber seal holds it.",
-                (_, true) => " Tighten its bolts.",
-                _ => "",
+            let done = match (sealed_glass, bolted) {
+                (true, _) => LocKey::InvInstalledSealed,
+                (_, true) => LocKey::InvInstalledBolt,
+                _ => LocKey::InvInstalled,
             };
-            hands.notify(format!("Installed {}!{next}", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
+            hands.notify(done.with(Arg::name(&asm.part_name)));
         }
         InteractKind::DriverSeat => {
             // Shift+E/Click on an unbolted driver seat pulls it out into hands; normal E/Click sits to drive!
@@ -2532,7 +2580,7 @@ fn handle_mechanic_interactions(
                     let rem = tight.len();
                     let tot = p.required_bolts.len();
                     mq.bolt_warn.trigger(tight, 5.0);
-                    hands.notify(format!("Unbolt {rem}/{tot} seat fasteners first (Shift + Click)!"));
+                    hands.notify(LocKey::InvUnboltSeat.with(rem).with(tot));
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2546,13 +2594,13 @@ fn handle_mechanic_interactions(
                     spawn_assembly_socket(&mut commands, t_ent, name, mount_parent, mount_local_tf);
                     hands.main_hand = Some(t_ent);
                     hands.push_sfx(MechanicSfx::MetalDrop);
-                    hands.notify("Removed Driver Seat into hands!");
+                    hands.notify(LocKey::InvSeatRemoved);
                     return;
                 }
             }
             engine.driving_mode = true;
             engine.cab_toggle_cooldown = 0.40;
-            hands.notify("In Cab!  I: Ignition  Hold X: Starter  Q/E: Gear  Space: Brake  WASD: Drive  F: Exit");
+            hands.notify(LocKey::InvInCabClick);
         }
         InteractKind::LampHook => {
             if let Some(held_ent) = hands.main_hand
@@ -2576,7 +2624,7 @@ fn handle_mechanic_interactions(
                         tf.rotation = Quat::IDENTITY;
                     }
                     hands.main_hand = None;
-                    hands.notify(format!("Hung Work Lamp on {}", hook.label));
+                    hands.notify(LocKey::InvLampHung.with(hook.label));
                     hands.push_sfx(MechanicSfx::MetalDrop);
                 }
             } else if hands.carried().is_none()
@@ -2595,10 +2643,10 @@ fn handle_mechanic_interactions(
                     *vis = Visibility::Visible;
                 }
                 hands.main_hand = Some(lamp);
-                hands.notify(format!("Took the Work Lamp off {}", hook.label));
+                hands.notify(LocKey::InvLampTaken.with(hook.label));
                 hands.push_sfx(MechanicSfx::MetalDrop);
             } else {
-                hands.notify("Hold Work Lamp to hang on this hook.");
+                hands.notify(LocKey::InvHookNeedsLamp);
             }
         }
         InteractKind::Bolt => {
@@ -2609,7 +2657,7 @@ fn handle_mechanic_interactions(
                 return;
             };
             if !mq.orders.spend(display.price) {
-                hands.notify(format!("Not enough money: {} costs {} ₴.", display.label, display.price));
+                hands.notify(LocKey::InvNotEnoughMoney.with(item_name(&display.label)).with(display.price));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
@@ -2631,12 +2679,14 @@ fn handle_mechanic_interactions(
                 }
             }
             deliver(&mut commands, &mut mq.queue, &mut mq.shop, display, models.iter(), at);
-            hands.notify(format!("Bought {} for {} ₴ — {} ₴ left.", display.label, display.price, mq.orders.money_uah));
+            hands.notify(
+                LocKey::InvBought.with(item_name(&display.label)).with(display.price).with(mq.orders.money_uah),
+            );
             hands.push_sfx(MechanicSfx::SwitchClick);
         }
         InteractKind::Connector => handle_wire_click(t_ent, &mut mq, &mut hands, &registry, cam_q.single().ok()),
         InteractKind::FluidPoint => {
-            if target.title.contains("Dipstick") {
+            if mq.points_q.get(t_ent).is_ok_and(|(_, p, ..)| p.kind == ServicePointKind::OilDipstick) {
                 // Drawn right out: it has no bolts, and its point would otherwise keep every click.
                 const DIPSTICK: &str = "Part_UMZ417_Dipstick";
                 let Some(&stick) = registry.parts_by_name.get(DIPSTICK) else {
@@ -2648,7 +2698,7 @@ fn handle_mechanic_interactions(
                     return;
                 };
                 if !installed || hands.main_hand.is_some() {
-                    hands.notify("Hands full! Drop (Q) current item before removing this part.");
+                    hands.notify(LocKey::InvHandsFullRemove);
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2660,7 +2710,7 @@ fn handle_mechanic_interactions(
                 spawn_assembly_socket(&mut commands, stick, DIPSTICK.to_owned(), mount_parent, mount_tf);
                 hands.main_hand = Some(stick);
                 hands.push_sfx(MechanicSfx::MetalDrop);
-                hands.notify(format!("Drew the dipstick: {}", super::fluids::dipstick_reading(fluids.oil_liters)));
+                hands.notify(LocKey::InvDrewDipstick.with(super::fluids::dipstick_reading(fluids.oil_liters)));
             } else if let Ok((_, point, at, _)) = mq.points_q.get(t_ent)
                 && point.kind.takes().is_some()
             {
@@ -2685,7 +2735,7 @@ fn handle_mechanic_interactions(
                     }
                     hands.main_hand = None;
                     hands.push_sfx(MechanicSfx::SwitchClick);
-                    hands.notify("Funnel in the neck.");
+                    hands.notify(LocKey::InvFunnelIn);
                 } else if hands.main_hand.is_none()
                     && let Some((_, funnel)) = fluids.funnel_at.filter(|&(k, _)| k == kind)
                 {
@@ -2698,13 +2748,13 @@ fn handle_mechanic_interactions(
                     hands.main_hand = Some(funnel);
                     hands.push_sfx(MechanicSfx::SwitchClick);
                 } else if !matches!(held_kind, Some(WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L)) {
-                    hands.notify("Hold a canister and hold Left Click / R to pour.");
+                    hands.notify(LocKey::InvHoldCanister);
                 }
             }
         }
         InteractKind::Spill => {
             if held_kind != Some(WorkshopKind::Rag) {
-                hands.notify("Take the shop rag to wipe this up.");
+                hands.notify(LocKey::InvTakeRag);
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
         }
@@ -2731,7 +2781,7 @@ fn handle_mechanic_interactions(
                 return;
             }
             if name.contains("SparkPlug") && held_kind != Some(WorkshopKind::SparkPlugWrench) {
-                hands.notify("Requires Spark Plug Wrench (Tool_SparkPlugWrench)!");
+                hands.notify(LocKey::InvNeedPlugWrench);
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
@@ -2739,12 +2789,12 @@ fn handle_mechanic_interactions(
                 && installed
                 && held_kind != Some(WorkshopKind::OilFilterWrench)
             {
-                hands.notify("Requires Oil Filter Wrench (Tool_OilFilterWrench) to unscrew cartridge!");
+                hands.notify(LocKey::InvNeedFilterWrench);
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
             if is_sealed_glass(&name) && installed && held_kind != Some(WorkshopKind::Screwdriver) {
-                hands.notify("Held by its rubber seal — take the Flat Screwdriver in hand to pry it out!");
+                hands.notify(LocKey::InvNeedSealScrewdriver);
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
@@ -2798,7 +2848,7 @@ fn handle_mechanic_interactions(
                     let tight = super::gearbox_sim::blocking_bolts_for_part(&name, &req_bolts_vec, &ro_bolts, &registry);
                     let rem = tight.len();
                     mq.bolt_warn.trigger(tight, 5.0);
-                    hands.notify(format!("Unbolt {rem}/{req_bolts_len} remaining fasteners first (Shift + Click)!"));
+                    hands.notify(LocKey::InvUnboltRemaining.with(rem).with(req_bolts_len));
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2830,8 +2880,8 @@ fn handle_mechanic_interactions(
                                 5.0,
                             );
                         }
-                        let label = if is_front { "Front Axle" } else { "Rear Axle" };
-                        hands.notify(format!("{label} blocked by: {}", steps.join(" · ")));
+                        let steps = Arg::List(steps.into_iter().map(Arg::from).collect());
+                        hands.notify(LocKey::InvAxleBlocked.with(Arg::name(&name)).with(steps));
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
                         return;
                     }
@@ -2847,7 +2897,7 @@ fn handle_mechanic_interactions(
                     || (name == "Part_UMZ417_OilFilter_Cartridge"
                         && held_kind == Some(WorkshopKind::OilFilterWrench));
                 if hands.main_hand.is_some() && !tool_unscrew_drop && !is_axle_drop {
-                    hands.notify("Hands full! Drop (Q) current item before removing this part.");
+                    hands.notify(LocKey::InvHandsFullRemove);
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -2859,12 +2909,6 @@ fn handle_mechanic_interactions(
                     return;
                 };
                 spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
-                let clean_nm = name
-                    .trim_start_matches("Part_Body_")
-                    .trim_start_matches("Part_UMZ417_")
-                    .trim_start_matches("Part_Drive_")
-                    .trim_start_matches("Part_")
-                    .replace('_', " ");
                 if is_axle_drop {
                     let veh_rot = Quat::from_rotation_y(engine.veh_yaw)
                         * Quat::from_euler(EulerRot::XYZ, engine.veh_pitch, 0.0, engine.veh_roll);
@@ -2874,7 +2918,7 @@ fn handle_mechanic_interactions(
                     let_go(&mut commands, t_ent, axle_tf);
                     hands.push_sfx(MechanicSfx::DoorSlam);
                     let kg = body.mass_kg;
-                    hands.notify(format!("Unmounted {clean_nm} ({kg:.0} kg) — dropped onto floor! Green socket reinstalls."));
+                    hands.notify(LocKey::InvUnmounted.with(Arg::name(&name)).with(format!("{kg:.0}")));
                 } else if tool_unscrew_drop {
                     // A pane lands at the player's feet, not inside the van it came out of.
                     let ahead = if pried_glass { 0.30 } else { 0.72 };
@@ -2903,17 +2947,12 @@ fn handle_mechanic_interactions(
                     let_go(&mut commands, t_ent, drop_tf);
                     hands.use_anim_timer = 0.35;
                     hands.push_sfx(MechanicSfx::RatchetClick);
-                    hands.notify(if pried_glass {
-                        format!("Pried {clean_nm} out of its seal — it is at your feet (screwdriver kept in hand)!")
-                    } else {
-                        format!("Unscrewed {clean_nm} — dropped in front of you (wrench kept in hand)!")
-                    });
+                    let done = if pried_glass { LocKey::InvPriedOut } else { LocKey::InvUnscrewed };
+                    hands.notify(done.with(Arg::name(&name)));
                 } else {
                     hands.main_hand = Some(t_ent);
                     hands.push_sfx(MechanicSfx::MetalDrop);
-                    hands.notify(format!(
-                        "Holding {clean_nm}! Q: Place anywhere  ·  Glowing green socket: Reinstall"
-                    ));
+                    hands.notify(LocKey::InvHoldingPart.with(Arg::name(&name)));
                 }
             } else {
                 if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
@@ -2921,7 +2960,7 @@ fn handle_mechanic_interactions(
                 }
                 mq.installed.write(PartInstalled { part: t_ent, name: name.clone() });
                 hands.push_sfx(MechanicSfx::MetalDrop);
-                hands.notify(format!("{} installed!", name.replace('_', " ")));
+                hands.notify(LocKey::InvInstalled.with(Arg::name(&name)));
             }
         }
         InteractKind::None | InteractKind::JackPlacement => {}
@@ -2968,7 +3007,7 @@ fn handle_drop_pack_backpack_keys(
         return;
     }
     if keys.just_pressed(KeyCode::KeyQ) && held_cable.held.take().is_some() {
-        hands.notify("Let go of the wire.");
+        hands.notify(LocKey::InvLetGoWire);
         return;
     }
 
@@ -2989,14 +3028,14 @@ fn handle_drop_pack_backpack_keys(
         if ppos.distance(door_world) < 3.4 || ppos.distance(seat_world) < 3.0 {
             engine.driving_mode = true;
             engine.cab_toggle_cooldown = 0.40;
-            hands.notify("In Cab!  [I] Ignition  [Hold X] Starter  [Q/E] Gear  [Space] Handbrake  [WASD] Drive  [F] Exit");
+            hands.notify(LocKey::InvInCabKey);
             return;
         }
     }
 
     if hands.dragging.is_some() && (keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::KeyF)) {
         let_go_of_drag(&mut commands, &mut hands);
-        hands.notify("Let go.");
+        hands.notify(LocKey::InvLetGo);
         return;
     }
 
@@ -3007,7 +3046,7 @@ fn handle_drop_pack_backpack_keys(
         && place_preview.active
         && !place_preview.valid
     {
-        hands.notify("No room to put it there.");
+        hands.notify(LocKey::InvNoRoom);
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return;
     }
@@ -3100,19 +3139,8 @@ fn handle_drop_pack_backpack_keys(
             if let Some(mut av) = av_opt {
                 av.0 = Vec3::ZERO;
             }
-            let clean = item
-                .label
-                .trim_start_matches("Part_Body_")
-                .trim_start_matches("Part_UMZ417_")
-                .trim_start_matches("Part_Drive_")
-                .trim_start_matches("Part_Elec_")
-                .trim_start_matches("Part_")
-                .replace('_', " ");
-            hands.notify(if !tossing && place_preview.active {
-                format!("Placed {clean}")
-            } else {
-                format!("Dropped {clean}")
-            });
+            let done = if !tossing && place_preview.active { LocKey::InvPlaced } else { LocKey::InvDropped };
+            hands.notify(done.with(item_name(&item.label)));
         }
         return;
     }
@@ -3157,14 +3185,14 @@ fn handle_drop_pack_backpack_keys(
                     }
                 }
                 hands.push_sfx(MechanicSfx::BackpackZip);
-                hands.notify("Placed Canvas Backpack down (open flap to pack/unpack items with F).");
+                hands.notify(LocKey::InvBackpackPlaced);
             }
         } else {
             let bag = |e: &Entity| items_q.get(*e).is_ok_and(|(item, ..)| item.kind == WorkshopKind::Backpack);
             let held = hands.main_hand.filter(bag);
             let aimed = target.entity.and_then(|t| container_of(t, &items_q, &parents_q)).filter(bag);
             let Some(bag_ent) = held.or(aimed) else {
-                hands.notify("Look at or hold Item_Backpack_Canvas to wear it (B).");
+                hands.notify(LocKey::InvBackpackLookAt);
                 return;
             };
             if let Ok((locked, at)) = cargo_q.get(bag_ent) {
@@ -3192,7 +3220,7 @@ fn handle_drop_pack_backpack_keys(
             }
             hands.worn_backpack = Some(bag_ent);
             hands.push_sfx(MechanicSfx::BackpackZip);
-            hands.notify("Backpack equipped on back!");
+            hands.notify(LocKey::InvBackpackOn);
         }
         return;
     }
@@ -3203,9 +3231,9 @@ fn handle_drop_pack_backpack_keys(
         let Some(box_ent) = aimed else {
             if hands.main_hand.is_some() {
                 let how = if hands.worn_backpack.is_some() {
-                    "Take the backpack off (B) to pack it, or look at an open toolbox (F)."
+                    LocKey::InvTakeBackpackOff
                 } else {
-                    "Look at an open toolbox or backpack to pack (F)."
+                    LocKey::InvLookAtContainer
                 };
                 hands.notify(how);
             }
@@ -3218,7 +3246,7 @@ fn handle_drop_pack_backpack_keys(
             .get(box_ent)
             .is_ok_and(|c| c.iter().any(|lid| hinges_q.get(lid).is_ok_and(|h| !h.is_open)));
         if shut {
-            hands.notify("Open the lid first.");
+            hands.notify(LocKey::InvOpenLid);
             hands.push_sfx(MechanicSfx::ErrorBuzz);
             return;
         }
@@ -3237,7 +3265,7 @@ fn handle_drop_pack_backpack_keys(
                 unstow(&mut commands, out, at);
                 hands.main_hand = Some(out);
                 hands.push_sfx(MechanicSfx::BackpackZip);
-                hands.notify(format!("Unpacked {}", item.label));
+                hands.notify(LocKey::InvUnpacked.with(item_name(&item.label)));
             }
             return;
         };
@@ -3260,7 +3288,7 @@ fn handle_drop_pack_backpack_keys(
                 let each = have.item();
                 let (kg, l) = (moved * each.weight_kg / f32::from(have.count), moved * each.volume_l / f32::from(have.count));
                 if used.0 + kg > cont.max_kg + 1e-3 || used.1 + l > cont.max_volume_l + 1e-3 {
-                    hands.notify(if used.0 + kg > cont.max_kg { Refusal::Weight } else { Refusal::Volume }.why(&each.label));
+                    hands.notify(if used.0 + kg > cont.max_kg { Refusal::Weight } else { Refusal::Volume }.why(item_name(&each.label)));
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
@@ -3275,7 +3303,7 @@ fn handle_drop_pack_backpack_keys(
                     commands.entity(held_ent).insert((have.item(), Mass(have.mass_kg())));
                 }
                 hands.push_sfx(MechanicSfx::BackpackZip);
-                hands.notify(format!("Packed: {} in a slot", stored.label()));
+                hands.notify(LocKey::InvPackedStack.with(item_name(&stored.label())));
                 return;
             }
         }
@@ -3283,12 +3311,12 @@ fn handle_drop_pack_backpack_keys(
         let around = bounds(colliders_q.get(held_ent).ok());
         match pack_check(box_kind, cont, used, &taken, thing, around.1) {
             Err(refusal) => {
-                hands.notify(refusal.why(&thing.label));
+                hands.notify(refusal.why(item_name(&thing.label)));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
             Ok(slot) => {
                 let pose = slot_pose(cont.slots[slot], thing.kind, around);
-                let label = thing.label.clone();
+                let packed = item_name(&thing.label);
                 stow(&mut commands, held_ent, box_ent, slot, pose);
                 if let Ok((_, Some(mut cont), ..)) = items_q.get_mut(box_ent) {
                     cont.stored_items.push(held_ent);
@@ -3298,7 +3326,7 @@ fn handle_drop_pack_backpack_keys(
                 }
                 hands.main_hand = None;
                 hands.push_sfx(MechanicSfx::BackpackZip);
-                hands.notify(format!("Packed {label}"));
+                hands.notify(LocKey::InvPacked.with(packed));
             }
         }
     }

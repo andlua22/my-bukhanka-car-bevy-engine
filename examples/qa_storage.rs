@@ -4,6 +4,7 @@
 //!
 //! `cargo run --example qa_storage -- OUT_DIR`
 
+use std::sync::LazyLock;
 use std::collections::VecDeque;
 
 use avian3d::prelude::*;
@@ -25,6 +26,20 @@ use my_golf_4_car::bukhanka::flexible_wiring::FlexibleWiringState;
 use my_golf_4_car::bukhanka::inventory::{HandsState, InteractionTarget, PhysicalItem, SimLayer, StorageContainer};
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 const TOOLBOX: &str = "Tool_Toolbox_Metal";
 const BAG: &str = "Item_Backpack_Canvas";
@@ -152,6 +167,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             steps: script(),
             since: 0.0,
@@ -395,7 +411,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     probe.since = now;
                     return;
                 } else {
-                    println!("QA UNREACHABLE {what:?}: the crosshair last said '{}' | {}", game.target.title, game.target.subtitle);
+                    println!("QA UNREACHABLE {what:?}: the crosshair last said '{}' | {}", EN.format(&game.target.title), lines(&game.target));
                     probe.reached = false;
                     None
                 }
@@ -445,7 +461,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     "QA slip: {} in hand on {}: '{}', tightness {before:.2} -> {tightness:.2}",
                     game.name(game.hands.main_hand),
                     game.bolts.get(bolt).map_or("?", |b| b.1.name.as_str()),
-                    game.hands.toast_msg
+                    en(game.hands.toast.as_ref())
                 );
                 None
             }
@@ -459,7 +475,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     println!(
                         "QA {container}: {} inside ({live} with live colliders), hand {held}, '{}': {inside:?}",
                         inside.len(),
-                        game.hands.toast_msg
+                        en(game.hands.toast.as_ref())
                     );
                 }
                 None => println!("QA there is no {container}"),

@@ -7,6 +7,7 @@ use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, WheelCorner};
 use super::engine_sim::EngineSimState;
+use super::i18n::LocKey;
 use super::inventory::{HandsState, JackKind, JackState, MechanicSfx, SimLayer};
 use super::wheels::WHEEL_SPECS;
 
@@ -95,7 +96,7 @@ pub fn step_jacks(
         if rest > REACH_M {
             jack.release();
             commands.entity(jack.entity).insert(RigidBody::Dynamic);
-            hands.notify("The jack cannot reach the van from down there.");
+            hands.notify(LocKey::JackOutOfReach);
             hands.push_sfx(MechanicSfx::ErrorBuzz);
             continue;
         }
@@ -103,7 +104,7 @@ pub fn step_jacks(
             jack.release();
             // Nothing stands on it any more: it can be knocked over again.
             commands.entity(jack.entity).insert(RigidBody::Dynamic);
-            hands.notify("The van slid off the jack!");
+            hands.notify(LocKey::JackSlidOff);
             hands.push_sfx(MechanicSfx::DoorSlam);
             continue;
         }
@@ -124,11 +125,11 @@ pub fn step_jacks(
 }
 
 /// What to say as a jack is pumped where the van may roll off it.
-pub fn warning(handbrake: bool, slope: f32) -> Option<&'static str> {
+pub fn warning(handbrake: bool, slope: f32) -> Option<LocKey> {
     if !handbrake {
-        Some("Handbrake is off: the van can roll off the jack!")
+        Some(LocKey::JackHandbrakeOff)
     } else if slope > MAX_JACK_SLOPE {
-        Some("The ground is steeper than 6°: the van can roll off the jack!")
+        Some(LocKey::JackTooSteep)
     } else {
         None
     }

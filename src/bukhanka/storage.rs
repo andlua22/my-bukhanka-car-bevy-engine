@@ -4,6 +4,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::detach::{ClearOfVehicle, Released};
+use super::i18n::{Arg, LocKey, Msg};
 use super::inventory::{HandsState, ItemSizeClass, PhysicalItem, SimLayer, StorageContainer, WorkshopKind};
 
 /// A container's lid or flap, as the crosshair finds it; holds the container.
@@ -32,13 +33,13 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub fn why(self, thing: &str) -> String {
+    pub fn why(self, thing: impl Into<Arg>) -> Msg {
         match self {
-            Self::Container => "One container does not go into another.".to_owned(),
-            Self::TooBig => format!("{thing} does not fit in there: carry it, or put it in the cargo bay."),
-            Self::Weight => format!("Too heavy with {thing} in it."),
-            Self::Volume => format!("No room left for {thing}."),
-            Self::Full => format!("Every place {thing} fits is taken."),
+            Self::Container => LocKey::StoreContainer.into(),
+            Self::TooBig => LocKey::StoreTooBig.with(thing),
+            Self::Weight => LocKey::StoreTooHeavy.with(thing),
+            Self::Volume => LocKey::StoreNoRoom.with(thing),
+            Self::Full => LocKey::StoreFull.with(thing),
         }
     }
 }

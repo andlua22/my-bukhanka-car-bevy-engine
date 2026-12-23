@@ -8,6 +8,7 @@
 //! runs only the heat, the coolant loss and the run with no oil, `floor` takes two pictures and
 //! `shelf` shows the gasket for sale.
 
+use std::sync::LazyLock;
 use std::collections::VecDeque;
 
 use avian3d::prelude::*;
@@ -34,6 +35,20 @@ use my_golf_4_car::bukhanka::inventory::{HandsState, InteractionTarget, Physical
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::shelf_items::ShopDisplay;
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, Msg};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// A message in the log; nothing where there is none.
+fn en(msg: Option<&Msg>) -> String {
+    msg.map(|msg| EN.format(msg)).unwrap_or_default()
+}
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 const PAN: &str = "Tool_OilDrainPan";
 const JUG: &str = "Item_Canister_MotorOil_5L";
@@ -220,6 +235,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             steps,
             since: 0.0,
@@ -443,14 +459,14 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 probe.frames = 0;
                 if game.under(entity, game.target.entity) {
                     probe.reached = true;
-                    println!("QA   reached {what:?} at {mark:.2} from {eye:.2}: '{}' | {}", game.target.title, game.target.subtitle);
+                    println!("QA   reached {what:?} at {mark:.2} from {eye:.2}: '{}' | {}", EN.format(&game.target.title), lines(&game.target));
                     None
                 } else if tried < DIRECTIONS {
                     probe.steps.push_front(Step::Reach(what, tried + 1));
                     probe.since = now;
                     return;
                 } else {
-                    println!("QA UNREACHABLE {what:?}: the crosshair last said '{}' | {}", game.target.title, game.target.subtitle);
+                    println!("QA UNREACHABLE {what:?}: the crosshair last said '{}' | {}", EN.format(&game.target.title), lines(&game.target));
                     probe.reached = false;
                     None
                 }
@@ -482,9 +498,9 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 probe.holding = false;
                 println!(
                     "QA   held {waited:.1} s on '{}' with {:?}; toast '{}'",
-                    game.target.title,
+                    EN.format(&game.target.title),
                     game.held(),
-                    game.hands.toast_msg
+                    en(game.hands.toast.as_ref())
                 );
                 None
             }
@@ -515,7 +531,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             if game.target.entity == Some(entity) {
                 probe.found.push(name);
             } else if i == 0 {
-                println!("QA   {kind:?} from the {name}: '{}'", game.target.title);
+                println!("QA   {kind:?} from the {name}: '{}'", EN.format(&game.target.title));
             }
             if i + 1 < EYES.len() {
                 probe.since = now;
@@ -570,7 +586,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 "QA   dipstick: hand {:?}, {} film pieces, '{}', sump {:.2} L",
                 game.held().map(|h| h.0.to_owned()),
                 game.films.iter().count(),
-                game.hands.toast_msg,
+                en(game.hands.toast.as_ref()),
                 game.fluids.oil_liters
             );
             None
@@ -588,7 +604,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
             } else {
                 probe.starter = false;
                 game.sim.choke = 0.0;
-                println!("QA   started: {} at {:.0} rpm '{}'", game.sim.running, game.drive.rpm, game.sim.missing_reason);
+                println!("QA   started: {} at {:.0} rpm '{}'", game.sim.running, game.drive.rpm, en(game.sim.missing_reason.as_ref()));
                 None
             }
         }
@@ -680,7 +696,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                     game.sim.seized,
                     now - since,
                     game.drive.rpm,
-                    game.sim.missing_reason
+                    en(game.sim.missing_reason.as_ref())
                 );
                 probe.throttle_for = None;
                 None

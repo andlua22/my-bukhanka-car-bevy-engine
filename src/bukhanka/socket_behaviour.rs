@@ -12,6 +12,7 @@ use super::assets::{
 };
 use super::gearbox_sim::{PartAssemblySocket, install_blocker};
 use super::body_layout::DoorwayCollider;
+use super::i18n::{Arg, LocKey, Msg};
 use super::detach::{SOLID_LAYERS, resting_at, seen_from, stops_items};
 use super::wrench::{Fit, tool_fits};
 use super::inventory::{
@@ -24,7 +25,7 @@ use super::shelf_items::RestPose;
 #[derive(Component, Debug, Clone)]
 pub struct SocketBehaviour {
     pub part_name: String,
-    pub category_label: &'static str,
+    pub category_label: LocKey,
     pub ghost_half_extents: Vec3,
     pub snap_radius: f32,
 }
@@ -45,8 +46,8 @@ pub struct JackPreviewState {
     pub world_rot: Quat,
     pub corner: Option<WheelCorner>,
     pub lift_axle_pair: Option<bool>,
-    pub zone_label: &'static str,
-    pub reason: String,
+    pub zone: LocKey,
+    pub reason: Msg,
 }
 
 /// Temporary pulsing GREEN floor pad hint showing where to place a jack when a lug nut click is blocked.
@@ -94,8 +95,8 @@ struct PlaceGhostVisual;
 /// Live feedback readout about the aimed/nearest `SocketBehaviour` for the crosshair HUD card.
 #[derive(Resource, Default, Debug, Clone)]
 pub struct SocketHudHint {
-    pub label: Option<String>,
-    pub sub: Option<String>,
+    pub label: Option<Msg>,
+    pub sub: Option<Msg>,
     pub color_kind: SocketColorKind,
 }
 
@@ -394,82 +395,82 @@ fn setup_socket_assets(
 }
 
 /// Estimates clean ghost box half-extents + snap metadata for any detachable UAZ-452 part.
-pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
+pub fn part_socket_spec(name: &str) -> (LocKey, Vec3, f32) {
     if name.contains("DrainPlug") {
-        ("Drain Plug Seat", Vec3::splat(0.02), 0.22)
+        (LocKey::SocketSeatDrainPlug, Vec3::splat(0.02), 0.22)
     } else if name.contains("Dipstick") {
-        ("Dipstick Tube", Vec3::new(0.03, 0.20, 0.03), 0.28)
+        (LocKey::SocketSeatDipstick, Vec3::new(0.03, 0.20, 0.03), 0.28)
     } else if name == "Part_Wheel_Spare" || name == "Part_Wheel_Tire_Spare" {
         // The spare lies flat.
-        ("Spare Wheel Carrier", Vec3::new(0.37, 0.12, 0.37), 0.62)
+        (LocKey::SocketSeatSpareCarrier, Vec3::new(0.37, 0.12, 0.37), 0.62)
     } else if name.contains("Bumper") {
-        ("Bumper Mount", Vec3::new(0.95, 0.06, 0.12), 0.75)
+        (LocKey::SocketSeatBumper, Vec3::new(0.95, 0.06, 0.12), 0.75)
     } else if name.contains("FrontGrille") {
-        ("Grille Frame", Vec3::new(0.38, 0.26, 0.06), 0.55)
+        (LocKey::SocketSeatGrille, Vec3::new(0.38, 0.26, 0.06), 0.55)
     } else if name.contains("Wiper") {
-        ("Wiper Shaft", Vec3::new(0.18, 0.16, 0.05), 0.42)
+        (LocKey::SocketSeatWiper, Vec3::new(0.18, 0.16, 0.05), 0.42)
     } else if name.contains("Headlight") {
-        ("Headlight Bucket", Vec3::new(0.14, 0.14, 0.10), 0.40)
+        (LocKey::SocketSeatHeadlight, Vec3::new(0.14, 0.14, 0.10), 0.40)
     } else if name.contains("TurnSignal") || name.contains("Taillight") {
-        ("Light Socket", Vec3::new(0.08, 0.08, 0.06), 0.36)
+        (LocKey::SocketSeatLight, Vec3::new(0.08, 0.08, 0.06), 0.36)
     } else if name.contains("Mirror") {
-        ("Mirror Bracket", Vec3::new(0.14, 0.16, 0.10), 0.42)
+        (LocKey::SocketSeatMirror, Vec3::new(0.14, 0.16, 0.10), 0.42)
     } else if name.contains("Door_Glass") {
-        ("Window Seal", Vec3::new(0.03, 0.19, 0.17), 0.45)
+        (LocKey::SocketSeatWindowSeal, Vec3::new(0.03, 0.19, 0.17), 0.45)
     } else if name.contains("FoldingTable") {
-        ("Table Hinge", Vec3::new(0.28, 0.03, 0.14), 0.55)
+        (LocKey::SocketSeatTableHinge, Vec3::new(0.28, 0.03, 0.14), 0.55)
     } else if name.contains("CabinLamp") {
-        ("Lamp Base", Vec3::new(0.075, 0.04, 0.075), 0.35)
+        (LocKey::SocketSeatLampBase, Vec3::new(0.075, 0.04, 0.075), 0.35)
     } else if name.contains("Door_FL") || name.contains("Door_FR") {
-        ("Cab Door Hinges", Vec3::new(0.08, 0.65, 0.48), 0.75)
+        (LocKey::SocketSeatCabDoorHinges, Vec3::new(0.08, 0.65, 0.48), 0.75)
     } else if name.contains("CargoDoor") {
-        ("Door Hinges", Vec3::new(0.08, 0.68, 0.47), 0.75)
+        (LocKey::SocketSeatDoorHinges, Vec3::new(0.08, 0.68, 0.47), 0.75)
     } else if name.contains("RearDoor") {
-        ("Door Hinges", Vec3::new(0.36, 0.55, 0.08), 0.75)
+        (LocKey::SocketSeatDoorHinges, Vec3::new(0.36, 0.55, 0.08), 0.75)
     } else if name.contains("Body_Windshield") {
-        ("Windscreen Seal", Vec3::new(0.80, 0.22, 0.12), 0.65)
+        (LocKey::SocketSeatWindscreenSeal, Vec3::new(0.80, 0.22, 0.12), 0.65)
     } else if name.contains("Body_SideGlass_") {
-        ("Window Seal", Vec3::new(0.03, 0.21, 0.40), 0.50)
+        (LocKey::SocketSeatWindowSeal, Vec3::new(0.03, 0.21, 0.40), 0.50)
     } else if name.contains("Body_Plate_") {
-        ("Number Plate Bracket", Vec3::new(0.26, 0.056, 0.02), 0.45)
+        (LocKey::SocketSeatPlateBracket, Vec3::new(0.26, 0.056, 0.02), 0.45)
     } else if name.contains("EngineDoghouse") {
-        ("Engine Cover Bay", Vec3::new(0.36, 0.34, 0.44), 0.68)
+        (LocKey::SocketSeatEngineCover, Vec3::new(0.36, 0.34, 0.44), 0.68)
     } else if name.contains("Axle_") {
-        ("Live Axle Mount", Vec3::new(0.84, 0.22, 0.22), 0.78)
+        (LocKey::SocketSeatAxle, Vec3::new(0.84, 0.22, 0.22), 0.78)
     } else if name.contains("Wheel_Rim_") {
-        ("Wheel Hub (5x139.7)", Vec3::new(0.14, 0.36, 0.36), 0.62)
+        (LocKey::SocketSeatHub, Vec3::new(0.14, 0.36, 0.36), 0.62)
     } else if name.contains("Wheel_Tire_") {
-        ("Tire Bead (225/75 R16)", Vec3::new(0.14, 0.37, 0.37), 0.62)
+        (LocKey::SocketSeatTyreBead, Vec3::new(0.14, 0.37, 0.37), 0.62)
     } else if name.contains("AirFilter_Element") {
-        ("Air Cleaner Housing", Vec3::new(0.16, 0.08, 0.16), 0.35)
+        (LocKey::SocketSeatAirCleaner, Vec3::new(0.16, 0.08, 0.16), 0.35)
     } else if name.contains("AirFilter_Lid") {
-        ("Air Filter Rim", Vec3::new(0.18, 0.05, 0.18), 0.35)
+        (LocKey::SocketSeatAirFilterRim, Vec3::new(0.18, 0.05, 0.18), 0.35)
     } else if name.contains("AirFilter_Wingnut") {
-        ("Air Filter Stud", Vec3::new(0.04, 0.04, 0.04), 0.28)
+        (LocKey::SocketSeatAirFilterStud, Vec3::new(0.04, 0.04, 0.04), 0.28)
     } else if name.contains("SparkPlug") {
-        ("Spark Plug Thread", Vec3::new(0.035, 0.075, 0.035), 0.26)
+        (LocKey::SocketSeatPlugThread, Vec3::new(0.035, 0.075, 0.035), 0.26)
     } else if name.contains("DistributorCap") || name.contains("DistributorRotor") {
-        ("Distributor Housing", Vec3::new(0.075, 0.085, 0.075), 0.30)
+        (LocKey::SocketSeatDistributor, Vec3::new(0.075, 0.085, 0.075), 0.30)
     } else if name.contains("OilFilter") || name.contains("FuelFilter") {
-        ("Filter Mount", Vec3::new(0.065, 0.085, 0.065), 0.30)
+        (LocKey::SocketSeatFilter, Vec3::new(0.065, 0.085, 0.065), 0.30)
     } else if name.contains("V_Belt") {
-        ("Pulley Belt Path", Vec3::new(0.18, 0.22, 0.04), 0.42)
+        (LocKey::SocketSeatBeltPath, Vec3::new(0.18, 0.22, 0.04), 0.42)
     } else if name.contains("Battery") {
-        ("Battery Tray", Vec3::new(0.14, 0.12, 0.18), 0.45)
+        (LocKey::SocketSeatBatteryTray, Vec3::new(0.14, 0.12, 0.18), 0.45)
     } else if name.contains("RadiatorShroud") {
-        ("Shroud Mount", Vec3::new(0.42, 0.22, 0.26), 0.50)
+        (LocKey::SocketSeatShroud, Vec3::new(0.42, 0.22, 0.26), 0.50)
     } else if name.contains("Radiator") && !name.contains("Hose") {
-        ("Core Support", Vec3::new(0.32, 0.30, 0.09), 0.55)
+        (LocKey::SocketSeatCoreSupport, Vec3::new(0.32, 0.30, 0.09), 0.55)
     } else if name.contains("Carburetor") {
-        ("Intake Flange", Vec3::new(0.12, 0.12, 0.12), 0.38)
+        (LocKey::SocketSeatIntakeFlange, Vec3::new(0.12, 0.12, 0.12), 0.38)
     } else if name.contains("Gearbox_TopCover") {
-        ("Gearbox Top Deck", Vec3::new(0.14, 0.05, 0.22), 0.40)
+        (LocKey::SocketSeatGearboxTop, Vec3::new(0.14, 0.05, 0.22), 0.40)
     } else if name.contains("Gear_") || name.contains("Synchro_") || name.contains("Bearing_") {
-        ("Gearbox Internal", Vec3::new(0.07, 0.07, 0.045), 0.30)
+        (LocKey::SocketSeatGearboxInside, Vec3::new(0.07, 0.07, 0.045), 0.30)
     } else if name.contains("Shaft") {
-        ("Gearbox Shaft Bore", Vec3::new(0.045, 0.045, 0.22), 0.38)
+        (LocKey::SocketSeatShaftBore, Vec3::new(0.045, 0.045, 0.22), 0.38)
     } else {
-        ("Mounting Socket", Vec3::new(0.12, 0.12, 0.12), 0.42)
+        (LocKey::SocketSeatMounting, Vec3::new(0.12, 0.12, 0.12), 0.42)
     }
 }
 
@@ -650,14 +651,14 @@ fn evaluate_jack_point(
     world_pt: Vec3,
     veh_tf: &Transform,
     jack_kind: super::inventory::JackKind,
-) -> (bool, Option<WheelCorner>, Option<bool>, &'static str, &'static str) {
+) -> (bool, Option<WheelCorner>, Option<bool>, LocKey, LocKey) {
     let local = veh_tf.compute_affine().inverse().transform_point3(world_pt);
     let ax = local.x.abs();
     let az = local.z.abs();
 
     // Outside the van entirely.
     if ax > 1.30 || az > 2.35 {
-        return (false, None, None, "Outside Van", "Move Jack underneath a Bukhanka axle or frame rail.");
+        return (false, None, None, LocKey::SocketZoneOutside, LocKey::SocketJackGoUnder);
     }
 
     // Trolley floor jack can lift an ENTIRE front or rear solid axle pair from the center differential!
@@ -670,19 +671,19 @@ fn evaluate_jack_point(
             true,
             None,
             Some(is_front),
-            if is_front { "Front Axle Diff (Both Wheels)" } else { "Rear Axle Diff (Both Wheels)" },
-            "Valid Trolley lift point — raises BOTH wheels! Click/E to place",
+            if is_front { LocKey::SocketZoneFrontDiff } else { LocKey::SocketZoneRearDiff },
+            LocKey::SocketJackTrolleyOk,
         );
     }
 
     // Centerline: Oil pan, bellhousing, gearbox, driveshafts, exhaust — NEVER jack here!
     if ax < 0.32 && az < 1.70 {
-        return (false, None, None, "Weak Center", "CANNOT jack under oil pan, gearbox, or driveshaft!");
+        return (false, None, None, LocKey::SocketZoneCentre, LocKey::SocketJackNotCentre);
     }
 
     // Side fuel tanks hanging along the mid-body frame flanks (`|z| < 0.72`).
     if (0.50..=1.02).contains(&ax) && az < 0.72 {
-        return (false, None, None, "Fuel Tank!", "CANNOT jack on side fuel tank!");
+        return (false, None, None, LocKey::SocketZoneFuelTank, LocKey::SocketJackNotTank);
     }
 
     // NOTE: in Bevy GLB coords, FL is -X (-0.721), FR is +X (+0.721)!
@@ -697,20 +698,20 @@ fn evaluate_jack_point(
     // Valid Zone 1: Solid Axle Tube / Leaf-Spring Pad right beside each wheel hub!
     if (0.36..=0.95).contains(&ax) && (0.80..=1.55).contains(&az) {
         let lbl = match corner {
-            WheelCorner::FrontLeft => "Front-Left Axle Pad",
-            WheelCorner::FrontRight => "Front-Right Axle Pad",
-            WheelCorner::RearLeft => "Rear-Left Axle Pad",
-            WheelCorner::RearRight => "Rear-Right Axle Pad",
+            WheelCorner::FrontLeft => LocKey::SocketZonePadFrontLeft,
+            WheelCorner::FrontRight => LocKey::SocketZonePadFrontRight,
+            WheelCorner::RearLeft => LocKey::SocketZonePadRearLeft,
+            WheelCorner::RearRight => LocKey::SocketZonePadRearRight,
         };
-        return (true, Some(corner), None, lbl, "Valid axle lift point — Click / E to place Jack");
+        return (true, Some(corner), None, lbl, LocKey::SocketJackAxleOk);
     }
 
     // Valid Zone 2: Reinforced Ladder Frame Side Rails!
     if (0.32..=0.58).contains(&ax) && (0.72..=1.82).contains(&az) {
-        return (true, Some(corner), None, "Frame Rail Lift Point", "Valid frame rail — Click / E to place Jack");
+        return (true, Some(corner), None, LocKey::SocketZoneFrameRail, LocKey::SocketJackRailOk);
     }
 
-    (false, None, None, "Body Skirt / Soft", "Move Jack inward onto axle spring pad or frame rail.")
+    (false, None, None, LocKey::SocketZoneSkirt, LocKey::SocketJackGoInward)
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -792,12 +793,8 @@ fn update_jack_placement_preview(
     preview.world_rot = super::jacks::standing(hit.normal, yaw);
     preview.corner = corner;
     preview.lift_axle_pair = pair;
-    preview.zone_label = if slope_ok { zlabel } else { "Steep Slope" };
-    preview.reason = if slope_ok {
-        zreason.to_owned()
-    } else {
-        "Ground too steep for hydraulic jack!".to_owned()
-    };
+    preview.zone = if slope_ok { zlabel } else { LocKey::SocketZoneSlope };
+    preview.reason = if slope_ok { zreason } else { LocKey::SocketJackTooSteep }.into();
 
     let want_mat = if valid { &assets.mat_green } else { &assets.mat_red };
     if src.entity != Some(held_ent) {
@@ -1082,7 +1079,7 @@ fn update_socket_ghost_visuals(
                 tint_ghost_children(ge, &assets.mat_amber, &gcq.children_q, &mut gcq.ghost_mats);
                 *gvis = Visibility::Visible;
                 if is_aimed || dist < snap_r + 0.9 {
-                    hint.label = Some(format!("Socket: {cat}"));
+                    hint.label = Some(LocKey::SocketBlocked.with(cat));
                     hint.sub = Some(msg.clone());
                     hint.color_kind = SocketColorKind::Amber;
                 }
@@ -1095,16 +1092,16 @@ fn update_socket_ghost_visuals(
                 tint_ghost_children(ge, m, &gcq.children_q, &mut gcq.ghost_mats);
                 *gvis = if dist < 8.0 { Visibility::Visible } else { Visibility::Hidden };
                 if is_aimed {
-                    hint.label = Some(format!("Snap In: {cat}"));
-                    hint.sub = Some("Click / E: Install part into glowing socket".to_owned());
+                    hint.label = Some(LocKey::SocketSnapIn.with(cat));
+                    hint.sub = Some(LocKey::SocketInstall.into());
                     hint.color_kind = SocketColorKind::Green;
                 }
             }
         } else if holding_any_part && is_aimed {
             tint_ghost_children(ge, &assets.mat_red, &gcq.children_q, &mut gcq.ghost_mats);
             *gvis = Visibility::Visible;
-            hint.label = Some(format!("Wrong Socket ({cat})"));
-            hint.sub = Some(format!("Needs {}", super::player::short_label(&asm.part_name)));
+            hint.label = Some(LocKey::SocketWrong.with(cat));
+            hint.sub = Some(LocKey::SocketNeeds.with(Arg::name(asm.part_name.as_str())));
             hint.color_kind = SocketColorKind::Red;
         } else {
             // Hands empty or holding something unrelated: NO socket highlights at all.

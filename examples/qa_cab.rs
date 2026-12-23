@@ -161,6 +161,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             script: script(), step: 0, since: 0.0, out, view: None, held: None, idle: false, drive: false,
             needles: None, choke: None, coolant: None, most_particles: 0, most_lights: 0,

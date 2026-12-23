@@ -12,8 +12,10 @@ use super::engine_sim::EngineSimState;
 use super::environment::{GarageLightsState, MudPatchZones};
 use super::flexible_wiring::FlexibleWiringState;
 use super::fluids::VehicleFluids;
-use super::inventory::{HandsState, InteractKind, InteractionTarget, PhysicalItem, StorageContainer};
+use super::i18n::{Loc, LocKey};
+use super::inventory::{HandsState, InteractKind, InteractionTarget, PhysicalItem, StorageContainer, ToolReq, item_name};
 use super::player::{FirstPersonPlayer, LookCaptureState};
+use super::state::PlayState;
 use super::tire_physics::VehicleTiresState;
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
@@ -220,6 +222,7 @@ fn spawn_action_btn(
                   mut atmos: ResMut<AtmosControlState>,
                   mut lights: ResMut<GarageLightsState>,
                   mut sim: ResMut<EngineSimState>,
+                  play: Option<ResMut<NextState<PlayState>>>,
                   mut van_q: Query<
                       (
                           &mut avian3d::prelude::Position,
@@ -234,6 +237,9 @@ fn spawn_action_btn(
                     MenuAction::Resume => {
                         capture.menu_open = false;
                         capture.captured = true;
+                        if let Some(mut play) = play {
+                            play.set(PlayState::Running);
+                        }
                     }
                     MenuAction::Weather(preset) => apply_weather_preset(&mut atmos, preset),
                     MenuAction::TimePreset(h) => {
@@ -1344,6 +1350,7 @@ fn update_compass_strip(
     player_q: Query<(&FirstPersonPlayer, &GlobalTransform)>,
     sim: Res<EngineSimState>,
     orders: Res<super::orders::OrdersState>,
+    loc: Res<Loc>,
     mut head_q: Query<&mut Text, (With<CompassHeadingText>, Without<CompassWaypointsText>)>,
     mut wp_q: Query<&mut Text, (With<CompassWaypointsText>, Without<CompassHeadingText>)>,
 ) {
@@ -1369,7 +1376,7 @@ fn update_compass_strip(
         let d_hill = Vec2::new(pp.x, pp.z - 44.0).length();
         **w = format!(
             "{}  ·  {} ₴  ·  пагорб {:.0} м",
-            super::orders::order_status_line(&orders, sim.veh_pos),
+            loc.format(&super::orders::order_status_line(&orders, sim.veh_pos)),
             orders.money_uah,
             d_hill
         );
@@ -1380,6 +1387,7 @@ fn update_compass_strip(
 fn update_crosshair_prompt(
     target: Res<InteractionTarget>,
     hands: Res<HandsState>,
+    loc: Res<Loc>,
     mut panel_q: Query<&mut Visibility, (With<PromptPanel>, Without<PromptToolBadge>, Without<PromptBarTrack>, Without<ToastPanel>)>,
     mut tool_badge_q: Query<&mut Visibility, (With<PromptToolBadge>, Without<PromptPanel>, Without<PromptBarTrack>, Without<ToastPanel>)>,
     mut bar_track_q: Query<&mut Visibility, (With<PromptBarTrack>, Without<PromptPanel>, Without<PromptToolBadge>, Without<ToastPanel>)>,
@@ -1401,7 +1409,7 @@ fn update_crosshair_prompt(
             InteractKind::Bolt => COL_AMBER,
             InteractKind::Part | InteractKind::Item | InteractKind::DoorHandle => COL_SAGE,
             InteractKind::JackPlacement | InteractKind::AssemblySocket => {
-                if target.title.starts_with('✕') || target.title.contains("Wrong") {
+                if !target.valid {
                     COL_ALERT
                 } else {
                     Color::srgb(0.20, 0.96, 0.42)
@@ -1414,39 +1422,27 @@ fn update_crosshair_prompt(
     }
     if active {
         if let Ok(mut t) = title_q.single_mut() {
-            **t = target.title.clone();
+            **t = loc.format(&target.title);
         }
         if let Ok(mut s) = sub_q.single_mut() {
-            **s = target.subtitle.clone();
+            let lines: Vec<String> = target.info.iter().chain(&target.actions).map(|line| loc.format(line)).collect();
+            **s = lines.join("\n");
         }
-        let badge = if target.kind == InteractKind::JackPlacement {
-            Some(if target.title.starts_with('✓') { "VALID JACK" } else { "NO JACK" })
-        } else if target.kind == InteractKind::AssemblySocket {
-            Some("SOCKET")
-        } else if target.kind == InteractKind::DoorHandle {
-            Some("HANDLE")
-        } else if target.title.contains("Lug Wrench") || target.subtitle.contains("Lug Wrench") {
-            Some("LUG WRENCH")
-        } else if target.title.contains("Screwdriver") || target.subtitle.contains("Screwdriver") {
-            Some("SCREWDRIVER")
-        } else if target.subtitle.contains("OilFilterWrench") {
-            Some("FILTER WRENCH")
-        } else if target.subtitle.contains("Foot Pump") || target.title.contains("Tire") {
-            Some("FOOT PUMP")
-        } else if target.title.contains("10mm") {
-            Some("10 mm")
-        } else if target.title.contains("13mm") {
-            Some("13 mm")
-        } else if target.title.contains("17mm") {
-            Some("17 mm")
-        } else if target.title.contains("19mm") {
-            Some("19 mm")
-        } else if target.subtitle.contains("Shop Rag") {
-            Some("SHOP RAG")
-        } else if target.kind == InteractKind::Connector {
-            Some("WIRE")
-        } else {
-            None
+        let badge = match (target.kind, target.tool) {
+            (InteractKind::JackPlacement, _) => Some(if target.valid { "VALID JACK" } else { "NO JACK" }.to_owned()),
+            (InteractKind::AssemblySocket, _) => Some("SOCKET".to_owned()),
+            (InteractKind::DoorHandle, _) => Some("HANDLE".to_owned()),
+            (_, Some(tool)) => Some(match tool {
+                ToolReq::Wrench(mm) => format!("{mm} mm"),
+                ToolReq::LugWrench => "LUG WRENCH".to_owned(),
+                ToolReq::Screwdriver => "SCREWDRIVER".to_owned(),
+                ToolReq::OilFilterWrench => "FILTER WRENCH".to_owned(),
+                ToolReq::SparkPlugWrench => "PLUG WRENCH".to_owned(),
+                ToolReq::FootPump => "FOOT PUMP".to_owned(),
+                ToolReq::Rag => "SHOP RAG".to_owned(),
+            }),
+            (InteractKind::Connector, None) => Some("WIRE".to_owned()),
+            _ => None,
         };
         if let Ok(mut bv) = tool_badge_q.single_mut() {
             // `Inherited`, not `Visible`: the badge must go away with its panel.
@@ -1455,16 +1451,11 @@ fn update_crosshair_prompt(
         if let Some(b) = badge
             && let Ok(mut bt) = tool_txt_q.single_mut()
         {
-            **bt = b.to_owned();
+            **bt = b;
         }
 
-        let pct_opt = target
-            .subtitle
-            .split('%')
-            .next()
-            .and_then(|head| head.split_whitespace().last())
-            .and_then(|num| num.parse::<f32>().ok())
-            .filter(|_| target.subtitle.contains('%') && (target.subtitle.contains("Tightness") || target.subtitle.contains("Cond") || target.subtitle.contains("Pressure")));
+        // 2.2 bar is a full tyre.
+        let pct_opt = target.condition.or(target.pressure_bar.map(|bar| bar / 2.2)).map(|full| full * 100.0);
         if let Ok(mut tv) = bar_track_q.single_mut() {
             *tv = if pct_opt.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         }
@@ -1475,14 +1466,14 @@ fn update_crosshair_prompt(
         }
     }
 
-    let show_toast = hands.toast_timer > 0.0 && !hands.toast_msg.is_empty();
+    let shown = hands.toast.as_ref().filter(|_| hands.toast_timer > 0.0);
     if let Ok(mut tp) = toast_panel_q.single_mut() {
-        *tp = if show_toast { Visibility::Visible } else { Visibility::Hidden };
+        *tp = if shown.is_some() { Visibility::Visible } else { Visibility::Hidden };
     }
-    if show_toast
+    if let Some(msg) = shown
         && let Ok(mut toast) = toast_q.single_mut()
     {
-        **toast = hands.toast_msg.clone();
+        **toast = loc.format(msg);
     }
 }
 
@@ -1490,6 +1481,7 @@ fn update_hand_and_backpack_hud(
     hands: Res<HandsState>,
     items_q: Query<&PhysicalItem>,
     conts_q: Query<&StorageContainer>,
+    loc: Res<Loc>,
     mut hand_q: Query<&mut Text, (With<HandBadgeText>, Without<BackpackBarText>)>,
     mut bp_panel_q: Query<&mut Visibility, With<BackpackBarPanel>>,
     mut bp_fill_q: Query<&mut Node, With<BackpackBarFill>>,
@@ -1499,15 +1491,9 @@ fn update_hand_and_backpack_hud(
         if let Some(ent) = hands.main_hand
             && let Ok(item) = items_q.get(ent)
         {
-            let clean = item
-                .label
-                .trim_start_matches("Part_Body_")
-                .trim_start_matches("Part_UMZ417_")
-                .trim_start_matches("Part_Drive_")
-                .trim_start_matches("Part_Elec_")
-                .trim_start_matches("Part_")
-                .replace('_', " ");
-            let left = hands.off_hand.and_then(|e| items_q.get(e).ok()).map(|i| format!("  ·  Left: {}", i.label));
+            let name = |label: &str| loc.format(&LocKey::OldName.with(item_name(label)));
+            let clean = name(&item.label);
+            let left = hands.off_hand.and_then(|e| items_q.get(e).ok()).map(|i| format!("  ·  Left: {}", name(&i.label)));
             let left = left.unwrap_or_default();
             **t = format!("In hand: {clean} ({:.1} kg){left}  ·  Q: Drop  ·  Tab: Menu", item.weight_kg);
         } else {
@@ -1539,6 +1525,7 @@ fn update_drive_cluster(
     drive: Res<super::drivetrain::DrivetrainState>,
     cab: Res<CabControlsState>,
     tires: Res<VehicleTiresState>,
+    loc: Res<Loc>,
     mut panel_q: Query<&mut Visibility, With<DriveClusterPanel>>,
     mut gear_q: Query<&mut Text, (With<DriveGearBigText>, Without<DriveStatsText>, Without<DriveAlertsText>)>,
     mut stats_q: Query<&mut Text, (With<DriveStatsText>, Without<DriveGearBigText>, Without<DriveAlertsText>)>,
@@ -1562,8 +1549,8 @@ fn update_drive_cluster(
         **st = format!(
             "{:.0} km/h  ·  {}  ·  {}  ·  повітря {:.0}°C  ·  салон {:.0}°C",
             sim.veh_speed.abs() * 3.6,
-            sim.drive_mode.label(),
-            sim.surface.label_uk(),
+            loc.text(sim.drive_mode.key()),
+            loc.text(sim.surface.key()),
             sim.ambient_temp_c,
             sim.cabin_temp_c
         );
@@ -1574,14 +1561,12 @@ fn update_drive_cluster(
     if let Ok(mut al) = alerts_q.single_mut() {
         // Most common "the van will not move" causes first: dead engine, handbrake, neutral.
         if !sim.running {
-            **al = if sim.missing_reason.is_empty() {
-                if sim.starter_cranking {
-                    "CRANKING — hold [X] until it catches…".to_owned()
-                } else {
-                    "[I] Ignition ON, then hold [X] to crank the starter".to_owned()
-                }
+            **al = if let Some(reason) = &sim.missing_reason {
+                loc.format(reason)
+            } else if sim.starter_cranking {
+                "CRANKING — hold [X] until it catches…".to_owned()
             } else {
-                sim.missing_reason.clone()
+                "[I] Ignition ON, then hold [X] to crank the starter".to_owned()
             };
             return;
         }
@@ -1628,9 +1613,7 @@ fn update_drive_cluster(
         if tires.any_punctured() { tags.push("FLAT TIRE!"); }
         if sim.overheating { tags.push("OVERHEAT!"); }
         if sim.oil_knocking { tags.push("LOW OIL!"); }
-        if !sim.running && !sim.missing_reason.is_empty() {
-            **al = sim.missing_reason.clone();
-        } else if !tags.is_empty() {
+        if !tags.is_empty() {
             **al = format!("{}  ·  [I] Ign [X] Start [Q/E] Gear [F] Exit", tags.join(" | "));
         } else {
             **al = "[I] Ign  [X] Start  [Q/E] Gear  [T] 4WD  [V] Tank  [F] Exit".to_owned();
@@ -1642,6 +1625,7 @@ fn update_nav_menu_visibility(
     capture: Res<LookCaptureState>,
     active_tab: Res<MenuTab>,
     atmos: Res<AtmosControlState>,
+    loc: Res<Loc>,
     mut menu_q: Query<&mut Visibility, (With<NavMenuOverlay>, Without<TabPanel>)>,
     mut tabs_q: Query<(&TabPanel, &mut Visibility), Without<NavMenuOverlay>>,
     mut tab_btns: Query<(&TabHeaderBtn, &mut BorderColor, &mut BackgroundColor)>,
@@ -1677,7 +1661,7 @@ fn update_nav_menu_visibility(
         let m = (atmos.hour.fract() * 60.0).floor() as u32;
         **t = format!(
             "Weather: {}  |  {:02}:{:02}  |  Wet {:.0}%  |  SSAO {}  |  Fog {}  |  Shd {}  |  FOV {:.0}°",
-            atmos.preset.label(),
+            loc.text(atmos.preset.key()),
             h,
             m,
             atmos.wetness * 100.0,
@@ -1699,6 +1683,7 @@ fn update_diagnostics_tab(
     wiring: Res<FlexibleWiringState>,
     mass: Res<super::vehicle_mass::VehicleMassReadout>,
     registry: Res<BukhankaRegistry>,
+    loc: Res<Loc>,
     mut eng_q: Query<&mut Text, (With<DiagEngineSummaryText>, Without<DiagAlertsText>, Without<DiagTireCardText>, Without<DiagFluidText>)>,
     mut al_q: Query<(&mut Text, &mut TextColor), (With<DiagAlertsText>, Without<DiagEngineSummaryText>, Without<DiagTireCardText>, Without<DiagFluidText>)>,
     mut tire_q: Query<(&DiagTireCardText, &mut Text, &mut TextColor), (Without<DiagEngineSummaryText>, Without<DiagAlertsText>, Without<DiagFluidText>)>,
@@ -1776,7 +1761,7 @@ fn update_diagnostics_tab(
     }
     if let Ok((mut at, mut ac)) = al_q.single_mut() {
         let mut faults = Vec::new();
-        if !sim.missing_reason.is_empty() { faults.push(sim.missing_reason.clone()); }
+        if let Some(reason) = &sim.missing_reason { faults.push(loc.format(reason)); }
         if tires.any_punctured() { faults.push("Punctured / Flat tire detected!".to_owned()); }
         if wiring.disconnected_count > 0 { faults.push(format!("{} wiring cable(s) unplugged!", wiring.disconnected_count)); }
         for (rate, what) in [

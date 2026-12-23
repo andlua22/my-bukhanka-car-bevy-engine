@@ -146,8 +146,8 @@ fn crank(app: &mut App, limit: f32) -> Option<f32> {
 #[test]
 fn at_minus_six_it_starts_only_on_the_choke_and_takes_a_while() {
     let mut app = cab(-6.0, -6.0, 0.0, "");
-    assert_eq!(crank(&mut app, 10.0), None, "{}", sim(&app).missing_reason);
-    assert!(sim(&app).missing_reason.is_empty(), "{}", sim(&app).missing_reason);
+    assert_eq!(crank(&mut app, 10.0), None, "{:?}", sim(&app).missing_reason);
+    assert!(sim(&app).missing_reason.is_none(), "{:?}", sim(&app).missing_reason);
     let mut app = cab(-6.0, -6.0, 1.0, "");
     let t = crank(&mut app, 10.0).expect("the choke did not help");
     assert!((1.0..3.0).contains(&t), "{t}");
@@ -247,7 +247,7 @@ fn the_key_springs_back_when_the_engine_catches() {
     for _ in 0..90 {
         app.update();
     }
-    assert!(sim(&app).running, "{}", sim(&app).missing_reason);
+    assert!(sim(&app).running, "{:?}", sim(&app).missing_reason);
     assert!(!sim(&app).starter_cranking);
     assert_eq!(key_stands(&app), IgnitionPos::Acc);
 }

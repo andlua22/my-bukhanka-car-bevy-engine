@@ -4,6 +4,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::engine_sim::EngineSimState;
+use super::i18n::LocKey;
 use super::inventory::{HandsState, WorkshopKind};
 use super::player::PlayerCamera;
 
@@ -126,7 +127,7 @@ pub fn drag_heavy(
     hands.drag_limit = hands.drag_limit.min(far + 0.5).max(LET_GO_M);
     if engine.driving_mode || far > hands.drag_limit {
         let_go_of_drag(&mut commands, &mut hands);
-        hands.notify("It slipped out of your hands.");
+        hands.notify(LocKey::EngSlippedFromHands);
         return;
     }
     let ahead = cam.forward().xz().normalize_or_zero();

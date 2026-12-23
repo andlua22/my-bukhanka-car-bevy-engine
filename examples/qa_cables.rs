@@ -3,6 +3,8 @@
 //!
 //! `cargo run --example qa_cables -- OUT_DIR`
 
+use std::sync::LazyLock;
+
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
@@ -20,6 +22,15 @@ use my_golf_4_car::bukhanka::flexible_wiring::{
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::inventory::InteractionTarget;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
+
+/// The log is in English whatever the screen says.
+static EN: LazyLock<Loc> = LazyLock::new(|| Loc::new(Lang::En));
+
+/// What the hover card says under its title.
+fn lines(target: &InteractionTarget) -> String {
+    target.info.iter().chain(&target.actions).map(|line| EN.format(line)).collect::<Vec<_>>().join(" | ")
+}
 
 /// Places the eye is tried from, in the van's frame: over the engine from the cab.
 const EYES: [Vec3; 6] = [
@@ -89,6 +100,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
+        .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
             script: script(), step: 0, since: 0.0, out, view: None, found: Vec::new(), trying: 0,
             click: false, engine: false,
@@ -200,7 +212,7 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
                 return;
             } else {
                 let got = game.target.entity.and_then(|e| game.conns.get(e).ok()).map_or_else(
-                    || game.target.title.clone(),
+                    || EN.format(&game.target.title),
                     |c| c.name.clone(),
                 );
                 println!("QA reach {name}: NO from any of {} places (last saw '{got}')", EYES.len());
@@ -242,8 +254,8 @@ fn probe(mut probe: ResMut<Probe>, mut game: Game, time: Res<Time>, mut commands
         Step::Click => probe.click = true,
         Step::Say(what) => println!(
             "QA {what}: target '{}' ({}), holding {}, loose {}, misfires {}, rpm {:.0}, sparks {}",
-            game.target.title,
-            game.target.subtitle,
+            EN.format(&game.target.title),
+            lines(&game.target),
             game.held.held.map_or_else(|| "nothing".to_owned(), |h| cable_label(h.cable)),
             game.harness.loose_count(),
             game.sim.misfire_count,

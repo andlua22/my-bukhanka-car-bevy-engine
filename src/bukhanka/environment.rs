@@ -13,6 +13,7 @@ use bevy::world_serialization::WorldInstanceReady;
 use bevy_atmos::AtmosSun;
 use bevy_atmos::wet::{Wet, WetMaterial};
 
+use super::i18n::LocKey;
 use super::surface::SurfaceState;
 
 /// `Garage_PartsShelf` boards and their posts on the right wall. `shelf_items` lays the spares on them.
@@ -86,7 +87,7 @@ pub fn lamp_hook_collider() -> Collider {
 /// Predefined hooks where `Tool_WorkLamp` can be physically hung.
 #[derive(Component, Clone, Copy)]
 pub struct WorkLampHook {
-    pub label: &'static str,
+    pub label: LocKey,
     pub occupied: Option<Entity>,
 }
 
@@ -1319,13 +1320,13 @@ fn setup_garage_and_yard(
             Transform::from_xyz(0.0, -0.40, 0.0).with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
         )],
     ));
-    for (label, pos) in [
-        ("Pit Hook (Underbody)", Vec3::new(-0.46, -0.52, -0.15)),
-        ("Workbench Lamp Hook", Vec3::new(-1.55, 1.85, -4.52)),
-        ("Front Bay Lamp Hook", Vec3::new(1.35, 1.95, 1.25)),
+    for (node, label, pos) in [
+        ("Pit Hook (Underbody)", LocKey::PartHookPit, Vec3::new(-0.46, -0.52, -0.15)),
+        ("Workbench Lamp Hook", LocKey::PartHookWorkbench, Vec3::new(-1.55, 1.85, -4.52)),
+        ("Front Bay Lamp Hook", LocKey::PartHookFrontBay, Vec3::new(1.35, 1.95, 1.25)),
     ] {
         commands.spawn((
-            Name::new(label),
+            Name::new(node),
             WorkLampHook {
                 label,
                 occupied: None,

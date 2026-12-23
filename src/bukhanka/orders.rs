@@ -7,7 +7,9 @@
 use bevy::prelude::*;
 
 use super::engine_sim::EngineSimState;
+use super::i18n::{LocKey, Msg};
 use super::inventory::HandsState;
+use super::state::InWorld;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderKind {
@@ -17,19 +19,20 @@ pub enum OrderKind {
 }
 
 impl OrderKind {
-    pub fn label_uk(self) -> &'static str {
+    /// What is carried.
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Firewood => "дрова",
-            Self::SpareParts => "запчастини",
-            Self::Milk => "молоко",
+            Self::Firewood => LocKey::OrderFirewood,
+            Self::SpareParts => LocKey::OrderSpareParts,
+            Self::Milk => LocKey::OrderMilk,
         }
     }
 
-    pub fn destination_uk(self) -> &'static str {
+    pub fn destination_key(self) -> LocKey {
         match self {
-            Self::Firewood => "пилорама",
-            Self::SpareParts => "автомагазин",
-            Self::Milk => "ферма",
+            Self::Firewood => LocKey::OrderSawmill,
+            Self::SpareParts => LocKey::OrderPartsShop,
+            Self::Milk => LocKey::OrderFarm,
         }
     }
 }
@@ -109,7 +112,7 @@ pub struct OrdersPlugin;
 impl Plugin for OrdersPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<OrdersState>()
-            .add_systems(Update, (issue_orders, track_active_order).chain());
+            .add_systems(Update, (issue_orders, track_active_order).chain().in_set(InWorld));
     }
 }
 
@@ -154,12 +157,12 @@ fn issue_orders(time: Res<Time>, mut orders: ResMut<OrdersState>, mut hands: Res
         return;
     }
     let order = make_order(orders.completed + orders.failed);
-    hands.notify(format!(
-        "Нове замовлення: {} → {} · +{} ₴",
-        order.kind.label_uk(),
-        order.kind.destination_uk(),
-        order.reward_uah
-    ));
+    hands.notify(
+        LocKey::OrderNew
+            .with(order.kind.key())
+            .with(order.kind.destination_key())
+            .with(order.reward_uah),
+    );
     orders.active = Some(order);
 }
 
@@ -178,10 +181,7 @@ fn track_active_order(
         orders.active = None;
         orders.failed += 1;
         orders.next_job_in = 6.0;
-        hands.notify(format!(
-            "Замовлення провалено: не встигли до {}",
-            order.kind.destination_uk()
-        ));
+        hands.notify(LocKey::OrderFailed.with(order.kind.destination_key()));
         hands.push_sfx(super::inventory::MechanicSfx::ErrorBuzz);
         return;
     }
@@ -193,13 +193,13 @@ fn track_active_order(
         orders.completed += 1;
         orders.active = None;
         orders.next_job_in = 8.0;
-        hands.notify(format!(
-            "Доставлено {} на {}! +{} ₴ (гаманець {} ₴)",
-            order.kind.label_uk(),
-            order.kind.destination_uk(),
-            order.reward_uah,
-            orders.money_uah
-        ));
+        hands.notify(
+            LocKey::OrderDelivered
+                .with(order.kind.key())
+                .with(order.kind.destination_key())
+                .with(order.reward_uah)
+                .with(orders.money_uah),
+        );
         hands.push_sfx(super::inventory::MechanicSfx::MetalDrop);
         return;
     }
@@ -208,20 +208,18 @@ fn track_active_order(
 }
 
 /// One line of HUD text describing the current job (used by the compass strip).
-pub fn order_status_line(orders: &OrdersState, veh_pos: Vec3) -> String {
+pub fn order_status_line(orders: &OrdersState, veh_pos: Vec3) -> Msg {
     match &orders.active {
         Some(order) => {
             let dist = order.distance_to(veh_pos);
-            format!(
-                "{} -> {} {:.0} м · +{} ₴ · {:02}:{:02}",
-                order.kind.label_uk(),
-                order.kind.destination_uk(),
-                dist,
-                order.reward_uah,
-                (order.time_left_s / 60.0) as i32,
-                (order.time_left_s % 60.0) as i32
-            )
+            let clock = format!("{:02}:{:02}", (order.time_left_s / 60.0) as i32, (order.time_left_s % 60.0) as i32);
+            LocKey::OrderStatus
+                .with(order.kind.key())
+                .with(order.kind.destination_key())
+                .with(format!("{dist:.0}"))
+                .with(order.reward_uah)
+                .with(clock)
         }
-        None => format!("Нове замовлення через {:.0} с", orders.next_job_in.max(0.0)),
+        None => LocKey::OrderNextIn.with(format!("{:.0}", orders.next_job_in.max(0.0))),
     }
 }

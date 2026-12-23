@@ -11,6 +11,7 @@ use super::body_layout;
 use super::cargo::spawn_cargo_bay;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
 use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, meant_by_a_bare_hand, PartCondition};
+use super::i18n::LocKey;
 use super::part_spec::part_mass_kg;
 
 /// All 7 modular UAZ-452 + Workshop glTF assets exported from Blender (`assets/models/`).
@@ -64,17 +65,17 @@ pub enum VehicleModule {
 }
 
 impl VehicleModule {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Fasteners => "Fasteners Library",
-            Self::FrameSuspension => "Frame & Suspension",
-            Self::EngineUmz417 => "UMZ-4178 Engine",
-            Self::TransmissionDrivetrain => "Gearbox & Drivetrain",
-            Self::BodyBukhanka => "Bukhanka Body & Cab",
-            Self::WiringElectrical => "Wiring & Electrical",
-            Self::ToolsWorkshop => "Workshop Tools & Gear",
-            Self::JackBottle5T => "5T Heavy Bottle Jack",
-            Self::JackFloorTrolley => "Rolling Floor Trolley Jack",
+            Self::Fasteners => LocKey::PartModuleFasteners,
+            Self::FrameSuspension => LocKey::PartModuleFrame,
+            Self::EngineUmz417 => LocKey::PartModuleEngine,
+            Self::TransmissionDrivetrain => LocKey::PartModuleDrivetrain,
+            Self::BodyBukhanka => LocKey::PartModuleBody,
+            Self::WiringElectrical => LocKey::PartModuleWiring,
+            Self::ToolsWorkshop => LocKey::PartModuleTools,
+            Self::JackBottle5T => LocKey::PartModuleBottleJack,
+            Self::JackFloorTrolley => LocKey::PartModuleTrolleyJack,
         }
     }
 }
@@ -131,14 +132,14 @@ impl BoltSocket {
 #[derive(Component, Debug, Clone)]
 pub struct WiringConnector {
     pub name: String,
-    pub circuit: &'static str,
+    pub circuit: LocKey,
 }
 
 /// Wire harness bundle parsed from `Harness_*`.
 #[derive(Component, Debug, Clone)]
 pub struct WireHarness {
     pub name: String,
-    pub circuit: &'static str,
+    pub circuit: LocKey,
 }
 
 /// Marker on hidden convex physics proxy entities parsed from `Col_*`.
@@ -178,6 +179,17 @@ pub enum WheelCorner {
     FrontRight,
     RearLeft,
     RearRight,
+}
+
+impl WheelCorner {
+    pub fn key(self) -> LocKey {
+        match self {
+            Self::FrontLeft => LocKey::PartWheelFrontLeft,
+            Self::FrontRight => LocKey::PartWheelFrontRight,
+            Self::RearLeft => LocKey::PartWheelRearLeft,
+            Self::RearRight => LocKey::PartWheelRearRight,
+        }
+    }
 }
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -1188,19 +1200,19 @@ fn parse_wrench_mm(socket_name: &str) -> u8 {
     }
 }
 
-fn classify_circuit(name: &str) -> &'static str {
+fn classify_circuit(name: &str) -> LocKey {
     if name.contains("HV") || name.contains("Spark") || name.contains("Dist") || name.contains("Coil") {
-        "Ignition HV/LT"
+        LocKey::PartCircuitIgnition
     } else if name.contains("Battery") || name.contains("Starter") {
-        "Starter / 12V Power"
+        LocKey::PartCircuitStarter
     } else if name.contains("Alt") || name.contains("Charging") {
-        "Charging"
+        LocKey::PartCircuitCharging
     } else if name.contains("Headlight") || name.contains("Turn") || name.contains("FrontLights") {
-        "Front Lighting"
+        LocKey::PartCircuitFrontLights
     } else if name.contains("Tail") || name.contains("Fuel") || name.contains("Rear") {
-        "Rear & Fuel"
+        LocKey::PartCircuitRearFuel
     } else {
-        "Chassis Harness"
+        LocKey::PartCircuitChassis
     }
 }
 

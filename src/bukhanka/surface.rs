@@ -9,6 +9,7 @@ use bevy_atmos::weather::Weather;
 
 use super::atmos_weather::{AtmosControlState, WeatherPreset};
 use super::environment::MudPatchZones;
+use super::i18n::LocKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
@@ -93,16 +94,16 @@ impl Surface {
         dry.lerp(soaked, wetness.clamp(0.0, 1.0))
     }
 
-    pub fn label_uk(self) -> &'static str {
+    pub fn key(self) -> LocKey {
         match self {
-            Self::Asphalt => "асфальт",
-            Self::WetAsphalt => "мокрий асфальт",
-            Self::Dirt => "ґрунт",
-            Self::Grass => "трава",
-            Self::Mud => "багно",
-            Self::PackedSnow => "укатаний сніг",
-            Self::DeepSnow => "глибокий сніг",
-            Self::Ice => "лід",
+            Self::Asphalt => LocKey::TyreSurfaceAsphalt,
+            Self::WetAsphalt => LocKey::TyreSurfaceWetAsphalt,
+            Self::Dirt => LocKey::TyreSurfaceDirt,
+            Self::Grass => LocKey::TyreSurfaceGrass,
+            Self::Mud => LocKey::TyreSurfaceMud,
+            Self::PackedSnow => LocKey::TyreSurfacePackedSnow,
+            Self::DeepSnow => LocKey::TyreSurfaceDeepSnow,
+            Self::Ice => LocKey::TyreSurfaceIce,
         }
     }
 

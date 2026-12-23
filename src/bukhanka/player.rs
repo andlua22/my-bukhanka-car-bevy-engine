@@ -15,16 +15,20 @@ use bevy_tnua::builtins::{
 use bevy_tnua::prelude::*;
 use bevy_tnua_avian3d::prelude::*;
 
+use super::bolts::LooseFastener;
+use super::i18n::{Arg, LocKey, Msg};
+use super::state::InWorld;
 use super::assets::{
-    BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, WiringConnector,
+    BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, VehicleModule, WiringConnector,
 };
 use super::body_layout as layout;
 use super::body_layout::DoorwayCollider;
 use super::cab_controls::CabControl;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
-use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
+use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_id};
 use super::storage::LidPick;
+use super::socket_behaviour::SocketColorKind;
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
 use super::wrench::{Fit, tool_fits};
 use super::hands::{CarryClass, can_jump, carry, look_factor, move_factor};
@@ -35,7 +39,7 @@ use super::shelf_items::ShopDisplay;
 use super::wear::fits_socket;
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, PhysicalItem, SimLayer, StorageContainer,
-    WorkshopKind,
+    ToolReq, WorkshopKind, item_name,
 };
 
 #[derive(TnuaScheme)]
@@ -89,7 +93,7 @@ impl Plugin for FirstPersonPlayerPlugin {
             Update,
             (
                 update_player_controls.in_set(TnuaUserControlsSystems),
-                update_interaction_raycast,
+                update_interaction_raycast.in_set(InWorld),
             ),
         )
         // Run AFTER avian3d PhysicsSystems::Writeback and BEFORE Transform propagation
@@ -209,7 +213,6 @@ fn spawn_first_person_player(
 }
 
 fn manage_cursor_capture(
-    keys: Res<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut focus_ev: MessageReader<WindowFocused>,
     mut capture: ResMut<LookCaptureState>,
@@ -222,10 +225,8 @@ fn manage_cursor_capture(
         }
     }
 
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) {
-        capture.menu_open = !capture.menu_open;
-        capture.captured = !capture.menu_open;
-    } else if mouse.just_pressed(MouseButton::Left)
+    // Tab and Esc are the overlay's: `state.rs`.
+    if mouse.just_pressed(MouseButton::Left)
         && !capture.captured
         && !capture.menu_open
         && !bevy_atmos::editor::open()
@@ -585,6 +586,7 @@ struct RaycastWorldQueries<'w, 's> {
     root_marker_q: Query<'w, 's, (), With<super::assets::BukhankaRoot>>,
     registry: Res<'w, BukhankaRegistry>,
     lids_q: Query<'w, 's, &'static LidPick>,
+    loose_q: Query<'w, 's, &'static LooseFastener>,
 }
 
 /// Opaque installed body/mechanical panels that hide everything mounted BEHIND them from the crosshair ray.
@@ -621,14 +623,11 @@ fn update_interaction_raycast(
     // While holding any Jack (2T, 5T, or Trolley) and aiming at the floor/axle, show GREEN/RED placement prompt!
     if jack_preview.active && !sim.driving_mode {
         *target = InteractionTarget {
-            entity: None,
-            title: if jack_preview.valid {
-                format!("✓ {}", jack_preview.zone_label)
-            } else {
-                format!("✕ {}", jack_preview.zone_label)
-            },
-            subtitle: jack_preview.reason.clone(),
             kind: InteractKind::JackPlacement,
+            title: jack_preview.zone.into(),
+            info: vec![jack_preview.reason.clone()],
+            valid: jack_preview.valid,
+            ..default()
         };
         return;
     }
@@ -1146,6 +1145,8 @@ fn update_interaction_raycast(
     });
     let hit_ent = lid.map_or(hit_ent, |h| h.entity);
 
+    let named = |id: &str| LocKey::HoverName.with(Arg::name(id));
+    let kg = |kg: f32| LocKey::HoverMass.with(format!("{kg:.1}"));
     let mut cur = hit_ent;
     for _ in 0..4 {
         // A tyre and its rim are one wheel to the crosshair: the tyre's proxy covers the rim.
@@ -1160,38 +1161,42 @@ fn update_interaction_raycast(
         {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: "Driver Seat (UAZ-452)".to_owned(),
-                subtitle: "E / Click / F: Enter Cab & Drive".to_owned(),
                 kind: InteractKind::DriverSeat,
+                title: LocKey::HoverDriverSeat.into(),
+                actions: vec![LocKey::HoverActionEnterCab.into()],
+                ..default()
             };
             return;
         }
         if let Ok(ctrl) = rq.ctrls_q.get(cur) {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: ctrl.kind.label().to_owned(),
-                subtitle: "E / Click: Operate  |  Shift+E: Reverse/Back".to_owned(),
                 kind: InteractKind::CabControl,
+                title: ctrl.kind.key().into(),
+                actions: vec![LocKey::HoverActionOperate.into(), LocKey::HoverActionReverse.into()],
+                ..default()
             };
             return;
         }
         if let Ok(dh) = rq.door_handles_q.get(cur)
             && !is_loose(dh.door_entity)
         {
-            let lbl = match dh.kind {
-                HingeKind::DoorFL => "Passenger Door Handle",
-                HingeKind::DoorFR => "Driver Door Handle",
-                HingeKind::CargoDoorR => "Cargo Door Handle",
-                HingeKind::RearDoorL => "Rear Left Door Handle",
-                HingeKind::RearDoorR => "Rear Right Door Handle",
-                _ => "Door Handle",
+            let title = match dh.kind {
+                HingeKind::DoorFL => LocKey::HoverHandlePassenger,
+                HingeKind::DoorFR => LocKey::HoverHandleDriver,
+                HingeKind::CargoDoorR => LocKey::HoverHandleCargo,
+                HingeKind::RearDoorL => LocKey::HoverHandleRearLeft,
+                HingeKind::RearDoorR => LocKey::HoverHandleRearRight,
+                _ => LocKey::HoverHandleDoor,
             };
             let is_open = rq.hinges_q.get(dh.door_entity).is_ok_and(|h| h.is_open);
+            let action = if is_open { LocKey::HoverActionLatchClose } else { LocKey::HoverActionPullOpen };
             *target = InteractionTarget {
                 entity: Some(dh.door_entity),
-                title: lbl.to_owned(),
-                subtitle: if is_open { "E / Click: Latch & Close Door".to_owned() } else { "E / Click: Pull Handle & Open Door".to_owned() },
                 kind: InteractKind::DoorHandle,
+                title: title.into(),
+                actions: vec![action.into()],
+                ..default()
             };
             return;
         }
@@ -1201,114 +1206,159 @@ fn update_interaction_raycast(
             let title = socket_hint
                 .label
                 .clone()
-                .unwrap_or_else(|| format!("Socket: {}", short_label(&asm.part_name)));
-            let sub = socket_hint
-                .sub
-                .clone()
-                .unwrap_or_else(|| "Hold matching part & press E / Click to install".to_owned());
+                .unwrap_or_else(|| LocKey::HoverSocket.with(Arg::name(asm.part_name.as_str())));
+            let sub = socket_hint.sub.clone().unwrap_or_else(|| LocKey::HoverActionInstallHeld.into());
+            // Amber waits for another part first, red is the wrong socket: neither takes what is held.
+            let valid = !matches!(socket_hint.color_kind, SocketColorKind::Amber | SocketColorKind::Red);
+            let (info, actions) = if valid { (Vec::new(), vec![sub]) } else { (vec![sub], Vec::new()) };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title,
-                subtitle: sub,
                 kind: InteractKind::AssemblySocket,
+                title,
+                info,
+                actions,
+                valid,
+                ..default()
             };
             return;
         }
         if !sim.driving_mode
             && let Ok(bolt) = rq.bolts_q.get(cur)
         {
-            let req = if bolt.is_wheel_lug.is_some() {
-                "Lug Wrench + Jack".to_owned()
-            } else if bolt.is_hose_clamp {
-                "Flat Screwdriver".to_owned()
-            } else {
-                format!("{}mm Wrench/Socket", bolt.wrench_mm)
-            };
-            let parent_lbl = bolt
-                .parent_part
-                .and_then(|pe| rq.parts_q.get(pe).ok())
-                .map(|(p, _)| format!(" — {}", short_label(&p.name)))
-                .unwrap_or_default();
+            let parent = bolt.parent_part.and_then(|pe| rq.parts_q.get(pe).ok()).map(|(p, _)| p.name.as_str());
             if !bolt.occupied {
+                let title = match parent {
+                    Some(name) => LocKey::HoverEmptySocketOf.with(bolt.size()).with(Arg::name(name)),
+                    None => LocKey::HoverEmptySocket.with(bolt.size()),
+                };
+                // Bolts in the hands, and none of them of this size.
+                let mut sizes = [hands.main_hand, hands.off_hand]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| rq.loose_q.get(e).ok())
+                    .map(|f| f.size)
+                    .peekable();
+                let valid = sizes.peek().is_none() || sizes.any(|size| size == bolt.size());
                 *target = InteractionTarget {
                     entity: Some(cur),
-                    title: format!("Empty socket ({} mm){parent_lbl}", bolt.size()),
-                    subtitle: format!("{} | Hold a {} mm bolt and click to fit it", short_label(&bolt.name), bolt.size()),
                     kind: InteractKind::Bolt,
+                    title,
+                    actions: vec![LocKey::HoverActionFitBolt.with(bolt.size())],
+                    tool: Some(bolt_tool(bolt)),
+                    valid,
+                    ..default()
                 };
                 return;
             }
-            let pct = (bolt.tightness * 100.0).round() as u32;
-            let act = if pct == 0 {
-                "LOOSE (0%) · Hold LMB/E: Tighten · Shift+LMB: Pull out"
-            } else if pct >= 100 {
-                "Tight (100%) · Hold Shift+LMB/E: Loosen"
-            } else {
-                "Hold LMB/E: Tighten · Shift: Loosen"
+            let title = match parent {
+                Some(name) => LocKey::HoverBoltOf.with(Arg::name(name)),
+                None => LocKey::HoverBolt.into(),
             };
+            let pct = (bolt.tightness * 100.0).round() as u32;
+            let (state, actions) = if pct == 0 {
+                (Some(LocKey::HoverBoltLoose), vec![LocKey::HoverActionTighten, LocKey::HoverActionPullOut])
+            } else if pct >= 100 {
+                (Some(LocKey::HoverBoltTight), vec![LocKey::HoverActionLoosenTight])
+            } else {
+                (None, vec![LocKey::HoverActionTighten, LocKey::HoverActionLoosen])
+            };
+            let jack_too = bolt.is_wheel_lug.map(|_| LocKey::HoverNeedsJack);
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: format!("Bolt ({req}){parent_lbl}"),
-                subtitle: format!("{} | {act}", short_label(&bolt.name)),
                 kind: InteractKind::Bolt,
+                title,
+                info: state.into_iter().chain(jack_too).map(Msg::from).collect(),
+                actions: actions.into_iter().map(Msg::from).collect(),
+                tool: Some(bolt_tool(bolt)),
+                ..default()
             };
             return;
         }
         if let Ok(fp) = rq.fpts_q.get(cur) {
-            let (title, sub) = match fp.kind {
-                ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), "Hold LMB/R with Oil Canister".to_owned()),
-                ServicePointKind::OilDipstick => ("Oil Dipstick".to_owned(), "E: Pull it out and look at the marks".to_owned()),
-                ServicePointKind::RadiatorCap => ("Radiator Cap".to_owned(), format!("Coolant {:.1}/{:.1} L | Pour Coolant here", fluids.coolant_liters, fluids.coolant_max_liters)),
-                ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
-                ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
-                ServicePointKind::WasteDrum => ("Waste Drum".to_owned(), "Hold LMB/R with the drain pan to empty it".to_owned()),
+            let oil_leak = fluids.oil_leak_rate_lps > 0.0;
+            let fuel_leak = fluids.fuel_leak_rate_lps > 0.0;
+            let fuel = |liters: f32| {
+                LocKey::HoverFuelLevel.with(format!("{liters:.1}")).with(format!("{:.0}", fluids.fuel_tank_max))
+            };
+            let (title, level, action, leak) = match fp.kind {
+                ServicePointKind::OilFiller => (LocKey::HoverOilFiller, None, LocKey::HoverActionPourOil, oil_leak),
+                ServicePointKind::OilDipstick => (LocKey::HoverDipstick, None, LocKey::HoverActionDipstick, false),
+                ServicePointKind::RadiatorCap => (
+                    LocKey::HoverRadiatorCap,
+                    Some(
+                        LocKey::HoverCoolantLevel
+                            .with(format!("{:.1}", fluids.coolant_liters))
+                            .with(format!("{:.1}", fluids.coolant_max_liters)),
+                    ),
+                    LocKey::HoverActionPourCoolant,
+                    fluids.coolant_leak_rate_lps > 0.0,
+                ),
+                ServicePointKind::FuelFillerLeft => (
+                    LocKey::HoverFuelNeckLeft,
+                    Some(fuel(fluids.fuel_left_liters)),
+                    LocKey::HoverActionPourFuel,
+                    fuel_leak,
+                ),
+                ServicePointKind::FuelFillerRight => (
+                    LocKey::HoverFuelNeckRight,
+                    Some(fuel(fluids.fuel_right_liters)),
+                    LocKey::HoverActionPourFuel,
+                    fuel_leak,
+                ),
+                ServicePointKind::WasteDrum => (LocKey::HoverWasteDrum, None, LocKey::HoverActionEmptyPan, false),
             };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title,
-                subtitle: sub,
                 kind: InteractKind::FluidPoint,
+                title: title.into(),
+                info: level.into_iter().collect(),
+                actions: vec![action.into()],
+                leak,
+                ..default()
             };
             return;
         }
         if let Ok(spill) = rq.spills_q.get(cur) {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: format!("{} Spill", spill.kind.label()),
-                subtitle: "Hold LMB/R with the shop rag to wipe".to_owned(),
                 kind: InteractKind::Spill,
+                title: LocKey::HoverSpill.with(spill.kind.key()),
+                actions: vec![LocKey::HoverActionWipe.into()],
+                tool: Some(ToolReq::Rag),
+                ..default()
             };
             return;
         }
         if rq.switch_q.get(cur).is_ok() {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: "Garage Light Switch".to_owned(),
-                subtitle: "E / Click: Toggle shop lamps".to_owned(),
                 kind: InteractKind::LightSwitch,
+                title: LocKey::HoverLightSwitch.into(),
+                actions: vec![LocKey::HoverActionToggleLamps.into()],
+                ..default()
             };
             return;
         }
         if let Ok(gate) = rq.gates_q.get(cur) {
+            let action = if gate.is_open { LocKey::HoverActionClose } else { LocKey::HoverActionOpen };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: "Steel Garage Gate".to_owned(),
-                subtitle: if gate.is_open { "E / Click: Close" } else { "E / Click: Open" }.to_owned(),
                 kind: InteractKind::Gate,
+                title: LocKey::HoverGate.into(),
+                actions: vec![action.into()],
+                ..default()
             };
             return;
         }
         if let Ok(hook) = rq.hooks_q.get(cur) {
+            let action =
+                if hook.occupied.is_some() { LocKey::HoverActionLampDown } else { LocKey::HoverActionLampHang };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: hook.label.to_owned(),
-                subtitle: if hook.occupied.is_some() {
-                    "E / Click: Take the lamp down"
-                } else {
-                    "E / Click while holding Work Lamp to hang"
-                }
-                .to_owned(),
                 kind: InteractKind::LampHook,
+                title: hook.label.into(),
+                actions: vec![action.into()],
+                ..default()
             };
             return;
         }
@@ -1317,150 +1367,153 @@ fn update_interaction_raycast(
         {
             let is_door = matches!(hinge.kind, HingeKind::DoorFL | HingeKind::DoorFR | HingeKind::CargoDoorR | HingeKind::RearDoorL | HingeKind::RearDoorR);
             let is_doghouse = hinge.kind == HingeKind::EngineDoghouse;
-            let all_bolts_loose = rq.parts_q.get(cur).is_ok_and(|(p, _)| {
-                !p.required_bolts.is_empty()
-                    && p.required_bolts.iter().all(|be| rq.bolts_q.get(*be).is_ok_and(|b| b.tightness < 0.05))
-            });
-            let (tight_cnt, total_cnt, bolt_mm) = rq
+            let held_by: Vec<&BoltSocket> = rq
                 .parts_q
                 .get(cur)
-                .map(|(p, _)| {
-                    let mut tight = 0usize;
-                    let mut mm = 13u8;
-                    for be in &p.required_bolts {
-                        if let Ok(b) = rq.bolts_q.get(*be)
-                            && b.tightness >= 0.05
-                        {
-                            tight += 1;
-                            mm = b.wrench_mm;
-                        }
-                    }
-                    (tight, p.required_bolts.len(), mm)
-                })
-                .unwrap_or((0, 0, 13));
-            let lbl = match hinge.kind {
-                HingeKind::DoorFL => "Passenger Door",
-                HingeKind::DoorFR => "Driver Door",
-                HingeKind::CargoDoorR => "Right Cargo Door",
-                HingeKind::RearDoorL => "Rear Barn Door (L)",
-                HingeKind::RearDoorR => "Rear Barn Door (R)",
-                HingeKind::EngineDoghouse => "Engine Doghouse Cover",
-                HingeKind::GloveboxLid => "Glovebox Lid",
-                HingeKind::ToolboxLid => "Toolbox Lid",
-                HingeKind::BackpackFlap => "Backpack Top Flap",
-                HingeKind::FoldingTable => "Folding Table",
+                .map(|(p, _)| p.required_bolts.iter().filter_map(|&b| rq.bolts_q.get(b).ok()).collect())
+                .unwrap_or_default();
+            let total = rq.parts_q.get(cur).map_or(0, |(p, _)| p.required_bolts.len());
+            let tight = held_by.iter().filter(|b| b.tightness >= 0.05).count();
+            let all_bolts_loose = total > 0 && held_by.len() == total && tight == 0;
+            let title = match hinge.kind {
+                HingeKind::DoorFL => LocKey::HoverDoorPassenger,
+                HingeKind::DoorFR => LocKey::HoverDoorDriver,
+                HingeKind::CargoDoorR => LocKey::HoverDoorCargo,
+                HingeKind::RearDoorL => LocKey::HoverDoorRearLeft,
+                HingeKind::RearDoorR => LocKey::HoverDoorRearRight,
+                HingeKind::EngineDoghouse => LocKey::HoverDoghouse,
+                HingeKind::GloveboxLid => LocKey::HoverGlovebox,
+                HingeKind::ToolboxLid => LocKey::HoverToolbox,
+                HingeKind::BackpackFlap => LocKey::HoverBackpackFlap,
+                HingeKind::FoldingTable => LocKey::HoverFoldingTable,
             };
             let is_table = hinge.kind == HingeKind::FoldingTable;
             // Deployed is the rest pose; "open" is stowed, hanging down behind the partition.
-            let fold = if hinge.is_open { "Raise the table" } else { "Fold the table down" };
-            let sub = if (is_door || is_doghouse) && all_bolts_loose {
-                "UNBOLTED! E / Click: Remove into Hands  |  Handle: Open/Close".to_owned()
+            let fold = if hinge.is_open { LocKey::HoverActionRaiseTable } else { LocKey::HoverActionFoldTable };
+            let close_or_open = if hinge.is_open { LocKey::HoverActionClose } else { LocKey::HoverActionOpen };
+            let (info, actions) = if (is_door || is_doghouse) && all_bolts_loose {
+                (Some(LocKey::HoverUnbolted), vec![LocKey::HoverActionTakeOff, LocKey::HoverActionHandle])
             } else if is_table && all_bolts_loose {
-                "UNBOLTED! E / Click: Remove into Hands".to_owned()
-            } else if is_table && tight_cnt > 0 {
-                format!("E / Click: {fold}  |  {tight_cnt}/{total_cnt} bolts tight ({bolt_mm}mm)")
+                (Some(LocKey::HoverUnbolted), vec![LocKey::HoverActionTakeOff])
             } else if is_table {
-                format!("E / Click: {fold}")
+                (None, vec![fold])
             } else if is_doghouse {
-                let bolts = format!("{tight_cnt}/{total_cnt} base bolts tight ({bolt_mm}mm)");
-                if hinge.is_open {
-                    format!("E / Click: Close  |  {bolts}")
-                } else {
-                    format!("Unlatch 4 clips & E: Open  |  {bolts}")
-                }
-            } else if tight_cnt > 0 {
-                format!(
-                    "{tight_cnt}/{total_cnt} fasteners still tight ({bolt_mm}mm) — glowing bolts · E: open/close"
-                )
+                let action = if hinge.is_open { LocKey::HoverActionClose } else { LocKey::HoverActionUnlatch };
+                (None, vec![action])
+            } else if tight > 0 {
+                (Some(LocKey::HoverBoltsStillTight), vec![LocKey::HoverActionOpenClose])
             } else if is_door {
-                if hinge.is_open {
-                    "Click Handle/E: Close".to_owned()
-                } else {
-                    "Click Handle/E: Open".to_owned()
-                }
-            } else if hinge.is_open {
-                "E / Click: Close".to_owned()
+                let action =
+                    if hinge.is_open { LocKey::HoverActionHandleClose } else { LocKey::HoverActionHandleOpen };
+                (None, vec![action])
             } else {
-                "E / Click: Open".to_owned()
+                (None, vec![close_or_open])
             };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: lbl.to_owned(),
-                subtitle: sub.to_owned(),
                 kind: InteractKind::Hinge,
+                title: title.into(),
+                info: info.into_iter().map(Msg::from).collect(),
+                actions: actions.into_iter().map(Msg::from).collect(),
+                tool: (tight > 0).then(|| holding_tool(&held_by)).flatten(),
+                bolts: (total > 0).then_some((tight as u8, total as u8)),
+                ..default()
             };
             return;
         }
         if let Ok((item, fc_opt, sc_opt)) = rq.items_q.get(cur) {
-            let lift = if carry(item.weight_kg) == CarryClass::Drag { "Drag" } else { "Pick up" };
-            let mut sub = format!("{:.1} kg  |  E: {lift}", item.weight_kg);
+            let lift: Msg = if carry(item.weight_kg) == CarryClass::Drag {
+                LocKey::HoverActionDrag.into()
+            } else {
+                LocKey::HoverActionPickUp.into()
+            };
+            let mut info = vec![kg(item.weight_kg)];
+            let mut actions = vec![lift];
             if let Some(fc) = fc_opt
                 && item.kind == WorkshopKind::Rag
             {
                 let state = match fc.liters / fc.max_liters {
-                    f if f <= 0.0 => "Clean",
-                    f if f < 0.999 => "Dirty",
-                    _ => "Soaked: wring it over the waste drum",
+                    f if f <= 0.0 => LocKey::HoverRagClean,
+                    f if f < 0.999 => LocKey::HoverRagDirty,
+                    _ => LocKey::HoverRagSoaked,
                 };
-                sub = format!("{state}  |  E: Pick up");
+                info = vec![state.into()];
+                actions = vec![LocKey::HoverActionPickUp.into()];
             } else if let Some(fc) = fc_opt {
-                sub = format!("{:.1}/{:.1} L {}  |  E: Pick up", fc.liters, fc.max_liters, fc.kind.label());
+                info = vec![
+                    LocKey::HoverFluidHeld
+                        .with(format!("{:.1}", fc.liters))
+                        .with(format!("{:.1}", fc.max_liters))
+                        .with(fc.kind.key()),
+                ];
+                actions = vec![LocKey::HoverActionPickUp.into()];
             } else if let Some(sc) = sc_opt {
-                let kg: f32 = sc
+                let stored_kg: f32 = sc
                     .stored_items
                     .iter()
                     .filter_map(|e| rq.items_q.get(*e).ok().map(|(p, _, _)| p.weight_kg))
                     .sum();
-                let wear = if item.kind == WorkshopKind::Backpack { "  |  B: Wear" } else { "" };
                 let shut = rq
                     .children_q
                     .get(cur)
                     .is_ok_and(|c| c.iter().any(|lid| rq.hinges_q.get(lid).is_ok_and(|h| !h.is_open)));
-                let pack = if shut { "Open the lid, then F: Pack/Take out" } else { "F: Pack/Take out" };
-                sub = format!(
-                    "{}/{} inside, {kg:.1}/{:.0} kg  |  E: {lift}  |  {pack}{wear}",
-                    sc.stored_items.len(),
-                    sc.slots.len(),
-                    sc.max_kg
-                );
+                let pack = if shut { LocKey::HoverActionOpenThenPack } else { LocKey::HoverActionPack };
+                info = vec![
+                    LocKey::HoverStored
+                        .with(sc.stored_items.len())
+                        .with(sc.slots.len())
+                        .with(format!("{stored_kg:.1}"))
+                        .with(format!("{:.0}", sc.max_kg)),
+                ];
+                actions.push(pack.into());
+                if item.kind == WorkshopKind::Backpack {
+                    actions.push(LocKey::HoverActionWear.into());
+                }
             }
             // A part off the van says how far gone it is, so a worn one is not taken for new.
-            if let Ok(condition) = rq.conds_q.get(cur) {
-                sub = format!("Cond {}%  |  {sub}", condition.pct());
-            }
+            let mut condition = rq.conds_q.get(cur).ok().map(|c| c.condition.clamp(0.0, 1.0));
             let held = hands.main_hand.and_then(|e| rq.items_q.get(e).ok()).map(|(p, _, _)| p.kind);
             if matches!((held, item.kind), (Some(WorkshopKind::Ratchet(_)), WorkshopKind::Socket(_))) {
-                sub = format!("{:.2} kg  |  E: Put it on the ratchet", item.weight_kg);
+                info = vec![LocKey::HoverMass.with(format!("{:.2}", item.weight_kg))];
+                actions = vec![LocKey::HoverActionOnRatchet.into()];
+                condition = None;
             }
-            if item.kind.is_jack() || item.label.contains("Jack") {
-                sub.push_str("  |  G: Pump · Shift+G: Lower");
+            if item.kind.is_jack() {
+                actions.push(LocKey::HoverActionJack.into());
             }
             if rq.parts_q.get(cur).is_ok_and(|(p, _)| super::wheels::is_wheel(&p.name)) {
-                sub.push_str("  |  Shift+E: Lever the tyre off");
+                actions.push(LocKey::HoverActionTyreOff.into());
             }
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: item.label.clone(),
-                subtitle: sub,
                 kind: InteractKind::Item,
+                title: LocKey::HoverName.with(item_name(&item.label)),
+                info,
+                actions,
+                condition,
+                ..default()
             };
             return;
         }
         if let Ok(display) = rq.displays_q.get(cur) {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: display.label.clone(),
-                subtitle: format!("Shop: {} ₴ | E / Click: Buy", display.price),
                 kind: InteractKind::ShopItem,
+                title: LocKey::HoverName.with(item_name(&display.label)),
+                info: vec![LocKey::HoverShopPrice.with(display.price)],
+                actions: vec![LocKey::HoverActionBuy.into()],
+                ..default()
             };
             return;
         }
         if let Ok(plug) = rq.plugs_q.get(cur) {
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: format!("{} wire", cable_label(plug.cable)),
-                subtitle: "Hanging loose | E: Pick up".to_owned(),
                 kind: InteractKind::Connector,
+                title: named(cable_id(plug.cable)),
+                info: vec![LocKey::HoverLooseWire.into()],
+                actions: vec![LocKey::HoverActionPickUp.into()],
+                ..default()
             };
             return;
         }
@@ -1469,19 +1522,25 @@ fn update_interaction_raycast(
             if bare || !can_reach_name(&conn.name) {
                 continue;
             }
+            let mut info: Vec<Msg> = vec![conn.circuit.into()];
             let action = if let Some(end) = rq.held_cable.held {
-                format!("E: Push the {} wire on here", cable_label(end.cable))
+                LocKey::HoverActionPushWire.with(Arg::name(cable_id(end.cable)))
             } else {
                 match rq.harness.ends_at(&conn.name).count() {
-                    1 => "E: Pull the wire off".to_owned(),
-                    n => format!("{n} wires | E: Pull off the one you look along"),
+                    1 => LocKey::HoverActionPullWire.into(),
+                    n => {
+                        info.push(LocKey::HoverWireCount.with(n));
+                        LocKey::HoverActionPullAimed.into()
+                    }
                 }
             };
             *target = InteractionTarget {
                 entity: Some(cur),
-                title: short_label(&conn.name),
-                subtitle: format!("{} | {action}", conn.circuit),
                 kind: InteractKind::Connector,
+                title: named(&conn.name),
+                info,
+                actions: vec![action],
+                ..default()
             };
             return;
         }
@@ -1497,51 +1556,62 @@ fn update_interaction_raycast(
             if part.name == "Part_Body_Seat_Driver" {
                 *target = InteractionTarget {
                     entity: Some(cur),
-                    title: "Driver Seat (UAZ-452)".to_owned(),
-                    subtitle: "E / Click: Sit & Drive".to_owned(),
                     kind: InteractKind::DriverSeat,
+                    title: LocKey::HoverDriverSeat.into(),
+                    actions: vec![LocKey::HoverActionSitDrive.into()],
+                    ..default()
                 };
                 return;
             }
+            // What every part below starts from.
+            let base = InteractionTarget {
+                entity: Some(cur),
+                kind: InteractKind::Part,
+                title: named(&part.name),
+                condition: cond_opt.map(|c| c.condition.clamp(0.0, 1.0)),
+                ..default()
+            };
+            let mass_and_module = [kg(part.mass_kg), module_key(part.module).into()];
             if part.name.starts_with("Part_Wheel_Rim_") {
-                let p_info = rq
-                    .tires_q
-                    .get(cur)
-                    .map(|t| {
-                        format!(
-                            "{}{} | Pressure {:.0}% ({:.2}/{:.1} bar){} | Wear {:.0}% | Foot Pump or Lug Wrench",
-                            t.compound.label(),
-                            if t.chains.is_some() { " + chains" } else { "" },
-                            (t.pressure_bar / t.target_bar * 100.0).clamp(0.0, 100.0),
-                            t.pressure_bar,
-                            t.target_bar,
-                            if t.punctured { " [PUNCTURED]" } else { "" },
-                            t.tread_wear * 100.0,
-                        )
-                    })
-                    .unwrap_or_else(|_| "Wheel Rim".to_owned());
+                let Ok(t) = rq.tires_q.get(cur) else {
+                    *target = InteractionTarget { info: vec![LocKey::HoverWheelRim.into()], ..base };
+                    return;
+                };
+                let mut info = Vec::new();
+                if t.punctured {
+                    info.push(LocKey::HoverPunctured.into());
+                }
+                info.push(LocKey::HoverTyre.with(t.compound.key()));
+                if t.chains.is_some() {
+                    info.push(LocKey::HoverChains.into());
+                }
+                info.push(LocKey::HoverTargetPressure.with(format!("{:.1}", t.target_bar)));
+                // Flat or soft wants the pump, anything else is work for the lug wrench.
+                let soft = t.punctured || t.pressure_bar < t.target_bar - 0.05;
                 *target = InteractionTarget {
-                    entity: Some(cur),
-                    title: short_label(&part.name),
-                    subtitle: p_info,
-                    kind: InteractKind::Part,
+                    info,
+                    actions: vec![LocKey::HoverActionPumpOrLug.into()],
+                    tool: Some(if soft { ToolReq::FootPump } else { ToolReq::LugWrench }),
+                    condition: Some((1.0 - t.tread_wear).clamp(0.0, 1.0)),
+                    pressure_bar: Some(t.pressure_bar),
+                    leak: t.punctured,
+                    ..base
                 };
                 return;
             }
             if part.name == "Part_UMZ417_OilFilter_Cartridge" {
-                let cond_str = cond_opt
-                    .map(|c| format!("  |  Cond {}%", c.pct()))
-                    .unwrap_or_default();
-                let action_str = if !part.installed {
-                    "E: Screw on"
+                let mut info = mass_and_module.to_vec();
+                let action = if !part.installed {
+                    LocKey::HoverActionScrewOn
                 } else {
-                    "Spin-on Filter · Tool_OilFilterWrench to unscrew"
+                    info.insert(0, LocKey::HoverSpinOn.into());
+                    LocKey::HoverActionUnscrewFilter
                 };
                 *target = InteractionTarget {
-                    entity: Some(cur),
-                    title: "Oil Filter Cartridge (Spin-on)".to_owned(),
-                    subtitle: format!("{} | {:.1} kg | {action_str}{cond_str}", part.module.label(), part.mass_kg),
-                    kind: InteractKind::Part,
+                    info,
+                    actions: vec![action.into()],
+                    tool: part.installed.then_some(ToolReq::OilFilterWrench),
+                    ..base
                 };
                 return;
             }
@@ -1560,47 +1630,33 @@ fn update_interaction_raycast(
                     },
                     |be| rq.bolts_q.get(be).is_ok_and(|b| b.tightness >= 0.05),
                 );
-                let sub = if !part.installed {
-                    "E: Install".to_owned()
+                let (info, action) = if !part.installed {
+                    (Vec::new(), LocKey::HoverActionInstall)
                 } else if steps.is_empty() {
-                    format!("READY! E / Click: Unmount {} ({:.0} kg)", short_label(&part.name), part.mass_kg)
+                    (vec![LocKey::HoverReady.into(), kg(part.mass_kg)], LocKey::HoverActionUnmount)
                 } else {
-                    format!("Blocked by: {}  (Click to X-ray)", steps.join(" · "))
+                    let steps = Arg::List(steps.into_iter().map(Arg::from).collect());
+                    (vec![LocKey::HoverBlockedBy.with(steps)], LocKey::HoverActionXray)
                 };
-                *target = InteractionTarget {
-                    entity: Some(cur),
-                    title: short_label(&part.name),
-                    subtitle: sub,
-                    kind: InteractKind::Part,
-                };
+                *target = InteractionTarget { info, actions: vec![action.into()], ..base };
                 return;
             }
             if let Some((hover_hint, _)) = super::inventory::structural_part_hint(&part.name) {
-                *target = InteractionTarget {
-                    entity: Some(cur),
-                    title: short_label(&part.name),
-                    subtitle: hover_hint.to_owned(),
-                    kind: InteractKind::Part,
-                };
+                *target = InteractionTarget { info: vec![hover_hint], ..base };
                 return;
             }
             if part.installed && super::inventory::is_sealed_glass(&part.name) {
-                let action_str = if held_kind == Some(WorkshopKind::Screwdriver) {
-                    "Rubber seal — E / Click: Pry out with the Flat Screwdriver"
+                let mut info: Vec<Msg> = vec![LocKey::HoverRubberSeal.into()];
+                let mut actions = Vec::new();
+                if held_kind == Some(WorkshopKind::Screwdriver) {
+                    actions.push(LocKey::HoverActionPry.into());
                 } else {
-                    "Held by its rubber seal — needs the Flat Screwdriver in hand"
-                };
-                *target = InteractionTarget {
-                    entity: Some(cur),
-                    title: short_label(&part.name),
-                    subtitle: format!("{} | {:.1} kg | {action_str}", part.module.label(), part.mass_kg),
-                    kind: InteractKind::Part,
-                };
+                    info.push(LocKey::HoverNeedsScrewdriver.into());
+                }
+                info.extend(mass_and_module);
+                *target = InteractionTarget { info, actions, tool: Some(ToolReq::Screwdriver), ..base };
                 return;
             }
-            let cond_str = cond_opt
-                .map(|c| format!("  |  Cond {}%", c.pct()))
-                .unwrap_or_default();
             // The cover and the retainer are held by sockets that belong to the case.
             let on_case = case_bolt_prefix(&part.name).into_iter().flat_map(|prefix| {
                 rq.registry.sockets_by_name.iter().filter(move |(name, _)| name.contains(prefix)).map(|(_, e)| e)
@@ -1619,21 +1675,30 @@ fn update_interaction_raycast(
                 0
             };
             let tot = bolts.len();
-            let tight = bolts.iter().filter(|be| rq.bolts_q.get(***be).is_ok_and(|b| b.tightness >= 0.05)).count();
-            let action_str = if !part.installed {
-                "E: Install".to_owned()
+            let held_by: Vec<&BoltSocket> = bolts.iter().filter_map(|&&be| rq.bolts_q.get(be).ok()).collect();
+            let tight = held_by.iter().filter(|b| b.tightness >= 0.05).count();
+            // While engine parts ride on the block no key does anything to it.
+            let (state, action): (Option<Msg>, Option<LocKey>) = if !part.installed {
+                (None, Some(LocKey::HoverActionInstall))
             } else if left_on_it > 0 {
-                format!("{left_on_it} engine parts still on it")
+                (Some(LocKey::HoverStillOnIt.with(left_on_it)), None)
             } else if tot == 0 || tight == 0 {
-                "Unbolted — E/Click: Pull off".to_owned()
+                (Some(LocKey::HoverUnbolted.into()), Some(LocKey::HoverActionPullOff))
             } else {
-                format!("{tight}/{tot} bolts tight (Shift+Click to unbolt)")
+                (None, Some(LocKey::HoverActionUnbolt))
+            };
+            // A spark plug comes out only with its own wrench.
+            let tool = if part.installed && part.name.contains("SparkPlug") {
+                Some(ToolReq::SparkPlugWrench)
+            } else {
+                (part.installed && tight > 0).then(|| holding_tool(&held_by)).flatten()
             };
             *target = InteractionTarget {
-                entity: Some(cur),
-                title: short_label(&part.name),
-                subtitle: format!("{} | {:.1} kg | {action_str}{cond_str}", part.module.label(), part.mass_kg),
-                kind: InteractKind::Part,
+                info: state.into_iter().chain(mass_and_module).collect(),
+                actions: action.into_iter().map(Msg::from).collect(),
+                tool,
+                bolts: (part.installed && tot > 0).then_some((tight as u8, tot as u8)),
+                ..base
             };
             return;
         }
@@ -1649,16 +1714,34 @@ fn update_interaction_raycast(
     }
 }
 
-/// A node name as a player reads it.
-pub(crate) fn short_label(raw: &str) -> String {
-    raw.trim_start_matches("Part_UMZ417_")
-        .trim_start_matches("Part_Drive_")
-        .trim_start_matches("Part_Body_")
-        .trim_start_matches("Part_Elec_")
-        .trim_start_matches("Part_")
-        .trim_start_matches("Socket_Bolt_")
-        .trim_start_matches("Conn_")
-        .replace('_', " ")
+/// What turns this bolt.
+fn bolt_tool(bolt: &BoltSocket) -> ToolReq {
+    if bolt.is_wheel_lug.is_some() {
+        ToolReq::LugWrench
+    } else if bolt.is_hose_clamp {
+        ToolReq::Screwdriver
+    } else {
+        ToolReq::Wrench(bolt.wrench_mm)
+    }
+}
+
+/// What turns the bolts that hold a thing: a tight one, or else any of them.
+fn holding_tool(bolts: &[&BoltSocket]) -> Option<ToolReq> {
+    bolts.iter().find(|b| b.tightness >= 0.05).or_else(|| bolts.first()).map(|b| bolt_tool(b))
+}
+
+fn module_key(module: VehicleModule) -> LocKey {
+    match module {
+        VehicleModule::Fasteners => LocKey::HoverModuleFasteners,
+        VehicleModule::FrameSuspension => LocKey::HoverModuleFrame,
+        VehicleModule::EngineUmz417 => LocKey::HoverModuleEngine,
+        VehicleModule::TransmissionDrivetrain => LocKey::HoverModuleDrivetrain,
+        VehicleModule::BodyBukhanka => LocKey::HoverModuleBody,
+        VehicleModule::WiringElectrical => LocKey::HoverModuleWiring,
+        VehicleModule::ToolsWorkshop => LocKey::HoverModuleTools,
+        VehicleModule::JackBottle5T => LocKey::HoverModuleBottleJack,
+        VehicleModule::JackFloorTrolley => LocKey::HoverModuleTrolleyJack,
+    }
 }
 
 #[cfg(test)]
@@ -2202,7 +2285,8 @@ mod tests {
             }
             let t = r.aim(root, at + out, at);
             assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(glass)), "{name}: {t:?}");
-            assert!(t.subtitle.contains("Screwdriver"), "{name}: {t:?}");
+            assert_eq!(t.tool, Some(ToolReq::Screwdriver), "{name}: {t:?}");
+            assert!(t.info.iter().any(|m| m.key == LocKey::HoverNeedsScrewdriver), "{name}: {t:?}");
             r.click();
             assert!(r.installed(glass) && r.hand().is_none(), "{name} came off with bare hands");
 
@@ -2316,14 +2400,14 @@ mod tests {
         let (table, root) = (r.part("Part_Body_FoldingTable"), r.root);
         let t = r.aim(root, CARGO_EYE, TABLE + Vec3::new(0.1, 0.049, -0.14));
         assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(table)), "{t:?}");
-        assert_eq!(t.subtitle, "E / Click: Fold the table down");
+        assert_eq!(t.actions, [Msg::from(LocKey::HoverActionFoldTable)]);
         r.click();
         r.run(150);
         assert!(r.app.world().get::<HingePart>(table).unwrap().is_open);
         // Folded, it hangs below its hinge.
         let t = r.aim(root, CARGO_EYE, TABLE + Vec3::new(0.1, -0.14, -0.049));
         assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(table)), "{t:?}");
-        assert_eq!(t.subtitle, "E / Click: Raise the table");
+        assert_eq!(t.actions, [Msg::from(LocKey::HoverActionRaiseTable)]);
         r.click();
         r.run(150);
         assert!(!r.app.world().get::<HingePart>(table).unwrap().is_open);
@@ -2562,7 +2646,7 @@ mod tests {
         let end = HOSE + Vec3::Z * 0.13;
         let t = r.aim(root, end + SIDE, end);
         assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
-        assert!(t.title.contains("Screwdriver"), "{t:?}");
+        assert_eq!(t.tool, Some(ToolReq::Screwdriver), "{t:?}");
         set_bolts(&mut r, hose, 0.0);
         hold(&mut r, None);
         let t = r.aim(root, end + SIDE, end);
@@ -3026,8 +3110,8 @@ mod tests {
         r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
         r.click();
         assert_eq!(r.app.world().get::<BoltSocket>(nut).unwrap().tightness, 0.75);
-        let said = r.app.world().resource::<HandsState>().toast_msg.clone();
-        assert!(said.contains("on the ground"), "{said}");
+        let said = r.app.world().resource::<HandsState>().toast.as_ref().map(|m| m.key);
+        assert_eq!(said, Some(LocKey::InvWheelOnGround), "{said:?}");
     }
 
     #[test]
@@ -3314,7 +3398,7 @@ mod tests {
                 .app
                 .world_mut()
                 .spawn((
-                    WiringConnector { name: names[i].to_owned(), circuit: "Ignition" },
+                    WiringConnector { name: names[i].to_owned(), circuit: LocKey::Empty },
                     Transform::from_translation(spots[i]),
                     Visibility::default(),
                     Sensor,
@@ -3383,7 +3467,7 @@ mod tests {
         let at = r.global(display).translation;
         let t = r.aim(origin, at + Vec3::new(-0.6, 0.6, 0.0), at);
         assert_eq!((t.kind, t.entity), (InteractKind::ShopItem, Some(display)), "{t:?}");
-        assert!(t.subtitle.contains("60 ₴"), "{t:?}");
+        assert_eq!(t.info, [LocKey::HoverShopPrice.with(60_i32)], "{t:?}");
         r.click();
         r.run(5);
         assert_eq!(money(&r), 850 - 60, "one click, one charge");
@@ -3582,7 +3666,7 @@ mod tests {
             .app
             .world_mut()
             .spawn((
-                WorkLampHook { label: "Hook", occupied: None },
+                WorkLampHook { label: LocKey::Empty, occupied: None },
                 RigidBody::Static,
                 Sensor,
                 crate::bukhanka::environment::lamp_hook_collider(),
@@ -4073,7 +4157,7 @@ mod tests {
         let eye = at + Vec3::new(0.0, 1.4, 1.2);
         let t = r.aim(origin, eye, at);
         assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(axle)), "{t:?}");
-        assert!(t.subtitle.contains("Drag"), "{t:?}");
+        assert!(t.actions.iter().any(|m| m.key == LocKey::HoverActionDrag), "{t:?}");
         r.click();
         let hands = r.app.world().resource::<HandsState>();
         assert_eq!((hands.main_hand, hands.dragging), (None, Some(axle)));
@@ -4189,7 +4273,7 @@ mod tests {
         let eye = DIPSTICK + Vec3::new(0.0, 0.6, 0.0);
         let t = r.aim(root, eye, DIPSTICK);
         assert_eq!(t.kind, InteractKind::FluidPoint, "{t:?}");
-        assert!(!t.subtitle.contains(" L"), "the figure is read off the stick: {t:?}");
+        assert!(t.info.is_empty(), "the figure is read off the stick: {t:?}");
         r.click();
         assert_eq!(r.hand(), Some(stick));
         assert!(!r.installed(stick));
@@ -4282,7 +4366,8 @@ mod tests {
         r.click();
         assert_eq!(tightness(&r), 0.75);
         assert!(r.app.world().resource::<HandsState>().stroke.is_some_and(|s| s.slipped));
-        assert!(r.app.world().resource::<HandsState>().toast_msg.contains("slips"));
+        let said = r.app.world().resource::<HandsState>().toast.as_ref().map(|m| m.key);
+        assert_eq!(said, Some(LocKey::InvBoltSlips));
     }
 
     #[test]
@@ -4332,7 +4417,7 @@ mod tests {
         r.run(3);
         let t = r.aim(origin, spot + Vec3::new(0.0, 0.5, 0.4), spot);
         assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(socket)), "{t:?}");
-        assert!(t.subtitle.contains("ratchet"), "{t:?}");
+        assert!(t.actions.iter().any(|m| m.key == LocKey::HoverActionOnRatchet), "{t:?}");
         r.click();
         let item = |r: &Rig, e: Entity| r.app.world().get::<PhysicalItem>(e).unwrap().clone();
         assert_eq!(item(&r, ratchet).kind, WorkshopKind::Ratchet(Some(10)));
