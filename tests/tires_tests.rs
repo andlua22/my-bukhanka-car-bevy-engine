@@ -373,3 +373,19 @@ fn a_jack_finds_its_wheel_on_a_turned_van() {
     assert_eq!(under(Vec3::new(0.1, 0.0, -1.15), JackKind::FloorTrolley), Some((None, Some(false))));
     assert_eq!(under(Vec3::new(0.0, 0.0, 4.0), JackKind::Bottle5T), None);
 }
+
+#[test]
+fn a_jack_far_below_the_van_does_not_reach_it() {
+    let mut yard = Yard::new(0.0, 0.0, 0.0);
+    yard.run(3.0);
+    yard.jack(WheelCorner::FrontLeft, 0.21);
+    let body = yard.jacks().jacks[0].entity;
+    // Down where the floor of the inspection pit is.
+    let at = yard.app.world().get::<Transform>(body).unwrap().translation - Vec3::Y * 1.6;
+    yard.app.world_mut().entity_mut(body).insert(Transform::from_translation(at));
+    let before = yard.position();
+    yard.run(2.0);
+    let jack = &yard.jacks().jacks[0];
+    assert!(jack.lift_target == 0.0 && jack.placed_corner.is_none(), "{jack:?}");
+    assert!(yard.position().distance(before) < 0.01);
+}

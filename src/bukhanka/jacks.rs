@@ -19,6 +19,9 @@ pub const SLIDE_OFF_M: f32 = 0.30;
 /// Ground steeper than this does not hold a jacked van, rad.
 pub const MAX_JACK_SLOPE: f32 = 6.0 * std::f32::consts::PI / 180.0;
 
+/// A jacking point higher than this above a jack's foot is out of its reach, m: a jack on the
+/// floor of the inspection pit must not lift from there. Another jack can have the point 0.46 m up.
+const REACH_M: f32 = 0.9;
 /// Preload of the saddle, what the corner weighs as the jack takes it, N.
 const PRELOAD_N: f32 = 5_200.0;
 /// What the saddle's cup holds the van with sideways, N·s/m.
@@ -89,6 +92,13 @@ pub fn step_jacks(
             (local, (pos + rot * local).y - ground)
         });
         let point = pos + rot * saddle;
+        if rest > REACH_M {
+            jack.release();
+            commands.entity(jack.entity).insert(RigidBody::Dynamic);
+            hands.notify("The jack cannot reach the van from down there.");
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
+            continue;
+        }
         if Vec2::new(point.x - at.x, point.z - at.z).length() > SLIDE_OFF_M {
             jack.release();
             // Nothing stands on it any more: it can be knocked over again.
