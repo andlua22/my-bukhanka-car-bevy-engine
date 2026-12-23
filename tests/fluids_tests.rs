@@ -4,6 +4,7 @@ use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, VehicleModule};
+use my_golf_4_car::bukhanka::engine_heat::{bearing_wear_per_s, oil_pressure_bar, seized};
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
     DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps,
@@ -199,4 +200,57 @@ fn a_drawn_dipstick_is_wet_as_far_as_the_oil_stands() {
         app.world_mut().get_mut::<DetachablePart>(stick).unwrap().installed = true;
         assert_eq!(film(&mut app), (0, 0.0), "put back, it is wiped");
     }
+}
+
+// ---- oil pressure and seizure ----
+
+/// Seconds at this speed and oil level until new bearings are gone, up to `limit`.
+fn seconds_to_seize(oil_l: f32, rpm: f32, limit: f32) -> Option<f32> {
+    let (mut left, mut t) = (1.0_f32, 0.0);
+    while t < limit {
+        left -= bearing_wear_per_s(oil_pressure_bar(oil_l, 1.0, rpm, 90.0), rpm) * DT;
+        t += DT;
+        if left <= 0.0 {
+            return Some(t);
+        }
+    }
+    None
+}
+
+#[test]
+fn no_oil_at_3000_rpm_seizes_in_25_seconds() {
+    let t = seconds_to_seize(0.0, 3000.0, 100.0).expect("it never seized");
+    assert!((t - 25.0).abs() < 0.5, "{t} s");
+    // At a slow idle there is too little load on the bearings.
+    assert_eq!(seconds_to_seize(0.0, 730.0, 600.0), None);
+}
+
+#[test]
+fn a_healthy_engine_keeps_its_pressure() {
+    for rpm in [1210.0, 2500.0, 4500.0] {
+        for filter in [0.0, 1.0] {
+            for temp in [-6.0, 90.0, 125.0] {
+                let p = oil_pressure_bar(4.8, filter, rpm, temp);
+                assert!(p >= 0.5 && p <= 6.0, "{p} bar at {rpm} rpm, filter {filter}, {temp} °C");
+            }
+        }
+    }
+    assert_eq!(oil_pressure_bar(4.8, 1.0, 0.0, 20.0), 0.0);
+    assert_eq!(oil_pressure_bar(0.3, 1.0, 3000.0, 90.0), 0.0);
+}
+
+#[test]
+fn a_seized_engine_needs_all_its_pistons_and_rods_made_good() {
+    let new = [Some(1.0); 8];
+    assert!(!seized(false, new));
+    let mut ruined = new;
+    ruined[2] = Some(0.0);
+    assert!(seized(false, ruined));
+    // Taking the ruined one out does not free it.
+    let mut out = new;
+    out[2] = None;
+    assert!(seized(true, out));
+    assert!(!seized(true, new));
+    // One simply taken out of a sound engine does not seize it.
+    assert!(!seized(false, out));
 }

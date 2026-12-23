@@ -126,7 +126,7 @@ impl DrivetrainState {
 }
 
 /// Which wheel indices are driven in the current transfer mode (2WD = rear axle only).
-fn driven_wheels(mode: DriveMode) -> &'static [usize] {
+pub(crate) fn driven_wheels(mode: DriveMode) -> &'static [usize] {
     match mode {
         DriveMode::TwoWd => &[2, 3],
         _ => &[0, 1, 2, 3],
@@ -142,6 +142,8 @@ pub struct EngineInputs {
     pub drive_mode: DriveMode,
     pub starter_cranking: bool,
     pub filter_power: f32,
+    /// The crank is welded to its bearings and turns for nothing.
+    pub seized: bool,
 }
 
 /// One fixed-step update of engine speed, clutch lock, axle torque and per-wheel drive torque.
@@ -223,6 +225,9 @@ pub fn step_engine_and_clutch(
     }
 
     state.engine_omega = state.engine_omega.clamp(0.0, REDLINE_RPM * std::f32::consts::TAU / 60.0 * 1.05);
+    if input.seized {
+        state.engine_omega = 0.0;
+    }
     state.rpm = state.engine_omega * 60.0 / std::f32::consts::TAU;
     state.engaged = engaged;
 

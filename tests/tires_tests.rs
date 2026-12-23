@@ -110,6 +110,7 @@ fn flat_out_from_rest_reaches_40_kmh_in_4_to_7_seconds() {
             drive_mode: DriveMode::TwoWd,
             starter_cranking: false,
             filter_power: 1.0,
+            seized: false,
         };
         let mu = Surface::Asphalt.mu();
         drive.wheels = van.wheels;

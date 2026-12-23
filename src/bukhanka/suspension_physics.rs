@@ -373,16 +373,18 @@ fn step_dynamic_suspension_and_tires(
     }
     sim.surface = surface::sample(veh_pos.x, veh_pos.z, surf_state, mud);
 
+    let pedal = gearbox.map_or(sim.clutch, |g| g.pedal(sim.clutch));
     drivetrain::step_engine_and_clutch(
         &mut drive,
         drivetrain::EngineInputs {
             running: sim.running,
             throttle: sim.throttle,
-            clutch_pedal: gearbox.map_or(sim.clutch, |g| g.pedal(sim.clutch)),
+            clutch_pedal: pedal,
             gear: sim.gear,
             drive_mode: sim.drive_mode,
             starter_cranking: sim.starter_cranking,
             filter_power: engine_health,
+            seized: sim.seized,
         },
         wheel_fz,
         wheel_mu,
@@ -402,7 +404,12 @@ fn step_dynamic_suspension_and_tires(
         } else {
             foot_brake + if spec.is_front { 0.0 } else { hand_brake }
         };
-        drive.wheels[i].brake_torque = brake_torque;
+        // A seized engine holds the wheels it is geared to.
+        let locked = sim.seized
+            && sim.gear != 0
+            && pedal < 0.5
+            && drivetrain::driven_wheels(sim.drive_mode).contains(&i);
+        drive.wheels[i].brake_torque = brake_torque + if locked && installed { 4_000.0 } else { 0.0 };
 
         if !grounded[i] {
             // Free-spinning wheel in the air: no tire force, just drivetrain torque and inertia.

@@ -22,6 +22,7 @@ fn inputs(gear: i8, throttle: f32, clutch: f32) -> EngineInputs {
         drive_mode: DriveMode::TwoWd,
         starter_cranking: false,
         filter_power: 1.0,
+        seized: false,
     }
 }
 
@@ -331,4 +332,19 @@ fn full_throttle_launch_locks_the_clutch() {
         slip_rpm < 300.0,
         "clutch still slipping {slip_rpm:.0} rpm at {speed:.1} m/s under full throttle"
     );
+}
+
+#[test]
+fn a_seized_crank_does_not_turn() {
+    let mut drive = DrivetrainState::default();
+    let input = EngineInputs { starter_cranking: true, running: false, seized: true, ..inputs(0, 0.0, 0.0) };
+    for _ in 0..120 {
+        drivetrain::step_engine_and_clutch(&mut drive, input, [4_000.0; 4], [0.9; 4], 0.372, 1.0 / 60.0);
+    }
+    assert_eq!(drive.rpm, 0.0);
+    let free = EngineInputs { seized: false, ..input };
+    for _ in 0..120 {
+        drivetrain::step_engine_and_clutch(&mut drive, free, [4_000.0; 4], [0.9; 4], 0.372, 1.0 / 60.0);
+    }
+    assert!(drive.rpm > 100.0, "{}", drive.rpm);
 }

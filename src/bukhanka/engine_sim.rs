@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 
+use super::engine_heat::{CRANK_PARTS, bearing_wear_per_s, oil_pressure_bar, seized};
 use super::assets::{
     AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
     BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind,
@@ -11,7 +12,7 @@ use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition, gap_above, gear_parts, grinds};
 use super::surface::Surface;
 use super::wear::{
-    BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, oil_pressure_factor, worn,
+    BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, worn,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -455,8 +456,13 @@ fn step_umz417_engine(
     sim.spark_wire_short = shorted
         || bolts_q.iter().any(|b| b.name.contains("Battery") && b.tightness < 0.35);
 
+    // A seized engine turns again only with every piston and rod in and none of them ruined.
+    let crank = CRANK_PARTS.map(part_cond);
+    let whole = crank.iter().all(Option::is_some);
+    sim.seized = seized(sim.seized, crank);
+
     sim.missing_reason = if sim.seized {
-        "ENGINE SEIZED (Zero oil overheat)!".to_owned()
+        "ENGINE SEIZED! It needs new pistons and connecting rods.".to_owned()
     } else if reversed {
         "Battery is connected backwards!".to_owned()
     } else if !has_battery {
@@ -469,6 +475,8 @@ fn step_umz417_engine(
         "Missing Distributor or Distributor Cap!".to_owned()
     } else if dist_rotor_cond.is_none_or(|c| c < ROTOR_DEAD) {
         "Missing or burnt Distributor Rotor!".to_owned()
+    } else if !whole {
+        "Missing pistons or connecting rods!".to_owned()
     } else if !has_carb || !has_fuel_pump {
         "Missing Carburetor K-151 / Fuel Pump!".to_owned()
     } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < FUEL_FILTER_BLOCKED) {
@@ -571,12 +579,20 @@ fn step_umz417_engine(
             // Charging system if V-belt installed.
             sim.battery_volts = sim.battery_volts.lerp(if sim.charging { 13.8 } else { 11.7 }, dt * 0.8);
 
-            // Live oil pressure (bar): drops to zero when oil pan is dry or oil filter severely clogged!
-            let oil_ratio = (fluids.oil_liters / 3.5).clamp(0.0, 1.0);
-            let target_oil_p =
-                oil_ratio * oil_pressure_factor(sim.oil_filter_ok) * (1.2 + (sim.rpm / 3500.0) * 3.4);
-            sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(target_oil_p, dt * 3.0);
-            sim.oil_knocking = fluids.oil_liters < 0.6;
+            // The gauge lags a little; the bearings do not.
+            let pressure = oil_pressure_bar(fluids.oil_liters, sim.oil_filter_ok, sim.rpm, sim.coolant_temp_c);
+            sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(pressure, dt * 3.0);
+            let wear = bearing_wear_per_s(pressure, sim.rpm);
+            sim.oil_knocking = wear > 0.0 || fluids.oil_liters < 0.8;
+            if wear > 0.0 {
+                for name in CRANK_PARTS {
+                    if let Some(&e) = registry.parts_by_name.get(name)
+                        && let Ok((_, Some(mut c))) = parts_q.get_mut(e)
+                    {
+                        c.condition = (c.condition - wear * dt).max(0.0);
+                    }
+                }
+            }
 
             // Service parts wear by the road covered; loose surfaces choke the air filter sooner.
             let metres = sim.veh_speed.abs() * dt;
@@ -596,11 +612,6 @@ fn step_umz417_engine(
             let heat_out = ((sim.coolant_temp_c - 22.0) / 72.0).max(0.0) * (1.45 * cooling_eff + sim.veh_speed.abs() * 0.06);
             sim.coolant_temp_c = (sim.coolant_temp_c + (heat_in - heat_out) * dt).clamp(20.0, 138.0);
             sim.overheating = sim.coolant_temp_c > 105.0;
-
-            if sim.oil_knocking && sim.coolant_temp_c > 128.0 {
-                sim.seized = true;
-                sim.running = false;
-            }
         }
     } else {
         sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(0.0, dt * 2.5);

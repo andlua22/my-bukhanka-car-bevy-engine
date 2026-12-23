@@ -8,6 +8,7 @@ pub mod cargo;
 pub mod detach;
 pub mod drivetrain;
 pub mod effects;
+pub mod engine_heat;
 pub mod engine_sim;
 pub mod environment;
 pub mod flexible_wiring;
