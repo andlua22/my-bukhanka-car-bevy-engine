@@ -1474,6 +1474,8 @@ fn consumable_condition_label(name: &str) -> Option<&'static str> {
         "Part_UMZ417_DistributorRotor" => Some("Distributor Rotor"),
         "Part_UMZ417_V_Belt" => Some("Alternator/Fan V-Belt"),
         n if n.starts_with("Part_UMZ417_SparkPlug_") => Some("Spark Plug"),
+        n if n.starts_with("Part_UMZ417_Piston_") => Some("Piston"),
+        n if n.starts_with("Part_UMZ417_ConRod_") => Some("Connecting Rod"),
         "Part_Drive_InputShaft" => Some("Input Shaft"),
         "Part_Drive_CounterShaft" => Some("Countershaft"),
         "Part_Drive_OutputShaft" => Some("Output Shaft"),

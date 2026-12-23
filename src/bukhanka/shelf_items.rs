@@ -1,13 +1,16 @@
 //! The loose items Phase 0D adds to the workshop: the foot pump, the shelf spares and the chains.
 //!
-//! Unlike the older tools, their node origin is at the centre of the mesh bounds. They are only
-//! carried about: buying and fitting spares is Phase 4.
+//! Unlike the older tools, their node origin is at the centre of the mesh bounds. The spares and
+//! chains on the shelf are the shop's display: buying one gives a copy of it to carry off.
 
+use avian3d::prelude::RigidBody;
 use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 
+use super::assets::WorkshopSpawnQueue;
 use super::environment::{SHELF_HEIGHTS, SHELF_SIZE};
-use super::inventory::{ItemSizeClass, WorkshopKind};
+use super::inventory::{ItemSizeClass, PhysicalItem, WorkshopKind};
+use super::orders::shop_price;
 
 pub struct ShelfItem {
     pub node: &'static str,
@@ -123,6 +126,77 @@ impl ShelfItem {
         // Set down a few millimetres high, so that it does not start inside the board.
         Transform::from_translation(self.rests_on + Vec3::Y * (rest.half_height + 0.005))
             .with_rotation(Quat::from_rotation_y(self.yaw) * rest.rotation)
+    }
+}
+
+/// A thing on the shelf that is looked at and paid for, not carried.
+#[derive(Component, Debug, Clone)]
+pub struct ShopDisplay {
+    pub node: String,
+    pub label: String,
+    pub price: i32,
+}
+
+/// Name a bought thing keeps in saves: `spawned:<kind>:<n>`.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct SpawnedId(pub String);
+
+/// How many things have been bought, so that no two share an id.
+#[derive(Resource, Debug, Default)]
+pub struct ShopState {
+    pub bought: u32,
+}
+
+/// Turns the priced things on the shelf, as the workshop loads them, into displays.
+pub(crate) fn stock_shelves(
+    mut commands: Commands,
+    loaded: Query<(Entity, &Name, &PhysicalItem), (Added<PhysicalItem>, Without<SpawnedId>)>,
+) {
+    for (entity, name, item) in &loaded {
+        let Some(price) = shop_price(name) else {
+            continue;
+        };
+        let display = ShopDisplay { node: name.to_string(), label: item.label.clone(), price };
+        commands.entity(entity).remove::<PhysicalItem>().insert((display, RigidBody::Static));
+    }
+}
+
+/// Puts a new copy of a displayed thing into the workshop queue, to fall at `at`.
+pub fn deliver(
+    commands: &mut Commands,
+    queue: &mut WorkshopSpawnQueue,
+    shop: &mut ShopState,
+    display: &ShopDisplay,
+    models: impl Iterator<Item = Entity>,
+    at: Vec3,
+) {
+    shop.bought += 1;
+    let kind = display.node.trim_start_matches("Item_Spare_").to_lowercase();
+    let bought = commands
+        .spawn((
+            Name::new(display.node.clone()),
+            SpawnedId(format!("spawned:{kind}:{}", shop.bought)),
+            Transform::from_translation(at),
+            Visibility::default(),
+        ))
+        .id();
+    for model in models {
+        let copy = commands
+            .entity(model)
+            .clone_and_spawn_with_opt_out(|cloner| {
+                cloner.linked_cloning(true);
+            })
+            .id();
+        commands.entity(copy).insert(ChildOf(bought));
+    }
+    queue.entities.push((display.node.clone(), bought));
+}
+
+pub struct ShopPlugin;
+
+impl Plugin for ShopPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ShopState>().add_systems(Update, stock_shelves);
     }
 }
 

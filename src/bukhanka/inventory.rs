@@ -21,13 +21,15 @@ use super::fluids::{
     FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
     spawn_pour_stream,
 };
-use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
+use super::gearbox_sim::{PartAssemblySocket, PartCondition, check_removal_interlock, spawn_assembly_socket};
+use super::orders::OrdersState;
+use super::wear::{interchangeable, kind_of};
 use super::detach::{
     DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, guard_released_items,
     item_material, let_go, loose_layers,
 };
 use super::messages::{PartDetached, PartInstalled};
-use super::shelf_items::{RestPose, rest_pose, shelf_item};
+use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
 use super::wheels::{index_of, is_tyre, is_wheel, rim_of, tyre_of};
 
@@ -304,6 +306,8 @@ pub enum InteractKind {
     Bolt,
     Part,
     Connector,
+    /// A display on the shop shelf.
+    ShopItem,
     Hinge,
     DoorHandle,
     Gate,
@@ -331,6 +335,9 @@ impl Plugin for PhysicalInventoryPlugin {
             .init_resource::<super::vehicle_mass::VehicleMassReadout>()
             .init_resource::<Harness>()
             .init_resource::<HeldCable>()
+            .init_resource::<OrdersState>()
+            .init_resource::<ShopState>()
+            .init_resource::<WorkshopSpawnQueue>()
             .add_systems(
                 Update,
                 (
@@ -786,6 +793,7 @@ fn place_workshop_props(
     children_q: Query<&Children>,
     nodes_q: Query<(Option<&Name>, Option<&Transform>, Option<&Aabb>)>,
     hulls: HullSources,
+    bought_q: Query<&Transform, With<SpawnedId>>,
 ) {
     if queue.entities.is_empty() {
         return;
@@ -794,6 +802,10 @@ fn place_workshop_props(
     for (name, ent) in items {
         let (kind, mass, vol, size, fluid_opt) = classify_workshop_item(&name);
         let shelf = shelf_item(&name);
+        // A spare on the shelf or just bought is new.
+        if let (Some(item), Some(_)) = (shelf, kind_of(&name)) {
+            commands.entity(ent).insert(PartCondition { label: item.label, condition: 1.0 });
+        }
         let (col_sz, transform) = if let Some(item) = shelf {
             let (col_sz, rest) = rest_pose(item, mesh_size(ent, &children_q, &nodes_q));
             commands.entity(ent).insert(rest);
@@ -818,6 +830,10 @@ fn place_workshop_props(
         });
         let lowest = |c: &Collider| c.aabb(Vec3::ZERO, transform.rotation, 0.0).min.y;
         let mut transform = transform;
+        // A bought one appears in front of the shelf, not in the display's place.
+        if let Ok(at) = bought_q.get(ent) {
+            transform.translation = at.translation;
+        }
         transform.translation.y += lowest(&Collider::cuboid(col_sz.x, col_sz.y, col_sz.z)) - lowest(&body.collider);
 
         // Unparent from GLB scene root so each item is an independent world-space RigidBody!
@@ -1042,6 +1058,15 @@ struct MechQueries<'w, 's> {
     wiring: Option<Res<'w, FlexibleWiringState>>,
     cables_q: Query<'w, 's, &'static DynamicWireCable>,
     plugs_q: Query<'w, 's, &'static CablePlug>,
+    orders: ResMut<'w, OrdersState>,
+    shop: ResMut<'w, ShopState>,
+    queue: ResMut<'w, WorkshopSpawnQueue>,
+    displays_q: Query<'w, 's, (&'static ShopDisplay, &'static Children, &'static GlobalTransform)>,
+    names_q: Query<'w, 's, &'static Name>,
+    cond_q: Query<'w, 's, &'static mut PartCondition>,
+    coms_q: Query<'w, 's, &'static CenterOfMass>,
+    lying_q: Query<'w, 's, (Entity, &'static GlobalTransform), With<PhysicalItem>>,
+    stores_q: Query<'w, 's, &'static mut StorageContainer>,
     hinges_q: Query<'w, 's, &'static mut HingePart>,
     gates_q: Query<'w, 's, &'static mut GarageGate>,
     hooks_q: Query<'w, 's, (&'static mut WorkLampHook, &'static GlobalTransform)>,
@@ -1139,6 +1164,10 @@ fn handle_wire_click(
             hands.push_sfx(MechanicSfx::ErrorBuzz);
         }
     }
+}
+
+fn is_tyre_display(node: &str) -> bool {
+    node.starts_with("Item_Spare_Tire_")
 }
 
 /// Chains in the hand go over a tyred wheel; Shift with empty hands takes them off again. True when
@@ -1914,7 +1943,13 @@ fn handle_mechanic_interactions(
                     && is_tyre(&asm.part_name)
                     && (mq.tyres_q.contains(held) || mq.parts_q.get(held).is_ok_and(|p| is_tyre(&p.name)))
             });
-            if stand_in.is_none() && other_tyre.is_none() && hands.main_hand != Some(asm.part_entity) {
+            // Any service part of the socket's sort goes in: the van's own goes back on with the
+            // new one's condition, and the hand's is left, worn, where the old one lay.
+            let spare = hands.main_hand.filter(|&held| {
+                held != asm.part_entity
+                    && mq.names_q.get(held).is_ok_and(|n| interchangeable(n, &asm.part_name))
+            });
+            if stand_in.is_none() && other_tyre.is_none() && spare.is_none() && hands.main_hand != Some(asm.part_entity) {
                 hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
@@ -1931,6 +1966,7 @@ fn handle_mechanic_interactions(
             // Where the wheel of this place lies now is where the stand-in will be left.
             let left_at = stand_in
                 .or(other_tyre)
+                .or(spare)
                 .and_then(|_| mq.globals_q.get(part_ent).ok())
                 .map(|g| g.compute_transform());
             commands.entity(part_ent).remove::<(CargoLocked, LooseComponents)>();
@@ -1949,6 +1985,10 @@ fn handle_mechanic_interactions(
             if let Some(parent) = mount_parent {
                 commands.entity(parent).add_child(part_ent);
             }
+            // Where the old service part was packed, if it was.
+            let packed = spare
+                .and_then(|_| mq.items_q.get(part_ent).ok())
+                .and_then(|(item, ..)| item.stowed_in);
             // `mount_tf` is the closed pose of a door or lid.
             if let Ok(mut h) = mq.hinges_q.get_mut(part_ent) {
                 (h.is_open, h.progress) = (false, 0.0);
@@ -1994,6 +2034,36 @@ fn handle_mechanic_interactions(
                 }
                 let_go(&mut commands, held, at);
                 hands.notify("Tyre on the rim; the one that was there lies where it was.");
+                return;
+            }
+            if let (Some(held), Some(at)) = (spare, left_at) {
+                if let Ok([mut fitted, mut taken]) = mq.cond_q.get_many_mut([part_ent, held]) {
+                    std::mem::swap(&mut fitted.condition, &mut taken.condition);
+                }
+                match packed.and_then(|bag| Some((bag, mq.stores_q.get_mut(bag).ok()?))) {
+                    // The old one was in a bag: the other takes its place there.
+                    Some((bag, mut store)) => {
+                        for slot in store.stored_items.iter_mut().filter(|e| **e == part_ent) {
+                            *slot = held;
+                        }
+                        if let Ok((mut item, _, vis, _)) = mq.items_q.get_mut(held) {
+                            item.stowed_in = Some(bag);
+                            if let Some(mut vis) = vis {
+                                *vis = Visibility::Hidden;
+                            }
+                        }
+                    }
+                    // Middle to middle: some parts' origins lie well outside them.
+                    None => {
+                        let middle = |e| mq.coms_q.get(e).map_or(Vec3::ZERO, |com| com.0);
+                        let mut at = at;
+                        at.translation = at.transform_point(middle(part_ent)) - at.rotation * middle(held);
+                        let_go(&mut commands, held, at);
+                    }
+                }
+                let pct = mq.cond_q.get(part_ent).map_or(100, |c| c.pct());
+                let what = if pct >= 100 { format!("New {part_label}") } else { format!("{part_label} ({pct}%)") };
+                hands.notify(format!("{what} fitted; the old one is where this one was."));
                 return;
             }
             if let (Some(held), Some(at)) = (stand_in, left_at) {
@@ -2081,6 +2151,36 @@ fn handle_mechanic_interactions(
         }
         InteractKind::Bolt => {
             // Handled above with continuous hold-to-turn & thread extraction.
+        }
+        InteractKind::ShopItem => {
+            let Ok((display, models, at)) = mq.displays_q.get(t_ent) else {
+                return;
+            };
+            if !mq.orders.spend(display.price) {
+                hands.notify(format!("Not enough money: {} costs {} ₴.", display.label, display.price));
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
+            // Out from the shelf, towards the room; a tyre needs more of it.
+            let out = if is_tyre_display(&display.node) { 0.9 } else { 0.55 };
+            let mut at = at.translation() + Vec3::new(-out, 0.05, 0.0);
+            // On top of whatever already lies there, not inside it.
+            let taken = |at: Vec3| {
+                mq.lying_q.iter().any(|(e, g)| {
+                    let off = g.translation() - at;
+                    off.xz().length() < 0.45
+                        && off.y.abs() < 0.25
+                        && mq.items_q.get(e).is_ok_and(|(item, ..)| item.stowed_in.is_none())
+                })
+            };
+            for _ in 0..6 {
+                if taken(at) {
+                    at.y += 0.3;
+                }
+            }
+            deliver(&mut commands, &mut mq.queue, &mut mq.shop, display, models.iter(), at);
+            hands.notify(format!("Bought {} for {} ₴ — {} ₴ left.", display.label, display.price, mq.orders.money_uah));
+            hands.push_sfx(MechanicSfx::SwitchClick);
         }
         InteractKind::Connector => handle_wire_click(t_ent, &mut mq, &mut hands, &registry, cam_q.single().ok()),
         InteractKind::FluidPoint => {

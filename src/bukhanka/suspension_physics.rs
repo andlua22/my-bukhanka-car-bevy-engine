@@ -341,8 +341,8 @@ fn step_dynamic_suspension_and_tires(
 
     // PASS 2: drivetrain -> per-wheel torque, then a real slip-based tire model.
     let braking = sim.driving_mode && (keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown));
-    let filter_pwr = (0.55 + sim.air_filter_ok * 0.45).clamp(0.55, 1.0)
-        * (0.45 + sim.fuel_filter_ok * 0.55).clamp(0.45, 1.0);
+    let engine_health =
+        super::wear::torque_factor(sim.air_filter_ok, sim.fuel_filter_ok, drive.rpm, sim.misfire_count);
 
     // Friction coefficient per wheel from the real surface under that wheel:
     // asphalt / wet / dirt / grass / mud / packed snow / deep snow / ice comes from `surface.rs`,
@@ -381,7 +381,7 @@ fn step_dynamic_suspension_and_tires(
             gear: sim.gear,
             drive_mode: sim.drive_mode,
             starter_cranking: sim.starter_cranking,
-            filter_power: filter_pwr,
+            filter_power: engine_health,
         },
         wheel_fz,
         wheel_mu,

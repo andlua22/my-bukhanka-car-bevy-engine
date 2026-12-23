@@ -30,6 +30,8 @@ pub mod tire_physics;
 pub mod tyre_audio;
 pub mod ui;
 pub mod vehicle_mass;
+pub mod belt_audio;
+pub mod wear;
 pub mod wheels;
 
 use avian3d::prelude::*;
@@ -75,6 +77,8 @@ impl Plugin for BukhankaGamePlugin {
                 effects::EffectsPlugin,
                 impact_audio::ImpactAudioPlugin,
                 tyre_audio::TyreAudioPlugin,
+                belt_audio::BeltAudioPlugin,
+                shelf_items::ShopPlugin,
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,

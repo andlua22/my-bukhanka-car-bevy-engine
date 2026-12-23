@@ -63,6 +63,34 @@ pub struct OrdersState {
     pub next_job_in: f32,
 }
 
+impl OrdersState {
+    /// Pays `price` out of the wallet. Nothing is taken when there is not enough.
+    pub fn spend(&mut self, price: i32) -> bool {
+        let can = price >= 0 && self.money_uah >= price;
+        if can {
+            self.money_uah -= price;
+        }
+        can
+    }
+}
+
+/// What the garage shelf sells, by the node of its display item, in hryvnias.
+pub fn shop_price(node: &str) -> Option<i32> {
+    Some(match node {
+        "Item_Spare_SparkPlug" => 60,
+        "Item_Spare_FuelFilter" => 80,
+        "Item_Spare_Rotor" => 90,
+        "Item_Spare_OilFilter" => 120,
+        "Item_Spare_AirFilter" => 180,
+        "Item_Spare_VBelt" => 200,
+        "Item_Spare_Piston" => 350,
+        "Item_Spare_ConRod" => 400,
+        "Item_Spare_Chains" => 600,
+        "Item_Spare_Tire_Summer" | "Item_Spare_Tire_Winter" | "Item_Spare_Tire_Studded" => 900,
+        _ => return None,
+    })
+}
+
 impl Default for OrdersState {
     fn default() -> Self {
         Self {

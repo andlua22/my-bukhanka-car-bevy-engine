@@ -969,6 +969,7 @@ fn update_socket_ghost_visuals(
     let held_part_name = hands
         .main_hand
         .and_then(|e| parts_q.get(e).ok().map(|p| p.name.clone()));
+    let held_node = hands.main_hand.and_then(|e| gcq.names_q.get(e).ok()).map(Name::as_str);
     let holding_any_part = hands
         .main_hand
         .and_then(|e| items_q.get(e).ok())
@@ -1042,6 +1043,7 @@ fn update_socket_ghost_visuals(
         let dist = cam_pos.distance(sgtf.translation());
         let is_aimed = target.entity == Some(se);
         let is_match = held_part_name.as_deref() == Some(asm.part_name.as_str())
+            || held_node.is_some_and(|n| super::wear::fits_socket(n, &asm.part_name))
             || (super::wheels::is_wheel(&asm.part_name)
                 && held_part_name.as_deref().is_some_and(super::wheels::is_wheel));
 

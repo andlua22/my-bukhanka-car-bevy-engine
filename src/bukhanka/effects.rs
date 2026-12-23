@@ -496,7 +496,7 @@ fn emit_engine_and_tire_particles(
         let back_dir = root_tf.back().as_vec3();
         let mat = if fluids.oil_liters < 1.2 {
             assets.smoke_blue.clone()
-        } else if sim.choke > 0.5 || sim.coolant_temp_c < 45.0 {
+        } else if sim.choke > 0.5 || sim.mixture_rich > 0.6 || sim.coolant_temp_c < 45.0 {
             assets.smoke_dark.clone()
         } else {
             assets.smoke_white.clone()

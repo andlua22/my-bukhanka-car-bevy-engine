@@ -8,6 +8,10 @@ use super::environment::{MudPatchZones, is_in_mud};
 use super::fluids::{FuelTankSelect, VehicleFluids};
 use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition};
+use super::surface::Surface;
+use super::wear::{
+    BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, oil_pressure_factor, worn,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriveMode {
@@ -79,6 +83,10 @@ pub struct EngineSimState {
     pub air_filter_ok: f32,
     pub fuel_filter_ok: f32,
     pub oil_filter_ok: f32,
+    /// Condition of the fitted V-belt, 0 without one.
+    pub belt_condition: f32,
+    /// How far a clogged air filter has richened the mixture, 0..1.
+    pub mixture_rich: f32,
     pub sputtering: bool,
     pub fan_angle: f32,
     pub cam_g_sway: Vec2,
@@ -134,6 +142,8 @@ impl Default for EngineSimState {
             air_filter_ok: 1.0,
             fuel_filter_ok: 1.0,
             oil_filter_ok: 1.0,
+            belt_condition: 1.0,
+            mixture_rich: 0.0,
             sputtering: false,
             fan_angle: 0.0,
             cam_g_sway: Vec2::ZERO,
@@ -355,9 +365,13 @@ fn step_umz417_engine(
     let has_carb = part_ok("Part_UMZ417_Carburetor_K151");
     let has_fuel_pump = part_ok("Part_UMZ417_FuelPump_Mech");
     let v_belt_cond = part_cond("Part_UMZ417_V_Belt");
-    sim.has_v_belt = v_belt_cond.is_some_and(|c| c >= 0.15);
+    sim.belt_condition = v_belt_cond.unwrap_or(0.0);
+    sim.has_v_belt = sim.belt_condition >= BELT_BROKEN;
 
-    sim.air_filter_ok = part_cond("Part_UMZ417_AirFilter_Element").unwrap_or(0.0);
+    let air = part_cond("Part_UMZ417_AirFilter_Element");
+    sim.air_filter_ok = air.unwrap_or(0.0);
+    // Without an element the engine gulps freely; a clogged one starves it of air.
+    sim.mixture_rich = air.map_or(0.0, |c| 1.0 - c);
     sim.fuel_filter_ok = part_cond("Part_UMZ417_FuelFilter").unwrap_or(0.0);
     sim.oil_filter_ok = part_cond("Part_UMZ417_OilFilter_Cartridge").unwrap_or(0.0);
 
@@ -365,7 +379,7 @@ fn step_umz417_engine(
     for i in 1..=4 {
         let plug_cond = part_cond(&format!("Part_UMZ417_SparkPlug_{i}"));
         let lead = harness.made(&format!("Conn_Dist_{i}"), &format!("Conn_SparkPlug_{i}"));
-        if plug_cond.is_none_or(|c| c < 0.15) || !lead {
+        if plug_cond.is_none_or(|c| c < PLUG_DEAD) || !lead {
             missing_sparks += 1;
         }
     }
@@ -386,11 +400,11 @@ fn step_umz417_engine(
         "Missing Ignition Coil or its wires!".to_owned()
     } else if !has_dist_body || !has_dist_cap {
         "Missing Distributor or Distributor Cap!".to_owned()
-    } else if dist_rotor_cond.is_none_or(|c| c < 0.08) {
+    } else if dist_rotor_cond.is_none_or(|c| c < ROTOR_DEAD) {
         "Missing or burnt Distributor Rotor!".to_owned()
     } else if !has_carb || !has_fuel_pump {
         "Missing Carburetor K-151 / Fuel Pump!".to_owned()
-    } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < 0.05) {
+    } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < FUEL_FILTER_BLOCKED) {
         "Missing or completely clogged Fuel Filter!".to_owned()
     } else if fluids.active_fuel_liters() <= 0.02 {
         format!("No fuel ({})!", fluids.fuel_valve.label())
@@ -400,10 +414,8 @@ fn step_umz417_engine(
         String::new()
     };
 
-    // Missing or clogged Air/Fuel filter reduces power and causes sputtering!
-    let air_mul = if sim.air_filter_ok <= 0.01 { 0.80 } else { (0.45 + sim.air_filter_ok * 0.55).clamp(0.45, 1.0) };
-    let fuel_mul = (0.35 + sim.fuel_filter_ok * 0.65).clamp(0.35, 1.0);
-    sim.sputtering = sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25);
+    // Dirty filters and a dead cylinder make it run lumpy; `wear::torque_factor` takes the power.
+    sim.sputtering = sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25 || missing_sparks > 0);
 
     // Starter cranking draws battery volts and catches engine when all checks pass.
     let want_gas = sim.driving_mode && (keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp));
@@ -459,21 +471,22 @@ fn step_umz417_engine(
         if !sim.ignition_on || sim.seized || !sim.missing_reason.is_empty() {
             sim.running = false;
         } else {
-            // Crank speed is produced by `drivetrain` (torque curve + clutch + wheels). Choke,
-            // misfires and dirty filters still matter: they scale the torque and add a sputter wave.
+            // Crank speed is produced by `drivetrain` (torque curve + clutch + wheels); what is
+            // added here is the roughness the tachometer and the ear get.
             let sputter_wave = if sim.sputtering {
                 ((time.elapsed_secs() * 9.5).sin() * 0.5 + (time.elapsed_secs() * 21.0).cos() * 0.5) * 90.0
             } else {
                 0.0
             };
             sim.rpm = (drive.rpm + sputter_wave - sim.misfire_count as f32 * 55.0).max(0.0);
-            let _ = (air_mul, fuel_mul);
 
-            // Real stall: clutch dumped in gear while the crank drops under its idle floor.
+            // Real stall: clutch dumped in gear while the crank drops under its idle floor. The
+            // tachometer's wave is not part of it.
+            let crank = drive.rpm - sim.misfire_count as f32 * 55.0;
             if sim.gear != 0
                 && sim.clutch < 0.5
                 && sim.throttle < 0.15
-                && sim.rpm < 420.0
+                && crank < 420.0
                 && !sim.starter_cranking
             {
                 sim.running = false;
@@ -481,7 +494,9 @@ fn step_umz417_engine(
             }
 
             // Fuel consumption by RPM / throttle / choke (liters/sec).
-            let lps = (0.00028 + (sim.rpm / 4500.0) * 0.0018) * (0.85 + sim.throttle * 1.4 + sim.choke * 0.35);
+            let lps = (0.00028 + (sim.rpm / 4500.0) * 0.0018)
+                * (0.85 + sim.throttle * 1.4 + sim.choke * 0.35)
+                * (1.0 + 0.35 * sim.mixture_rich);
             if !fluids.consume_active_fuel(lps * dt) {
                 sim.running = false;
             }
@@ -491,30 +506,18 @@ fn step_umz417_engine(
 
             // Live oil pressure (bar): drops to zero when oil pan is dry or oil filter severely clogged!
             let oil_ratio = (fluids.oil_liters / 3.5).clamp(0.0, 1.0);
-            let oil_filter_mul = if sim.oil_filter_ok <= 0.05 { 0.85 } else { 0.65 + sim.oil_filter_ok * 0.35 };
-            let target_oil_p = oil_ratio * oil_filter_mul * (1.2 + (sim.rpm / 3500.0) * 3.4);
+            let target_oil_p =
+                oil_ratio * oil_pressure_factor(sim.oil_filter_ok) * (1.2 + (sim.rpm / 3500.0) * 3.4);
             sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(target_oil_p, dt * 3.0);
             sim.oil_knocking = fluids.oil_liters < 0.6;
 
-            // Gradual realistic consumable wear while running (faster dust wear off-road!).
-            let rpm_load = 0.35 + (sim.rpm / 4000.0) * 0.9;
-            let offroad_dust = if sim.veh_pos.z > 10.0 { 2.5 + sim.mud_factor * 2.0 } else { 1.0 };
-            for (p, pc_opt) in &mut parts_q {
-                if !p.installed {
-                    continue;
-                }
-                if let Some(mut pc) = pc_opt {
-                    let rate = match p.name.as_str() {
-                        "Part_UMZ417_AirFilter_Element" => 0.00022 * rpm_load * offroad_dust,
-                        "Part_UMZ417_OilFilter_Cartridge" => 0.00018 * rpm_load * if sim.oil_knocking { 3.5 } else { 1.0 },
-                        "Part_UMZ417_FuelFilter" => 0.00020 * rpm_load,
-                        "Part_UMZ417_DistributorRotor" => 0.00014 * rpm_load,
-                        "Part_UMZ417_V_Belt" => 0.00016 * rpm_load,
-                        n if n.starts_with("Part_UMZ417_SparkPlug_") => 0.00012 * rpm_load * if sim.choke > 0.6 { 1.8 } else { 1.0 },
-                        _ => 0.0,
-                    };
-                    if rate > 0.0 {
-                        pc.condition = (pc.condition - rate * dt).max(0.0);
+            // Service parts wear by the road covered; loose surfaces choke the air filter sooner.
+            let metres = sim.veh_speed.abs() * dt;
+            let dusty = matches!(sim.surface, Surface::Dirt | Surface::Grass) && ground.wetness < 0.5;
+            if metres > 0.0 {
+                for (p, pc) in &mut parts_q {
+                    if let (true, Some(mut pc), Some(kind)) = (p.installed, pc, kind_of(&p.name)) {
+                        pc.condition = worn(pc.condition, kind, metres, dusty);
                     }
                 }
             }

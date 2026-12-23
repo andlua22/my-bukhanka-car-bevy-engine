@@ -25,6 +25,8 @@ use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
 use super::gearbox_sim::{PartAssemblySocket, PartCondition};
+use super::shelf_items::ShopDisplay;
+use super::wear::fits_socket;
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, PhysicalItem, SimLayer, StorageContainer,
     WorkshopKind,
@@ -75,10 +77,11 @@ impl Plugin for FirstPersonPlayerPlugin {
         ))
         .init_resource::<LookCaptureState>()
         .add_systems(Startup, spawn_first_person_player)
+        // Ahead of everything that reads clicks: the one that takes the pointer back is spent on it.
+        .add_systems(PreUpdate, manage_cursor_capture.after(bevy::input::InputSystems))
         .add_systems(
             Update,
             (
-                manage_cursor_capture,
                 update_player_controls.in_set(TnuaUserControlsSystems),
                 update_interaction_raycast,
             ),
@@ -185,7 +188,7 @@ fn spawn_first_person_player(
 
 fn manage_cursor_capture(
     keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut focus_ev: MessageReader<WindowFocused>,
     mut capture: ResMut<LookCaptureState>,
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
@@ -206,6 +209,7 @@ fn manage_cursor_capture(
         && !bevy_atmos::editor::open()
     {
         capture.captured = true;
+        mouse.clear_just_pressed(MouseButton::Left);
     }
 
     let want_capture = capture.captured && !capture.menu_open && !bevy_atmos::editor::open();
@@ -476,6 +480,9 @@ struct RaycastWorldQueries<'w, 's> {
     bolts_q: Query<'w, 's, &'static BoltSocket>,
     conns_q: Query<'w, 's, &'static WiringConnector>,
     plugs_q: Query<'w, 's, &'static CablePlug>,
+    displays_q: Query<'w, 's, &'static ShopDisplay>,
+    names_q: Query<'w, 's, &'static Name>,
+    conds_q: Query<'w, 's, &'static PartCondition>,
     harness: Res<'w, Harness>,
     held_cable: Res<'w, HeldCable>,
     items_q: Query<'w, 's, (&'static PhysicalItem, Option<&'static FluidContainer>, Option<&'static StorageContainer>)>,
@@ -569,12 +576,19 @@ fn update_interaction_raycast(
     let mut all_hits = spatial_query.ray_hits(origin, dir, max_dist, 128, true, &filter);
     all_hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
 
+    // What goes into a socket: its own part, or a service part or tyre of its sort.
+    let fits = |held: Entity, a: &PartAssemblySocket| {
+        held == a.part_entity || rq.names_q.get(held).is_ok_and(|n| fits_socket(n, &a.part_name))
+    };
     let holding_part = hands
         .main_hand
         .and_then(|e| rq.items_q.get(e).ok())
         .is_some_and(|(p, _, _)| p.kind == WorkshopKind::VehiclePart);
-    // Re-install sockets are ONLY interactable (and visible) while a part is actually in the hands.
-    all_hits.retain(|h| holding_part || rq.asm_q.get(h.entity).is_err());
+    // Re-install sockets are ONLY interactable (and visible) while a part is actually in the hands,
+    // and to a thing off the shelf only those that take it.
+    all_hits.retain(|h| {
+        rq.asm_q.get(h.entity).map_or(true, |a| holding_part || hands.main_hand.is_some_and(|held| fits(held, a)))
+    });
     // The part a hit belongs to. A `Col_*` proxy is a node with a primitive child, both of them
     // sensors, so the part can be two levels up.
     let part_of = |mut e: Entity| -> Option<Entity> {
@@ -588,7 +602,7 @@ fn update_interaction_raycast(
     };
     // The held part's own socket wins over the others its sphere overlaps: the gears sit 4 cm
     // apart under the larger socket of the top cover.
-    let own_socket = |e: Entity| rq.asm_q.get(e).is_ok_and(|a| hands.main_hand == Some(a.part_entity));
+    let own_socket = |e: Entity| rq.asm_q.get(e).is_ok_and(|a| hands.main_hand.is_some_and(|h| fits(h, a)));
     if all_hits.iter().any(|h| own_socket(h.entity)) {
         all_hits.retain(|h| own_socket(h.entity) || rq.asm_q.get(h.entity).is_err());
     }
@@ -748,6 +762,13 @@ fn update_interaction_raycast(
         .main_hand
         .and_then(|e| rq.items_q.get(e).ok().map(|(p, _, _)| p.kind));
     let occlude = !sim.driving_mode;
+    // The element lies wholly inside the pick volume of its housing: with the lid off it is the
+    // element that is meant, not the housing around it or the bolts under it.
+    let open_housing = rq
+        .registry
+        .parts_by_name
+        .get("Part_UMZ417_AirFilter_Lid")
+        .is_some_and(|&lid| rq.parts_q.get(lid).is_ok_and(|(p, _)| !p.installed));
     let mut solid_blocked = false;
     let mut panels: Vec<Entity> = Vec::new();
     let mut first_hard_prio: Option<(Entity, f32)> = None;
@@ -770,6 +791,12 @@ fn update_interaction_raycast(
                 break;
             }
             if !sim.driving_mode {
+                if open_housing
+                    && rq.parts_q.get(c).is_ok_and(|(p, _)| p.installed && p.name == "Part_UMZ417_AirFilter_Element")
+                {
+                    kind_prio = Some((c, 0, true));
+                    break;
+                }
                 if rq.bolts_q.get(c).is_ok() {
                     kind_prio = Some((c, 2, true));
                     break;
@@ -995,8 +1022,8 @@ fn update_interaction_raycast(
             };
             return;
         }
-        if holding_part
-            && let Ok(asm) = rq.asm_q.get(cur)
+        if let Ok(asm) = rq.asm_q.get(cur)
+            && (holding_part || hands.main_hand.is_some_and(|held| fits(held, asm)))
         {
             let title = socket_hint
                 .label
@@ -1198,6 +1225,10 @@ fn update_interaction_raycast(
                     .sum();
                 sub = format!("{} items ({:.1}/{:.1} kg)  |  F: Pack/Unpack  |  B: Wear", sc.stored_items.len(), kg, sc.max_kg);
             }
+            // A part off the van says how far gone it is, so a worn one is not taken for new.
+            if let Ok(condition) = rq.conds_q.get(cur) {
+                sub = format!("Cond {}%  |  {sub}", condition.pct());
+            }
             if item.kind.is_jack() || item.label.contains("Jack") {
                 sub.push_str("  |  G: Pump · Shift+G: Lower");
             }
@@ -1209,6 +1240,15 @@ fn update_interaction_raycast(
                 title: item.label.clone(),
                 subtitle: sub,
                 kind: InteractKind::Item,
+            };
+            return;
+        }
+        if let Ok(display) = rq.displays_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: display.label.clone(),
+                subtitle: format!("Shop: {} ₴ | E / Click: Buy", display.price),
+                kind: InteractKind::ShopItem,
             };
             return;
         }
@@ -2675,5 +2715,165 @@ mod tests {
         // The distributor end of lead 2 is not in this rig, so ask by the plug it is on now.
         assert_eq!(harness(&r).ends_at("Conn_SparkPlug_1").count(), 1);
         assert_eq!(look(&mut r, 0).entity, Some(dist));
+    }
+
+    #[test]
+    fn a_click_on_the_shelf_buys_one_and_never_on_credit() {
+        use crate::bukhanka::orders::OrdersState;
+        use crate::bukhanka::shelf_items::{ShopDisplay, SpawnedId};
+        let mut r = Rig::new();
+        let origin = add_workshop(&mut r);
+        r.app.add_systems(Update, crate::bukhanka::shelf_items::stock_shelves);
+        r.run(5);
+        let display = named(&mut r, "Item_Spare_SparkPlug");
+        assert!(r.app.world().get::<ShopDisplay>(display).is_some() && r.app.world().get::<PhysicalItem>(display).is_none());
+        let money = |r: &Rig| r.app.world().resource::<OrdersState>().money_uah;
+        let bought = |r: &mut Rig| {
+            let mut q = r.app.world_mut().query::<(Entity, &SpawnedId, Option<&PhysicalItem>)>();
+            q.iter(r.app.world()).map(|(e, id, item)| (e, id.0.clone(), item.is_some())).collect::<Vec<_>>()
+        };
+
+        let at = r.global(display).translation;
+        let t = r.aim(origin, at + Vec3::new(-0.6, 0.6, 0.0), at);
+        assert_eq!((t.kind, t.entity), (InteractKind::ShopItem, Some(display)), "{t:?}");
+        assert!(t.subtitle.contains("60 ₴"), "{t:?}");
+        r.click();
+        r.run(5);
+        assert_eq!(money(&r), 850 - 60, "one click, one charge");
+        let new = bought(&mut r);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!((new[0].1.as_str(), new[0].2), ("spawned:sparkplug:1", true));
+        assert_eq!(r.app.world().get::<PartCondition>(new[0].0).map(|c| c.condition), Some(1.0));
+
+        // Another one, before the first is moved: it arrives on top of it, not inside it.
+        r.aim(origin, at + Vec3::new(-0.6, 0.6, 0.0), at);
+        r.click();
+        r.run(1);
+        let two = bought(&mut r);
+        assert_eq!((two.len(), money(&r)), (2, 850 - 120), "{two:?}");
+        let (a, b) = (r.global(two[0].0).translation, r.global(two[1].0).translation);
+        assert!((a.y - b.y).abs() > 0.2, "{a} {b}");
+
+        r.app.world_mut().resource_mut::<OrdersState>().money_uah = 59;
+        r.aim(origin, at + Vec3::new(-0.6, 0.6, 0.0), at);
+        r.click();
+        r.run(5);
+        assert_eq!(money(&r), 59);
+        assert_eq!(bought(&mut r).len(), 2);
+    }
+
+    #[test]
+    fn a_new_filter_goes_into_the_old_ones_place_and_takes_its_name() {
+        use crate::bukhanka::gearbox_sim::spawn_assembly_socket;
+        let mut r = Rig::new();
+        let (root, spot) = (r.root, Vec3::new(-8.0, 1.0, 0.0));
+        // The van's own filter, off and lying away, and a socket where it was.
+        let lay = Vec3::new(-8.0, 1.0, 3.0);
+        let old = r
+            .app
+            .world_mut()
+            .spawn((
+                Name::new("Part_UMZ417_FuelFilter"),
+                DetachablePart {
+                    name: "Part_UMZ417_FuelFilter".to_owned(),
+                    module: VehicleModule::EngineUmz417,
+                    installed: false,
+                    required_bolts: Vec::new(),
+                    mass_kg: 0.1,
+                    mount_parent: Some(root),
+                    mount_local_tf: Transform::from_translation(spot),
+                },
+                PartCondition { label: "Inline Fuel Filter", condition: 0.2 },
+                CenterOfMass(Vec3::new(0.5, 0.0, 0.0)),
+                Transform::from_translation(lay),
+                Visibility::default(),
+            ))
+            .id();
+        let spare = r
+            .app
+            .world_mut()
+            .spawn((
+                Name::new("Item_Spare_FuelFilter"),
+                PhysicalItem {
+                    label: "Spare Fuel Filter".to_owned(),
+                    kind: WorkshopKind::Spare,
+                    weight_kg: 0.5,
+                    volume_l: 0.3,
+                    size: ItemSizeClass::Small,
+                    stowed_in: None,
+                    hung_on: None,
+                },
+                PartCondition { label: "Spare Fuel Filter", condition: 1.0 },
+                Transform::IDENTITY,
+                Visibility::default(),
+            ))
+            .id();
+        spawn_assembly_socket(
+            &mut r.app.world_mut().commands(),
+            old,
+            "Part_UMZ417_FuelFilter".to_owned(),
+            Some(root),
+            Transform::from_translation(spot),
+        );
+        r.app.world_mut().flush();
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(spare);
+        r.run(3);
+        let t = r.aim(root, spot + Vec3::new(-0.8, 0.2, 0.0), spot);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        r.run(3);
+        assert!(r.hand().is_none() && r.installed(old), "the van's filter is back on its mount");
+        let cond = |e| r.app.world().get::<PartCondition>(e).unwrap().condition;
+        assert_eq!((cond(old), cond(spare)), (1.0, 0.2), "with the new one's condition");
+        let left = r.global(spare).translation;
+        let middle = lay + Vec3::X * 0.5;
+        assert!(left.abs_diff_eq(middle, 0.2), "the worn one is where the van's own was seen: {left}");
+    }
+
+    #[test]
+    fn an_element_in_its_open_housing_is_picked_not_the_housing_around_it() {
+        let mut r = Rig::new();
+        let (root, spot) = (r.root, Vec3::new(-8.0, 1.0, 0.0));
+        // A dish of a base, the element wholly inside its pick volume, and the lid on top.
+        let part = |r: &mut Rig, name: &str, size: Vec3, at: Vec3| {
+            let e = r
+                .app
+                .world_mut()
+                .spawn((
+                    Name::new(name.to_owned()),
+                    DetachablePart {
+                        name: name.to_owned(),
+                        module: VehicleModule::EngineUmz417,
+                        installed: true,
+                        required_bolts: Vec::new(),
+                        mass_kg: 0.4,
+                        mount_parent: Some(root),
+                        mount_local_tf: Transform::from_translation(at),
+                    },
+                    Transform::from_translation(at),
+                    Visibility::default(),
+                    Sensor,
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                    Collider::cuboid(size.x, size.y, size.z),
+                    ChildOf(root),
+                ))
+                .id();
+            r.app.world_mut().resource_mut::<BukhankaRegistry>().parts_by_name.insert(name.to_owned(), e);
+            e
+        };
+        let base = part(&mut r, "Part_UMZ417_AirFilter_Base", Vec3::new(0.28, 0.12, 0.28), spot);
+        let element = part(&mut r, "Part_UMZ417_AirFilter_Element", Vec3::new(0.25, 0.08, 0.25), spot);
+        let lid = part(&mut r, "Part_UMZ417_AirFilter_Lid", Vec3::new(0.29, 0.02, 0.29), spot + Vec3::Y * 0.07);
+        r.run(3);
+        let from = spot + Vec3::new(-0.4, 0.6, 0.0);
+        assert_eq!(r.aim(root, from, spot).entity, Some(lid));
+        // Lid off, the element is what is meant.
+        r.app.world_mut().get_mut::<DetachablePart>(lid).unwrap().installed = false;
+        let away = Vec3::new(-8.0, 1.0, 4.0);
+        r.app.world_mut().entity_mut(lid).insert((Transform::from_translation(away), Position(away)));
+        r.run(3);
+        let t = r.aim(root, from, spot);
+        assert_eq!(t.entity, Some(element), "{t:?}");
+        let _ = base;
     }
 }

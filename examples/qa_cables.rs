@@ -3,9 +3,11 @@
 //!
 //! `cargo run --example qa_cables -- OUT_DIR`
 
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
 use bevy::prelude::*;
+use bevy::transform::TransformSystems;
 use bevy::window::PresentMode;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use my_golf_4_car::BukhankaGamePlugin;
@@ -99,6 +101,8 @@ fn main() {
         })
         .add_systems(PreUpdate, keys.after(InputSystems))
         .add_systems(Update, probe)
+        // Twice: before culling, so the picture has what this eye sees, and last, for the crosshair.
+        .add_systems(PostUpdate, hold_view.after(TransformSystems::Propagate).before(VisibilitySystems::UpdateFrusta))
         .add_systems(Last, hold_view)
         .run();
 }
