@@ -5,7 +5,7 @@ use bevy_atmos::weather::Weather;
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use super::axle_visuals::animate_running_gear;
 use super::engine_sim::EngineSimState;
-use super::environment::{MudPatchZones, is_in_mud};
+use super::environment::MudPatchZones;
 use super::inventory::{HandsState, JackState, MechanicSfx, SimLayer};
 use super::surface;
 use super::drivetrain::{self, DrivetrainState};
@@ -209,8 +209,6 @@ fn step_dynamic_suspension_and_tires(
     sim.steer_angle = sim.steer_angle.lerp(steer_target, (dt * 6.0).min(1.0));
 
     let _ = weather;
-    let mud_here = is_in_mud(veh_pos.x, veh_pos.z, mud);
-
     // Raycast against world geometry plus heavy dropped items, so the van climbs a plank or a
     // brick instead of sinking through it. Bolts, sockets and hand tools stay intangible.
     let filter = SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::Item])
@@ -389,6 +387,7 @@ fn step_dynamic_suspension_and_tires(
     // then the tire itself (pressure, wear, compound) scales it.
     let mut wheel_mu = [0.0_f32; 4];
     let mut wheel_roll = [1.0_f32; 4];
+    let mut in_mud = [false; 4];
     let mut wheel_fz = [0.0_f32; 4];
     for (i, spec) in WHEEL_SPECS.iter().enumerate() {
         let wp = veh_pos + veh_rot * spec.mount_local;
@@ -399,6 +398,7 @@ fn step_dynamic_suspension_and_tires(
             * compound.mu_mul(surf).lerp(compound.mu_mul(surf.soaked()), wetness);
         wheel_mu[i] = (surf.mu_at(wetness) * grip).clamp(0.05, 1.15);
         wheel_roll[i] = surf.rolling_resistance_at(wetness);
+        in_mud[i] = surf == surface::Surface::Mud;
         wheel_fz[i] = if grounded[i] { normals[i].max(300.0) } else { 0.0 };
     }
     sim.surface = surface::sample(veh_pos.x, veh_pos.z, surf_state, mud);
@@ -457,10 +457,8 @@ fn step_dynamic_suspension_and_tires(
         let mu = wheel_mu[i];
         let fz = wheel_fz[i];
 
-        // Rolling resistance of the carcass grows with a deflated tire and in mud.
         let flat = 1.0 - (tires.tires[i].pressure_bar / 2.2).clamp(0.0, 1.0);
-        let roll_res =
-            (fz * 0.014 * wheel_roll[i] * (1.0 + flat * 2.2) + mud_here * 260.0).clamp(0.0, 1400.0);
+        let roll_res = drivetrain::rolling_resistance(fz, wheel_roll[i], flat, in_mud[i]);
 
         let contact = drivetrain::Contact { v_long, v_lat, mu, normal_force: fz, rolling_resistance: roll_res };
         let (fx, fy) = drivetrain::step_wheel(wheel, &contact, brake_torque, spec.radius, dt);

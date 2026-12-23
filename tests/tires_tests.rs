@@ -1,8 +1,42 @@
 //! Tyres, brakes and jacks, run through the game's own functions.
 
 use bevy::prelude::*;
+use my_golf_4_car::bukhanka::drivetrain::{
+    self, Contact, DrivetrainState, EngineInputs, WheelDynamics,
+};
+use my_golf_4_car::bukhanka::engine_sim::DriveMode;
+use my_golf_4_car::bukhanka::surface::Surface;
 use my_golf_4_car::bukhanka::tire_physics::steering_pull;
 use my_golf_4_car::bukhanka::wheels::WHEEL_SPECS;
+
+const DT: f32 = 1.0 / 60.0;
+const MASS: f32 = 1900.0;
+const RADIUS: f32 = 0.372;
+const PER_WHEEL_N: f32 = MASS * 9.81 / 4.0;
+
+/// The van going straight on flat ground: four wheels, air drag and nothing else.
+struct Straight {
+    speed: f32,
+    distance: f32,
+    wheels: [WheelDynamics; 4],
+}
+
+impl Straight {
+    fn rolling(speed: f32) -> Self {
+        let wheel = WheelDynamics { omega: speed / RADIUS, ..default() };
+        Self { speed, distance: 0.0, wheels: [wheel; 4] }
+    }
+
+    fn step(&mut self, mu: f32, rolling_resistance: f32, brake_torque: f32) {
+        let mut force = drivetrain::aero_drag(self.speed);
+        let contact = Contact { v_long: self.speed, v_lat: 0.0, mu, normal_force: PER_WHEEL_N, rolling_resistance };
+        for wheel in &mut self.wheels {
+            force += drivetrain::step_wheel(wheel, &contact, brake_torque, RADIUS, DT).0;
+        }
+        self.speed += force / MASS * DT;
+        self.distance += self.speed * DT;
+    }
+}
 
 /// Which way the van turns with these tyres flat: the sideways part of its steered nose.
 fn pulls_to(flat: [f32; 4]) -> f32 {
@@ -17,4 +51,79 @@ fn a_flat_tyre_pulls_the_van_to_its_own_side() {
         let pull = pulls_to(flat);
         assert!(pull * spec.mount_local.x > 0.0, "{:?} flat pulls to x = {pull}", spec.corner);
     }
+}
+
+#[test]
+fn coasting_against_300_n_a_wheel_loses_the_expected_speed() {
+    let mut van = Straight::rolling(8.0);
+    for _ in 0..300 {
+        van.step(Surface::Asphalt.mu(), 300.0, 0.0);
+    }
+    println!("after 5 s: {:.2} m/s", van.speed);
+    assert!((van.speed - 5.15).abs() < 0.25, "ends at {} m/s", van.speed);
+}
+
+fn braking_distance(surface: Surface) -> f32 {
+    let mut van = Straight::rolling(60.0 / 3.6);
+    for _ in 0..3600 {
+        if van.speed < 0.1 {
+            break;
+        }
+        van.step(surface.mu(), 0.0, 2_600.0);
+    }
+    println!("60-0 km/h on {surface:?}: {:.1} m", van.distance);
+    van.distance
+}
+
+#[test]
+fn braking_distances_follow_the_surface() {
+    assert!((18.0..=24.0).contains(&braking_distance(Surface::Asphalt)));
+    assert!(braking_distance(Surface::PackedSnow) >= 45.0);
+    assert!(braking_distance(Surface::Ice) >= 90.0);
+}
+
+#[test]
+fn flat_out_from_rest_reaches_40_kmh_in_4_to_7_seconds() {
+    let mut van = Straight::rolling(0.0);
+    let mut drive = DrivetrainState::default();
+    let (mut gear, mut seconds) = (1_i8, 0.0);
+    while van.speed < 40.0 / 3.6 && seconds < 20.0 {
+        if drive.rpm > 3800.0 && gear < 4 {
+            gear += 1;
+        }
+        let input = EngineInputs {
+            running: true,
+            throttle: 1.0,
+            clutch_pedal: 0.0,
+            gear,
+            drive_mode: DriveMode::TwoWd,
+            starter_cranking: false,
+            filter_power: 1.0,
+        };
+        let mu = Surface::Asphalt.mu();
+        drive.wheels = van.wheels;
+        drivetrain::step_engine_and_clutch(&mut drive, input, [PER_WHEEL_N; 4], [mu; 4], RADIUS, DT);
+        van.wheels = drive.wheels;
+        van.step(mu, drivetrain::rolling_resistance(PER_WHEEL_N, 1.0, 0.0, false), 0.0);
+        drive.wheels = van.wheels;
+        seconds += DT;
+    }
+    println!("0-40 km/h in {seconds:.1} s, gear {gear}");
+    assert!((4.0..=7.0).contains(&seconds), "took {seconds} s");
+}
+
+#[test]
+fn rolling_resistance_grows_with_soft_ground_a_flat_and_mud() {
+    let dry = drivetrain::rolling_resistance(4_660.0, 1.0, 0.0, false);
+    assert!((dry - 65.2).abs() < 0.5, "{dry}");
+    assert!(drivetrain::rolling_resistance(4_660.0, 1.0, 1.0, false) > dry * 3.0);
+    let mud = drivetrain::rolling_resistance(4_660.0, Surface::Mud.rolling_resistance(), 0.0, true);
+    assert!((300.0..=320.0).contains(&mud), "{mud}");
+}
+
+#[test]
+fn rolling_resistance_leaves_a_standing_wheel_alone() {
+    let mut wheel = WheelDynamics { rolling_resistance: 300.0, ..default() };
+    drivetrain::integrate_wheel(&mut wheel, 0.0, 0.0, RADIUS, DT);
+    assert_eq!(wheel.omega, 0.0);
 }

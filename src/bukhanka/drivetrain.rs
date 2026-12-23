@@ -63,6 +63,8 @@ pub struct WheelDynamics {
     pub drive_torque: f32,
     /// Brake torque currently applied, N·m (always opposes rotation).
     pub brake_torque: f32,
+    /// Drag of the carcass and the ground at the tyre, N: a torque against the wheel's turning.
+    pub rolling_resistance: f32,
     pub slip_ratio: f32,
     pub slip_angle: f32,
     pub normal_force: f32,
@@ -305,7 +307,10 @@ pub fn integrate_wheel_with_stiffness(
     dt: f32,
 ) {
     let dt = dt.clamp(0.0005, 0.05);
-    let net = wheel.drive_torque - longitudinal_force * radius;
+    // Inside `net`, so that the implicit denominator treats it as it treats the drive: the sign
+    // fades out below 1 rad/s and a standing wheel is not pushed either way.
+    let drag = wheel.rolling_resistance * radius * (wheel.omega / 1.0).tanh();
+    let net = wheel.drive_torque - longitudinal_force * radius - drag;
 
     let mut omega = {
         let delta = net / WHEEL_INERTIA * dt;
@@ -374,20 +379,31 @@ pub fn step_wheel(wheel: &mut WheelDynamics, contact: &Contact, brake_torque: f3
     // Relaxation is what damps the wheel-slip loop; without it a stiff tyre rings at any step size.
     let relax_rate = (v_long.abs() / RELAXATION_M).clamp(9.0, 70.0);
     let h = dt / WHEEL_SUBSTEPS as f32;
-    let (mut fx_total, mut fy_total) = (0.0, 0.0);
+    wheel.rolling_resistance = rolling_resistance;
+    let (mut fx, mut fy) = (0.0, 0.0);
     for _ in 0..WHEEL_SUBSTEPS {
         let kappa_target = (wheel.omega * radius - v_long) / v_ref;
         let alpha_target = (v_lat / v_long.abs().max(1.2)).atan();
         relax_slip(&mut wheel.slip_ratio, kappa_target, h, relax_rate);
         relax_slip(&mut wheel.slip_angle, alpha_target, h, relax_rate);
-        let (fx, fy) = tire_force(wheel.slip_ratio, wheel.slip_angle, mu, normal_force);
+        (fx, fy) = tire_force(wheel.slip_ratio, wheel.slip_angle, mu, normal_force);
         let probe = 0.02_f32;
         let (fx_probe, _) = tire_force(wheel.slip_ratio + probe, wheel.slip_angle, mu, normal_force);
-        fx_total = fx - v_long.signum() * rolling_resistance;
-        fy_total = fy;
-        integrate_wheel_with_stiffness(wheel, fx_total, (fx_probe - fx) / probe, v_ref, brake_torque, radius, h);
+        integrate_wheel_with_stiffness(wheel, fx, (fx_probe - fx) / probe, v_ref, brake_torque, radius, h);
     }
-    (fx_total, fy_total)
+    (fx, fy)
+}
+
+/// What a tyre drags with per newton on it, dry asphalt.
+const ROLLING_COEFFICIENT: f32 = 0.014;
+/// What mud holds each wheel in it back with on top of that, N.
+const MUD_DRAG_N: f32 = 150.0;
+
+/// Rolling resistance of one wheel, N. `ground` is the surface's multiplier and `flat` runs from
+/// 0 at full pressure to 1 at none.
+pub fn rolling_resistance(normal_force: f32, ground: f32, flat: f32, in_mud: bool) -> f32 {
+    let mud = if in_mud { MUD_DRAG_N } else { 0.0 };
+    (normal_force * ROLLING_COEFFICIENT * ground * (1.0 + flat * 2.2) + mud).clamp(0.0, 1400.0)
 }
 
 /// Air drag along the van's own axis at `speed` m/s along it, N.
