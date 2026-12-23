@@ -11,6 +11,8 @@ use super::assets::{
     BoltSocket, BukhankaRegistry, BukhankaRoot, DetachablePart, HingeKind, HingePart, WheelCorner,
 };
 use super::gearbox_sim::{PartAssemblySocket, install_blocker};
+use super::body_layout::DoorwayCollider;
+use super::detach::{SOLID_LAYERS, resting_at, stops_items};
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, JackState, PhysicalItem, SimLayer, WorkshopKind,
 };
@@ -79,6 +81,8 @@ pub struct SurfacePlacePreview {
     pub active: bool,
     pub world_pos: Vec3,
     pub world_rot: Quat,
+    /// There is room for the thing there: otherwise the ghost is red and `Q` does nothing.
+    pub valid: bool,
 }
 
 #[derive(Component)]
@@ -867,7 +871,8 @@ fn update_surface_place_preview(
     assets: Res<SocketHighlightAssets>,
     mut preview: ResMut<SurfacePlacePreview>,
     mut ghost_q: Query<(Entity, &mut MirroredGhostSource, &mut Transform, &mut Visibility), With<PlaceGhostVisual>>,
-    gcq: GhostCloneQueries,
+    mut gcq: GhostCloneQueries,
+    (colliders_q, sensors_q, doorways_q): (Query<&Collider>, Query<(), With<Sensor>>, Query<&DoorwayCollider>),
 ) {
     let Ok((ghost_ent, mut src, mut gtf, mut gvis)) = ghost_q.single_mut() else {
         return;
@@ -897,8 +902,11 @@ fn update_surface_place_preview(
     if let Ok(pe) = player_q.single() {
         excl.push(pe);
     }
-    let filter = SpatialQueryFilter::from_mask([SimLayer::World]).with_excluded_entities(excl);
-    let Some(hit) = spatial_query.cast_ray(origin, dir, 3.4, true, &filter) else {
+    // Floors, benches, the bay and what already lies there.
+    let filter = SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::Vehicle, SimLayer::CargoBay, SimLayer::Item])
+        .with_excluded_entities(excl.clone());
+    let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+    let Some(hit) = spatial_query.cast_ray_predicate(origin, dir, 3.4, true, &filter, &solid) else {
         preview.active = false;
         *gvis = Visibility::Hidden;
         return;
@@ -915,10 +923,24 @@ fn update_surface_place_preview(
     };
     let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
     let yaw = (-fwd_flat.x).atan2(-fwd_flat.z);
-    let pos = origin + *dir * hit.distance + Vec3::Y * (half_y + 0.03);
+    let turn = Quat::from_rotation_y(yaw) * rest.map_or(Quat::IDENTITY, |r| r.rotation);
+    let on = origin + *dir * hit.distance;
+    let (pos, valid) = match colliders_q.get(held_ent) {
+        Ok(collider) => {
+            let mut layers = SOLID_LAYERS.to_vec();
+            layers.push(SimLayer::Item);
+            let filter = SpatialQueryFilter::from_mask(layers.into_iter().fold(LayerMask::NONE, |m, l| m | l))
+                .with_excluded_entities(excl);
+            resting_at(&spatial_query, collider, on, turn, &filter, &solid)
+        }
+        // A thing with no proxy of its own goes by the old guess at its height.
+        Err(_) => (on + Vec3::Y * (half_y + 0.03), true),
+    };
     preview.active = true;
     preview.world_pos = pos;
-    preview.world_rot = Quat::from_rotation_y(yaw) * rest.map_or(Quat::IDENTITY, |r| r.rotation);
+    preview.world_rot = turn;
+    preview.valid = valid;
+    let tint = if valid { &assets.mat_cyan } else { &assets.mat_red };
 
     if src.entity != Some(held_ent) {
         src.entity = Some(held_ent);
@@ -931,7 +953,7 @@ fn update_surface_place_preview(
             &mut commands,
             ghost_ent,
             held_ent,
-            assets.mat_cyan.clone(),
+            tint.clone(),
             &assets.box_mesh,
             fb_scale,
             &gcq.children_q,
@@ -941,6 +963,7 @@ fn update_surface_place_preview(
             &gcq.names_q,
         );
     }
+    tint_ghost_children(ghost_ent, tint, &gcq.children_q, &mut gcq.ghost_mats);
 
     gtf.translation = pos;
     gtf.rotation = preview.world_rot;

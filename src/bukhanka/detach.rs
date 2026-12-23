@@ -6,6 +6,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, DetachablePart};
+use super::body_layout::DoorwayCollider;
 use super::inventory::{PhysicalItem, SimLayer, WorkshopKind};
 use super::cargo::CargoLocked;
 use super::messages::{PartDetached, PartInstalled};
@@ -33,6 +34,70 @@ pub struct Released {
 pub struct ClearOfVehicle;
 
 /// What a released thing may not exceed while it is still settling, m/s.
+/// The layers a thing in the hand or being set down may not go into.
+pub const SOLID_LAYERS: [SimLayer; 4] = [SimLayer::World, SimLayer::Vehicle, SimLayer::CargoBay, SimLayer::Doorway];
+
+/// Whether a collider on those layers stops a thing: the sensors parts and bolts are picked by do
+/// not, nor the steps that stand in an open doorway for the player's feet.
+pub fn stops_items(collider: Entity, sensors: &Query<(), With<Sensor>>, doorways: &Query<&DoorwayCollider>) -> bool {
+    !sensors.contains(collider) && !doorways.get(collider).is_ok_and(|d| d.when_open)
+}
+
+/// What the middle of a carried thing keeps off a wall, however the rest of it lies.
+const CORE_M: f32 = 0.06;
+/// Air left between a thing and what stopped it.
+const GAP_M: f32 = 0.01;
+
+/// Where a thing meant to be at `want` ends up on its way there from the eye: short of the first
+/// solid in the way.
+pub fn pulled_back(
+    spatial: &SpatialQuery,
+    collider: &Collider,
+    eye: Vec3,
+    want: Vec3,
+    turn: Quat,
+    filter: &SpatialQueryFilter,
+    solid: &dyn Fn(Entity) -> bool,
+) -> Vec3 {
+    // An item's origin is rarely its middle.
+    let middle = turn * collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0).center();
+    let Ok((dir, len)) = Dir3::new_and_length(want + middle - eye) else { return want };
+    let config = ShapeCastConfig { max_distance: len, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
+    let whole = spatial.cast_shape_predicate(collider, eye - middle, turn, dir, &config, filter, solid);
+    // What the thing already overlaps at the eye is passed over above: its middle still stops at it.
+    let core = spatial.cast_shape_predicate(&Collider::sphere(CORE_M), eye, Quat::IDENTITY, dir, &config, filter, solid);
+    let stop = [whole, core].into_iter().flatten().map(|hit| (hit.distance - GAP_M).max(0.0)).fold(len, f32::min);
+    eye - middle + *dir * stop
+}
+
+/// Where a thing set down on the point `on`, turned by `turn`, comes to rest: lowered onto it from
+/// just above. The flag says whether there is room for it there.
+pub fn resting_at(
+    spatial: &SpatialQuery,
+    collider: &Collider,
+    on: Vec3,
+    turn: Quat,
+    filter: &SpatialQueryFilter,
+    solid: &dyn Fn(Entity) -> bool,
+) -> (Vec3, bool) {
+    let around = collider.aabb(Vec3::ZERO, turn, 0.0);
+    let middle = around.center();
+    let mut at = on;
+    // A second, higher start for slopes: the low one is for what has little room above it.
+    for lift in [0.04, 0.25] {
+        let from = on - Vec3::new(middle.x, around.min.y - lift, middle.z);
+        let config = ShapeCastConfig { max_distance: lift * 2.0, ..ShapeCastConfig::DEFAULT };
+        let fall = spatial
+            .cast_shape_predicate(collider, from, turn, Dir3::NEG_Y, &config, filter, solid)
+            .map_or(lift, |hit| (hit.distance - GAP_M).max(0.0));
+        at = from - Vec3::Y * fall;
+        if !spatial.shape_intersections(collider, at, turn, filter).into_iter().any(solid) {
+            return (at, true);
+        }
+    }
+    (at, false)
+}
+
 const RELEASE_SPEED: f32 = 12.0;
 const RELEASE_TIME_S: f32 = 0.5;
 /// Fixed steps without the van around it before the two may touch.
@@ -399,6 +464,62 @@ mod tests {
     use super::*;
     use crate::bukhanka::assets::VehicleModule;
     use bevy::ecs::system::RunSystemOnce;
+
+    /// A floor, a wall one metre ahead on -Z and a pick sensor halfway to it.
+    fn room() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, AssetPlugin::default(), bevy::mesh::MeshPlugin, PhysicsPlugins::default()))
+            .insert_resource(Time::<Fixed>::from_hz(60.0))
+            .insert_resource(bevy::time::TimeUpdateStrategy::FixedTimesteps(1));
+        app.finish();
+        app.cleanup();
+        let world = app.world_mut();
+        world.spawn((RigidBody::Static, Collider::cuboid(20.0, 1.0, 20.0), Transform::from_xyz(0.0, -0.5, 0.0)));
+        world.spawn((RigidBody::Static, Collider::cuboid(4.0, 3.0, 0.2), Transform::from_xyz(0.0, 1.5, -1.1)));
+        world.spawn((RigidBody::Static, Sensor, Collider::cuboid(4.0, 3.0, 0.05), Transform::from_xyz(0.0, 1.5, -0.5)));
+        for _ in 0..3 {
+            app.update();
+        }
+        app
+    }
+
+    /// A box 0.4 long, standing to one side of its own origin as a door does.
+    fn lopsided() -> Collider {
+        Collider::compound(vec![(Vec3::new(0.3, 0.1, 0.0), Quat::IDENTITY, Collider::cuboid(0.2, 0.2, 0.4))])
+    }
+
+    #[test]
+    fn a_carried_thing_stops_at_a_wall_and_passes_the_pick_sensors() {
+        let mut app = room();
+        let carry = |spatial: SpatialQuery, sensors: Query<(), With<Sensor>>, doorways: Query<&DoorwayCollider>| {
+            let solid = |e| stops_items(e, &sensors, &doorways);
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            let eye = Vec3::new(0.0, 1.5, 0.0);
+            let near = pulled_back(&spatial, &lopsided(), eye, Vec3::new(-0.3, 1.4, -0.4), Quat::IDENTITY, &filter, &solid);
+            let past = pulled_back(&spatial, &lopsided(), eye, Vec3::new(-0.3, 1.4, -2.0), Quat::IDENTITY, &filter, &solid);
+            (near, past)
+        };
+        let (near, past) = app.world_mut().run_system_once(carry).unwrap();
+        assert!(near.abs_diff_eq(Vec3::new(-0.3, 1.4, -0.4), 1e-4), "nothing in the way: {near}");
+        // The wall's face is at -1.0 and the box reaches 0.2 ahead of its middle.
+        assert!((past.z - (-0.79)).abs() < 0.02, "{past}");
+    }
+
+    #[test]
+    fn a_thing_set_down_rests_its_box_on_the_floor_and_knows_when_it_has_no_room() {
+        let mut app = room();
+        let set = |spatial: SpatialQuery, sensors: Query<(), With<Sensor>>, doorways: Query<&DoorwayCollider>| {
+            let solid = |e| stops_items(e, &sensors, &doorways);
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            let open = resting_at(&spatial, &lopsided(), Vec3::new(0.0, 0.0, -0.3), Quat::IDENTITY, &filter, &solid);
+            let walled = resting_at(&spatial, &lopsided(), Vec3::new(0.0, 0.0, -0.95), Quat::IDENTITY, &filter, &solid);
+            (open, walled)
+        };
+        let ((at, room), (_, walled_room)) = app.world_mut().run_system_once(set).unwrap();
+        // The box runs from 0.0 to 0.2 above its origin and sits 0.3 to its side.
+        assert!(room && at.abs_diff_eq(Vec3::new(-0.3, 0.01, -0.3), 0.012), "{at} {room}");
+        assert!(!walled_room, "half in the wall");
+    }
 
     /// A part as the loader leaves it: its primitive, a `Col_*` node with a primitive of its own.
     fn part(world: &mut World, name: &str, mass_kg: f32, shown: Vec3, proxy: Vec3, mount: Vec3) -> Entity {

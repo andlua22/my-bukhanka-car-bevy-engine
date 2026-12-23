@@ -28,8 +28,9 @@ use super::orders::OrdersState;
 use super::wear::{interchangeable, kind_of};
 use super::detach::{
     DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, guard_released_items,
-    item_material, let_go, loose_layers,
+    ClearOfVehicle, SOLID_LAYERS, item_material, let_go, loose_layers, pulled_back, stops_items,
 };
+use super::body_layout::DoorwayCollider;
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
@@ -912,12 +913,19 @@ fn sync_held_item_transform(
     mut hands: ResMut<HandsState>,
     cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
     items_q: Query<(&PhysicalItem, Option<&RestPose>)>,
-    mut tf_q: Query<(
-        &mut Transform,
-        Option<&mut Position>,
-        Option<&mut Rotation>,
-        Option<&mut LinearVelocity>,
-        Option<&mut AngularVelocity>,
+    colliders_q: Query<&Collider>,
+    sensors_q: Query<(), With<Sensor>>,
+    doorways_q: Query<&DoorwayCollider>,
+    // The spatial query reads the poses this writes.
+    mut space: ParamSet<(
+        SpatialQuery,
+        Query<(
+            &mut Transform,
+            Option<&mut Position>,
+            Option<&mut Rotation>,
+            Option<&mut LinearVelocity>,
+            Option<&mut AngularVelocity>,
+        )>,
     )>,
 ) {
     let dt = time.delta_secs();
@@ -956,11 +964,18 @@ fn sync_held_item_transform(
     let pour_rot = Quat::from_rotation_x(-hands.pour_tilt * 1.25);
 
     let cam_tf = cam_gtf.compute_transform();
-    let want_pos = cam_tf.transform_point(target_offset);
+    let mut want_pos = cam_tf.transform_point(target_offset);
     let want_rot = cam_tf.rotation * pour_rot * Quat::from_rotation_z(turn_angle) * base_rot;
 
+    // Never through a wall: it is drawn in toward the eye instead.
+    if let Ok(collider) = colliders_q.get(held_ent) {
+        let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+        let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+        want_pos = pulled_back(&space.p0(), collider, cam_tf.translation, want_pos, want_rot, &filter, &solid);
+    }
+
     // Sync BOTH Transform AND Avian3D Position/Rotation so physics NEVER overwrites the held item!
-    if let Ok((mut tf, pos_opt, rot_opt, lv_opt, av_opt)) = tf_q.get_mut(held_ent) {
+    if let Ok((mut tf, pos_opt, rot_opt, lv_opt, av_opt)) = space.p1().get_mut(held_ent) {
         tf.translation = want_pos;
         tf.rotation = want_rot;
         if let Some(mut p) = pos_opt {
@@ -1088,6 +1103,9 @@ struct MechQueries<'w, 's> {
     library: Res<'w, FastenerLibrary>,
     meshes: Res<'w, Assets<Mesh>>,
     globals_q: Query<'w, 's, &'static GlobalTransform>,
+    spatial: SpatialQuery<'w, 's>,
+    sensors_q: Query<'w, 's, (), With<Sensor>>,
+    doorways_q: Query<'w, 's, &'static DoorwayCollider>,
 }
 
 /// A click on a terminal or on a hanging plug: pull one wire end off, take up a loose one, or
@@ -2423,6 +2441,20 @@ fn handle_mechanic_interactions(
                                 .with_rotation(ctf.rotation)
                         })
                         .unwrap_or(at);
+                    let mut drop_tf = drop_tf;
+                    if let Ok(cam_gtf) = cam_q.single() {
+                        let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+                        let solid = |e| stops_items(e, &mq.sensors_q, &mq.doorways_q);
+                        drop_tf.translation = pulled_back(
+                            &mq.spatial,
+                            &body.collider,
+                            cam_gtf.translation(),
+                            drop_tf.translation,
+                            drop_tf.rotation,
+                            &filter,
+                            &solid,
+                        );
+                    }
                     let_go(&mut commands, t_ent, drop_tf);
                     hands.use_anim_timer = 0.35;
                     hands.push_sfx(MechanicSfx::RatchetClick);
@@ -2475,7 +2507,14 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
-    (rest_q, cargo_q, mut held_cable): (Query<&RestPose>, Query<(&CargoLocked, &GlobalTransform)>, ResMut<HeldCable>),
+    (rest_q, cargo_q, mut held_cable, colliders_q, sensors_q, doorways_q): (
+        Query<&RestPose>,
+        Query<(&CargoLocked, &GlobalTransform)>,
+        ResMut<HeldCable>,
+        Query<&Collider>,
+        Query<(), With<Sensor>>,
+        Query<&DoorwayCollider>,
+    ),
 ) {
     if !capture.captured || engine.driving_mode {
         return;
@@ -2504,6 +2543,18 @@ fn handle_drop_pack_backpack_keys(
             hands.notify("In Cab!  [I] Ignition  [Hold X] Starter  [Q/E] Gear  [Space] Handbrake  [WASD] Drive  [F] Exit");
             return;
         }
+    }
+
+    // No room where the ghost stands red: it stays in the hand.
+    if keys.just_pressed(KeyCode::KeyQ)
+        && !keys.pressed(KeyCode::ShiftLeft)
+        && hands.main_hand.is_some()
+        && place_preview.active
+        && !place_preview.valid
+    {
+        hands.notify("No room to put it there.");
+        hands.push_sfx(MechanicSfx::ErrorBuzz);
+        return;
     }
 
     // Q: Place held item/part ANYWHERE cleanly onto the aimed surface (floor, workbench, cargo bay, ground!)
@@ -2549,16 +2600,38 @@ fn handle_drop_pack_backpack_keys(
                 fwd_flat * 0.25
             };
             let rest = rest_q.get(held_ent).map_or(Quat::IDENTITY, |r| r.rotation);
-            (p, Quat::from_rotation_y(yaw) * rest, v)
+            let turn = Quat::from_rotation_y(yaw) * rest;
+            // Not on the far side of a wall.
+            if let Ok(collider) = colliders_q.get(held_ent) {
+                let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+                let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+                p = pulled_back(&spatial_query, collider, origin, p, turn, &filter, &solid);
+            }
+            (p, turn, v)
         };
+        // Clear of the van where it is let go, it meets it from the first step; overlapping it, it
+        // falls out first, as a part held through it must.
+        let mut layers = loose_layers();
+        let mut clear = false;
+        if let (Some(van), Ok(collider)) = (registry.root, colliders_q.get(held_ent)) {
+            let vehicles = SpatialQueryFilter::from_mask(SimLayer::Vehicle);
+            clear = !spatial_query.shape_intersections(collider, drop_pos, drop_rot, &vehicles).contains(&van);
+            if clear {
+                layers.filters.add(SimLayer::Vehicle);
+            }
+        }
 
         if let Ok((item, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(held_ent) {
-            commands.entity(held_ent).remove::<(Sensor, SleepingDisabled)>().insert((
+            let mut entity = commands.entity(held_ent);
+            entity.remove::<(Sensor, SleepingDisabled)>().insert((
                 RigidBody::Dynamic,
                 Position(drop_pos),
                 Rotation(drop_rot),
-                loose_layers(),
+                layers,
             ));
+            if clear {
+                entity.insert(ClearOfVehicle);
+            }
             *vis = Visibility::Visible;
             tf.translation = drop_pos;
             tf.rotation = drop_rot;
@@ -2592,7 +2665,12 @@ fn handle_drop_pack_backpack_keys(
             if let Ok(cam_gtf) = cam_q.single() {
                 let fwd = cam_gtf.forward().as_vec3();
                 let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
-                let place_pos = cam_gtf.translation() + fwd_flat * 0.95 - Vec3::new(0.0, 0.55, 0.0);
+                let mut place_pos = cam_gtf.translation() + fwd_flat * 0.95 - Vec3::new(0.0, 0.55, 0.0);
+                if let Ok(collider) = colliders_q.get(bp_ent) {
+                    let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+                    let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+                    place_pos = pulled_back(&spatial_query, collider, cam_gtf.translation(), place_pos, Quat::IDENTITY, &filter, &solid);
+                }
                 if let Ok((_, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(bp_ent) {
                     commands.entity(bp_ent).remove::<(Sensor, SleepingDisabled)>().insert((
                         RigidBody::Dynamic,

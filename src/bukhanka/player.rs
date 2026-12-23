@@ -3029,4 +3029,34 @@ mod tests {
         let t = r.aim(root, from, spot);
         assert_ne!(t.entity, Some(cover), "{t:?} {mount:?}");
     }
+
+    #[test]
+    fn a_held_thing_is_not_pushed_or_put_through_a_wall() {
+        let mut r = Rig::new();
+        let origin = add_workshop(&mut r);
+        let pump = named(&mut r, "Item_FootPump");
+        take(&mut r, origin, pump);
+        // A wall 0.45 m ahead of an eye that stands well clear of the van.
+        let eye = Vec3::new(-8.0, 1.6, 0.0);
+        let face = eye.z - 0.45;
+        r.app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(3.0, 3.0, 0.2),
+            Transform::from_xyz(eye.x, eye.y, face - 0.1),
+        ));
+        r.run(3);
+        r.aim(origin, eye, eye + Vec3::new(0.0, 0.0, -1.0));
+        r.run(3);
+        let nearest = |r: &Rig| {
+            let collider = r.app.world().get::<Collider>(pump).unwrap();
+            let at = r.global(pump);
+            collider.aabb(at.translation, at.rotation, 0.0).min.z
+        };
+        assert!(nearest(&r) > face - 0.005, "held into the wall: {} past {face}", nearest(&r));
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        r.run(60);
+        assert_eq!(r.hand(), None);
+        assert!(nearest(&r) > face - 0.02, "put through the wall: {} past {face}", nearest(&r));
+    }
 }
+
