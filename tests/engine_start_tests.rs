@@ -1,9 +1,12 @@
 //! Cold starting: below freezing the UMZ-4178 should not catch on the starter alone.
 
+use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, DetachablePart, VehicleModule};
-use my_golf_4_car::bukhanka::cab_controls::CabControlsState;
+use my_golf_4_car::bukhanka::cab_controls::{
+    CabControlKind, CabControlsState, IgnitionPos, sync_ignition_key_state, trigger_cab_control,
+};
 use my_golf_4_car::bukhanka::drivetrain::{DrivetrainState, EngineInputs, step_engine_and_clutch};
 use my_golf_4_car::bukhanka::engine_sim::{
     COLD_START_CATCH_CHANCE, EngineSimPlugin, EngineSimState, cold_start_chance,
@@ -81,7 +84,8 @@ fn cab(coolant_c: f32, air_c: f32, choke: f32, without: &str) -> App {
         .init_resource::<MudPatchZones>()
         .insert_resource(SurfaceState { air_temp_c: air_c, ..default() })
         .insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)))
-        .add_systems(PreUpdate, turn_the_crank);
+        .add_systems(PreUpdate, turn_the_crank)
+        .add_systems(PostUpdate, sync_ignition_key_state);
     for name in FITTED.iter().filter(|n| **n != without) {
         let part = DetachablePart {
             name: (*name).to_owned(),
@@ -175,4 +179,73 @@ fn an_engine_that_cannot_fire_only_turns_as_fast_as_the_starter() {
     let mut app = cab(22.0, 12.0, 0.0, "Part_Elec_Battery_12V");
     assert_eq!(crank(&mut app, 2.0), None);
     assert_eq!(sim(&app).rpm, 0.0);
+}
+
+fn click_the_key(app: &mut App, shift: bool) {
+    app.world_mut()
+        .run_system_once(
+            move |mut cab: ResMut<CabControlsState>,
+                  mut sim: ResMut<EngineSimState>,
+                  mut fluids: ResMut<VehicleFluids>,
+                  mut hands: ResMut<HandsState>| {
+                trigger_cab_control(CabControlKind::IgnitionKey, &mut cab, &mut sim, &mut fluids, &mut hands, shift);
+            },
+        )
+        .unwrap();
+}
+
+fn button(app: &mut App, down: bool) {
+    let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+    if down { mouse.press(MouseButton::Left) } else { mouse.release(MouseButton::Left) }
+}
+
+fn key_stands(app: &App) -> IgnitionPos {
+    app.world().resource::<CabControlsState>().ignition_pos
+}
+
+#[test]
+fn the_key_is_at_start_only_while_it_is_held() {
+    for driving in [true, false] {
+        let mut app = cab(-6.0, -6.0, 0.0, "");
+        let mut state = app.world_mut().resource_mut::<EngineSimState>();
+        (state.driving_mode, state.ignition_on) = (driving, false);
+        app.update();
+        button(&mut app, true);
+        click_the_key(&mut app, false);
+        app.update();
+        assert_eq!(key_stands(&app), IgnitionPos::Acc, "driving {driving}");
+        assert!(!sim(&app).starter_cranking);
+        click_the_key(&mut app, false);
+        for _ in 0..90 {
+            app.update();
+        }
+        assert!(sim(&app).starter_cranking, "driving {driving}");
+        assert_eq!(key_stands(&app), IgnitionPos::Start);
+        button(&mut app, false);
+        app.update();
+        assert!(!sim(&app).starter_cranking, "driving {driving}");
+        assert_eq!(key_stands(&app), IgnitionPos::Acc);
+        // A click that is already over cranks nothing.
+        click_the_key(&mut app, false);
+        app.update();
+        app.update();
+        assert!(!sim(&app).starter_cranking, "driving {driving}");
+        click_the_key(&mut app, true);
+        app.update();
+        assert_eq!(key_stands(&app), IgnitionPos::Off);
+        assert!(!sim(&app).ignition_on);
+    }
+}
+
+#[test]
+fn the_key_springs_back_when_the_engine_catches() {
+    let mut app = cab(22.0, 12.0, 0.0, "");
+    button(&mut app, true);
+    click_the_key(&mut app, false);
+    for _ in 0..90 {
+        app.update();
+    }
+    assert!(sim(&app).running, "{}", sim(&app).missing_reason);
+    assert!(!sim(&app).starter_cranking);
+    assert_eq!(key_stands(&app), IgnitionPos::Acc);
 }

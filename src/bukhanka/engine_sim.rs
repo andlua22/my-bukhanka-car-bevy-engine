@@ -314,9 +314,12 @@ fn shift(
     }
 }
 
-fn handle_driving_inputs(
+/// The keys of the cab, and the only writer of `starter_cranking`.
+pub(crate) fn handle_driving_inputs(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut cab: ResMut<super::cab_controls::CabControlsState>,
     mut sim: ResMut<EngineSimState>,
     mut fluids: ResMut<VehicleFluids>,
     mut hands: ResMut<super::inventory::HandsState>,
@@ -332,8 +335,14 @@ fn handle_driving_inputs(
         sim.headlights_on = !sim.headlights_on;
         hands.notify(if sim.headlights_on { "Headlights ON" } else { "Headlights OFF" });
     }
+    // The key springs back from START as soon as the click that holds it there ends, or the engine
+    // runs. On foot `E` holds it as the button does.
+    let held = mouse.pressed(MouseButton::Left) || (!sim.driving_mode && keys.pressed(KeyCode::KeyE));
+    if cab.key_hold_start && (!held || sim.running) {
+        cab.key_hold_start = false;
+    }
     if !sim.driving_mode {
-        sim.starter_cranking = false;
+        sim.starter_cranking = cab.key_hold_start && sim.ignition_on && !sim.seized;
         sim.throttle = 0.0;
         return;
     }
@@ -353,7 +362,8 @@ fn handle_driving_inputs(
         }
         hands.notify(if sim.ignition_on { "Ignition ON" } else { "Ignition OFF" });
     }
-    sim.starter_cranking = sim.ignition_on && keys.pressed(KeyCode::KeyX) && !sim.seized;
+    sim.starter_cranking =
+        sim.ignition_on && (keys.pressed(KeyCode::KeyX) || cab.key_hold_start) && !sim.seized;
 
     if keys.just_pressed(KeyCode::ShiftLeft) && gb.pedal(1.0) < 0.5 {
         hands.notify("The clutch pedal does nothing: no throwout bearing.");
@@ -870,6 +880,8 @@ mod tests {
             .init_resource::<VehicleFluids>()
             .init_resource::<DrivetrainState>()
             .insert_resource(EngineSimState { driving_mode: true, running: true, gear: 1, ..default() })
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<super::super::cab_controls::CabControlsState>()
             .add_systems(Update, handle_driving_inputs);
         let mut gearbox = GearboxState::default();
         let mut synchro = Entity::PLACEHOLDER;

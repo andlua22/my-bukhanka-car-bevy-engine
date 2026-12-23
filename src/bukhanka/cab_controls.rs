@@ -188,7 +188,7 @@ impl Plugin for CabControlsPlugin {
             (
                 spawn_cab_and_rear_lights,
                 spawn_rear_dome_light,
-                sync_ignition_key_state,
+                sync_ignition_key_state.after(super::engine_sim::handle_driving_inputs),
                 animate_cab_controls_and_wipers,
                 slide_door_glass,
                 animate_pedals,
@@ -231,7 +231,7 @@ pub fn trigger_cab_control(
                 cab.ignition_pos = IgnitionPos::Off;
                 sim.ignition_on = false;
                 sim.running = false;
-                sim.starter_cranking = false;
+                cab.key_hold_start = false;
                 hands.notify("Ignition Key -> OFF");
             } else {
                 match cab.ignition_pos {
@@ -240,20 +240,15 @@ pub fn trigger_cab_control(
                         sim.ignition_on = true;
                         hands.notify("Ignition Key -> ACC (gauges & cabin power ON)");
                     }
-                    IgnitionPos::Acc => {
-                        cab.ignition_pos = IgnitionPos::Start;
+                    // Held there only while the button is: `handle_driving_inputs` cranks.
+                    IgnitionPos::Acc | IgnitionPos::Start => {
                         cab.key_hold_start = true;
                         sim.ignition_on = true;
-                        sim.starter_cranking = true;
-                        hands.notify("Ignition Key -> START (hold to crank / click to return)");
-                    }
-                    IgnitionPos::Start => {
-                        cab.ignition_pos = IgnitionPos::Off;
-                        cab.key_hold_start = false;
-                        sim.ignition_on = false;
-                        sim.running = false;
-                        sim.starter_cranking = false;
-                        hands.notify("Ignition Key -> OFF");
+                        hands.notify(if sim.running {
+                            "The engine is running (Shift+click: OFF)"
+                        } else {
+                            "Ignition Key -> START (keep the button held; Shift+click: OFF)"
+                        });
                     }
                 }
             }
@@ -481,38 +476,17 @@ fn slide_door_glass(
     }
 }
 
-fn sync_ignition_key_state(
-    mut cab: ResMut<CabControlsState>,
-    mut sim: ResMut<EngineSimState>,
-    keys: Res<ButtonInput<KeyCode>>,
-) {
-    // Keep `cab.ignition_pos` consistent with keyboard shortcut `I` / `X` in `engine_sim.rs`.
-    if keys.just_pressed(KeyCode::KeyI) && sim.driving_mode {
-        cab.ignition_pos = if sim.ignition_on {
-            IgnitionPos::Acc
-        } else {
-            IgnitionPos::Off
-        };
-        cab.key_hold_start = false;
-    }
-    if sim.driving_mode && sim.ignition_on && keys.pressed(KeyCode::KeyX) && !sim.seized {
-        cab.ignition_pos = IgnitionPos::Start;
-        cab.key_hold_start = false;
-    } else if cab.key_hold_start {
-        if sim.running {
-            // Spring key automatically back from START to ACC once UMZ-417 catches!
-            cab.ignition_pos = IgnitionPos::Acc;
-            cab.key_hold_start = false;
-            sim.starter_cranking = false;
-        } else {
-            sim.starter_cranking = sim.ignition_on && !sim.seized;
-        }
-    } else if cab.ignition_pos == IgnitionPos::Start && !keys.pressed(KeyCode::KeyX) {
-        cab.ignition_pos = if sim.ignition_on {
-            IgnitionPos::Acc
-        } else {
-            IgnitionPos::Off
-        };
+/// The key stands where the ignition and the starter are.
+pub fn sync_ignition_key_state(mut cab: ResMut<CabControlsState>, sim: Res<EngineSimState>) {
+    let pos = if sim.starter_cranking {
+        IgnitionPos::Start
+    } else if sim.ignition_on {
+        IgnitionPos::Acc
+    } else {
+        IgnitionPos::Off
+    };
+    if cab.ignition_pos != pos {
+        cab.ignition_pos = pos;
     }
 }
 
