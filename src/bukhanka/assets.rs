@@ -174,7 +174,8 @@ pub enum WheelCorner {
 #[derive(Component, Debug, Clone, Copy)]
 pub struct AnimDriveshaft {
     pub is_front: bool,
-    pub rest_rotation: Quat,
+    /// Turned angle about its own axis.
+    pub angle: f32,
 }
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -1243,14 +1244,14 @@ fn tag_animated_or_hinged(
         "Part_Drive_FrontDriveshaft" => {
             commands.entity(ent).insert(AnimDriveshaft {
                 is_front: true,
-                rest_rotation: local_rot,
+                angle: 0.0,
             });
             true
         }
         "Part_Drive_RearDriveshaft" => {
             commands.entity(ent).insert(AnimDriveshaft {
                 is_front: false,
-                rest_rotation: local_rot,
+                angle: 0.0,
             });
             true
         }
