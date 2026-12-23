@@ -1314,8 +1314,13 @@ fn update_interaction_raycast(
                     .filter_map(|e| rq.items_q.get(*e).ok().map(|(p, _, _)| p.weight_kg))
                     .sum();
                 let wear = if item.kind == WorkshopKind::Backpack { "  |  B: Wear" } else { "" };
+                let shut = rq
+                    .children_q
+                    .get(cur)
+                    .is_ok_and(|c| c.iter().any(|lid| rq.hinges_q.get(lid).is_ok_and(|h| !h.is_open)));
+                let pack = if shut { "Open the lid, then F: Pack/Take out" } else { "F: Pack/Take out" };
                 sub = format!(
-                    "{}/{} inside, {kg:.1}/{:.0} kg  |  E: {lift}  |  Open the lid, then F: Pack/Take out{wear}",
+                    "{}/{} inside, {kg:.1}/{:.0} kg  |  E: {lift}  |  {pack}{wear}",
                     sc.stored_items.len(),
                     sc.slots.len(),
                     sc.max_kg
