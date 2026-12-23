@@ -28,6 +28,9 @@ const FRONT_ARB_K: f32 = 7_500.0;
 const REAR_ARB_K: f32 = 4_800.0;
 /// What is left of the rate without the leaf spring, and of the damping without the shock.
 const MISSING_PART_SHARE: f32 = 0.15;
+/// What a hub without its wheel stands on: the brake drum's radius, m, and how it grips.
+const DRUM_RADIUS: f32 = 0.160;
+const DRUM_FRICTION: f32 = 0.5;
 
 /// One corner's spring and shock.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -283,12 +286,16 @@ fn step_dynamic_suspension_and_tires(
             .and_then(|e| parts_q.get(*e).ok())
             .is_none_or(|p| p.installed);
         susp.wheels[i].installed = installed;
+        // With the axle off as well, there is nothing left under this corner to rest on.
+        let axle_nm = if spec.is_front { "Part_Axle_Front" } else { "Part_Axle_Rear" };
+        let hub_on = installed
+            || registry.parts_by_name.get(axle_nm).and_then(|e| parts_q.get(*e).ok()).is_none_or(|p| p.installed);
 
         let mount_w = veh_pos + veh_rot * spec.mount_local;
         let flat = 1.0 - (tires.tires[i].pressure_bar / 2.2).clamp(0.0, 1.0);
-        // Missing wheel drops hub down onto bare brake drum (radius ~0.16m)!
+        // Without its wheel a hub comes down on the brake drum.
         let eff_radius = if !installed {
-            0.160
+            DRUM_RADIUS
         } else if tires.tires[i].tyred {
             spec.radius - flat * FLAT_SINK_M
         } else {
@@ -300,30 +307,7 @@ fn step_dynamic_suspension_and_tires(
         let prev_c = susp.wheels[i].compression;
         susp.wheels[i].prev_compression = prev_c;
 
-        if !installed {
-            let axle_nm = if i < 2 { "Part_Axle_Front" } else { "Part_Axle_Rear" };
-            let axle_installed = registry
-                .parts_by_name
-                .get(axle_nm)
-                .and_then(|e| parts_q.get(*e).ok())
-                .is_none_or(|p| p.installed);
-            // Wheel removed! Drop onto bare brake drum ONLY if the axle itself is still mounted!
-            if axle_installed && let Some(hit) = cast_world_ray(mount_w, 0.56 + eff_radius) {
-                let drum_comp = (0.56 + eff_radius - hit.distance).clamp(0.0, 0.32);
-                let f_drum = (drum_comp * 95_000.0 - lin_vel.y * 6_000.0).clamp(0.0, 22_000.0);
-                forces.apply_force_at_point(Vec3::Y * f_drum, mount_w - up * hit.distance);
-                susp.wheels[i].hub_local_y = -(hit.distance - eff_radius) + spec.mount_local.y;
-                susp.wheels[i].grounded = true;
-            } else {
-                susp.wheels[i].hub_local_y = spec.mount_local.y - SPRING_FREE_LEN;
-                susp.wheels[i].grounded = false;
-            }
-            susp.wheels[i].compression = 0.0;
-            susp.wheels[i].normal_force = 0.0;
-            continue;
-        }
-
-        let Some(hit) = cast_world_ray(mount_w, max_ray) else {
+        let Some(hit) = hub_on.then(|| cast_world_ray(mount_w, max_ray)).flatten() else {
             susp.wheels[i].grounded = false;
             susp.wheels[i].compression = 0.0;
             susp.wheels[i].normal_force = 0.0;
@@ -362,6 +346,10 @@ fn step_dynamic_suspension_and_tires(
         hit_norms[i] = hit.normal.normalize_or(Vec3::Y);
         grounded[i] = true;
 
+        // The drum striking the ground.
+        if !installed && !susp.wheels[i].grounded {
+            hands.push_sfx(MechanicSfx::TireThump);
+        }
         susp.wheels[i].grounded = true;
         susp.wheels[i].compression = compression;
         susp.wheels[i].normal_force = f_vert;
@@ -406,7 +394,11 @@ fn step_dynamic_suspension_and_tires(
         } else {
             BARE_RIM_GRIP
         };
-        wheel_mu[i] = (surf.mu_at(wetness) * grip).clamp(0.05, 1.15);
+        wheel_mu[i] = if susp.wheels[i].installed {
+            (surf.mu_at(wetness) * grip).clamp(0.05, 1.15)
+        } else {
+            DRUM_FRICTION
+        };
         wheel_roll[i] = surf.rolling_resistance_at(wetness);
         in_mud[i] = surf == surface::Surface::Mud;
         wheel_fz[i] = if grounded[i] { normals[i].max(300.0) } else { 0.0 };
@@ -444,7 +436,7 @@ fn step_dynamic_suspension_and_tires(
         };
         drive.wheels[i].brake_torque = brake_torque;
 
-        if !grounded[i] || !installed {
+        if !grounded[i] {
             // Free-spinning wheel in the air: no tire force, just drivetrain torque and inertia.
             drivetrain::heavy_air_spin(&mut drive.wheels[i], dt);
             susp.wheels[i].anchor = None;
@@ -464,6 +456,17 @@ fn step_dynamic_suspension_and_tires(
 
         let v_long = pt_vel.dot(w_fwd);
         let v_lat = pt_vel.dot(w_right);
+
+        if !installed {
+            // A drum does not roll: it drags, and holds where it comes to rest.
+            drive.wheels[i].omega = 0.0;
+            let speed = v_long.hypot(v_lat);
+            let limit = DRUM_FRICTION * wheel_fz[i];
+            let drag = -(w_fwd * v_long + w_right * v_lat) / speed.max(0.3) * limit;
+            let hold = drivetrain::stick(&mut susp.wheels[i].anchor, cp, speed, w_fwd, w_right, true, limit);
+            forces.apply_force_at_point(drag + hold, cp);
+            continue;
+        }
 
         let wheel = &mut drive.wheels[i];
         let mu = wheel_mu[i];

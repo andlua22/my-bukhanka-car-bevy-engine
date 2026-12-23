@@ -3,11 +3,13 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot};
+use my_golf_4_car::bukhanka::assets::{
+    BukhankaRegistry, BukhankaRoot, DetachablePart, VehicleModule,
+};
 use my_golf_4_car::bukhanka::environment::MudPatchZones;
 use my_golf_4_car::bukhanka::inventory::{HandsState, JackState, SimLayer};
 use my_golf_4_car::bukhanka::surface::SurfaceState;
-use my_golf_4_car::bukhanka::suspension_physics::SuspensionForcesPlugin;
+use my_golf_4_car::bukhanka::suspension_physics::{SuspensionForcesPlugin, SuspensionState};
 use my_golf_4_car::bukhanka::tire_physics::VehicleTiresState;
 use my_golf_4_car::bukhanka::drivetrain::{
     self, Contact, DrivetrainState, EngineInputs, WheelDynamics,
@@ -268,4 +270,31 @@ fn a_bare_rim_lowers_its_corner() {
     let bare = yard.position() + yard.rotation() * mount;
     println!("front-left mount {:.3} -> {:.3} m", tyred.y, bare.y);
     assert!((0.07..0.16).contains(&(tyred.y - bare.y)), "dropped {}", tyred.y - bare.y);
+}
+
+#[test]
+fn a_wheel_taken_off_with_nothing_under_it_drops_its_corner_on_the_drum() {
+    let mount = WHEEL_SPECS[0].mount_local;
+    let mut yard = Yard::new(0.0, 0.0, 0.0);
+    yard.run(3.0);
+    let before = yard.position() + yard.rotation() * mount;
+    let rim = yard.app.world_mut().spawn(DetachablePart {
+        name: "Part_Wheel_Rim_FL".to_owned(),
+        module: VehicleModule::FrameSuspension,
+        installed: false,
+        required_bolts: Vec::new(),
+        mass_kg: 13.0,
+        mount_parent: None,
+        mount_local_tf: Transform::IDENTITY,
+    });
+    let rim = rim.id();
+    let mut registry = yard.app.world_mut().resource_mut::<BukhankaRegistry>();
+    registry.parts_by_name.insert("Part_Wheel_Rim_FL".to_owned(), rim);
+    yard.run(5.0);
+    let after = yard.position() + yard.rotation() * mount;
+    let drop = before.y - after.y;
+    println!("front-left mount drops {drop:.3} m");
+    assert!((0.11..0.21).contains(&drop), "dropped {drop}");
+    let drum = yard.app.world().resource::<SuspensionState>().wheels[0];
+    assert!(drum.grounded && drum.normal_force > 1_000.0, "{drum:?}");
 }
