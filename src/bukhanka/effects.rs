@@ -69,7 +69,7 @@ impl Rng32 {
 }
 
 /// Removes DC offset, applies seamless wrap-around crossfade if `loop_fade > 0`, and normalizes peak cleanly.
-fn finalize_audio(samples: &mut [f32], loop_fade: usize, peak_target: f32) {
+pub(super) fn finalize_audio(samples: &mut [f32], loop_fade: usize, peak_target: f32) {
     if samples.is_empty() {
         return;
     }
@@ -188,7 +188,7 @@ fn setup_effect_assets(
     });
 }
 
-fn write_wav_file(path: &Path, sample_rate: u32, samples: &[f32], force: bool) {
+pub(super) fn write_wav_file(path: &Path, sample_rate: u32, samples: &[f32], force: bool) {
     if !force && path.exists() {
         return;
     }

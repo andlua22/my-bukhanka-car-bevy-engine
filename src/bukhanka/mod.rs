@@ -12,6 +12,7 @@ pub mod engine_sim;
 pub mod environment;
 pub mod flexible_wiring;
 pub mod fluids;
+pub mod impact_audio;
 pub mod gearbox_sim;
 pub mod inventory;
 pub mod messages;
@@ -70,6 +71,7 @@ impl Plugin for BukhankaGamePlugin {
                 engine_sim::EngineSimPlugin,
                 flexible_wiring::FlexibleWiringPlugin,
                 effects::EffectsPlugin,
+                impact_audio::ImpactAudioPlugin,
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,

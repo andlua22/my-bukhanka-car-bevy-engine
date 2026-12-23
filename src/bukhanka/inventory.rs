@@ -12,6 +12,7 @@ use super::bolts::{LooseFastener, pullable, spawn_fastener};
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
+use super::impact_audio::QuietFor;
 use super::fluids::{
     FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
     spawn_pour_stream,
@@ -815,6 +816,8 @@ fn place_workshop_props(
             RigidBody::Dynamic,
             // Items collide with World & other Items, NEVER pushing/launching the Player!
             loose_layers(),
+            // The first second is the thing coming to rest where the garage has it.
+            QuietFor(1.0),
         ));
         body.insert(&mut commands.entity(ent));
 
@@ -1473,7 +1476,6 @@ fn handle_mechanic_interactions(
             aj.lift_height = 0.0;
         }
         hands.main_hand = None;
-        hands.push_sfx(MechanicSfx::MetalDrop);
         hands.notify(format!(
             "Placed {} at {} — G: pump · Shift+G: lower!",
             jk.specs().3,
@@ -2215,7 +2217,6 @@ fn handle_drop_pack_backpack_keys(
             if let Some(mut av) = av_opt {
                 av.0 = Vec3::ZERO;
             }
-            hands.push_sfx(MechanicSfx::MetalDrop);
             let clean = item
                 .label
                 .trim_start_matches("Part_Body_")

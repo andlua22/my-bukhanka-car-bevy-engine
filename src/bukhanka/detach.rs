@@ -120,6 +120,7 @@ pub type LooseComponents = (
     AngularDamping,
     SweptCcd,
     DropMaterial,
+    CollisionEventsEnabled,
     Released,
     ClearOfVehicle,
     (Mass, CenterOfMass, AngularInertia, NoAutoMass, NoAutoCenterOfMass, NoAutoAngularInertia),
@@ -140,6 +141,7 @@ impl LooseBody {
             LinearDamping(0.2),
             AngularDamping(0.8),
             DropMaterial(self.material),
+            CollisionEventsEnabled,
         ));
         if self.mass_kg < SWEPT_UNDER_KG {
             entity.insert(SweptCcd::default());
@@ -252,7 +254,13 @@ impl HullSources<'_, '_> {
         };
         let mut gathered = Gathered::default();
         self.gather(part, Transform::IDENTITY, top.mass_kg, &sub, &mut gathered);
-        Some(self.finish(gathered, spec.map_or(ImpactMaterial::Steel, |s| s.material)))
+        // A wheel with its tyre on lands on the tyre, whatever the rim is made of.
+        let tyred = top.name.starts_with("Part_Wheel_")
+            && self.children.get(part).into_iter().flatten().any(|&c| {
+                parts.get(c).is_ok_and(|p| p.installed && p.name.starts_with("Part_Wheel_Tire"))
+            });
+        let material = if tyred { ImpactMaterial::Rubber } else { spec.map_or(ImpactMaterial::Steel, |s| s.material) };
+        Some(self.finish(gathered, material))
     }
 
     /// A workshop item: its own proxy and the proxies of its lid, flap or piston.
@@ -396,7 +404,7 @@ mod tests {
         world.entity_mut(tyre).insert(ChildOf(rim));
         let weigh = move |sources: HullSources, parts: Query<&DetachablePart>| sources.part(rim, &parts);
         let body = world.run_system_once(weigh).unwrap().unwrap();
-        assert_eq!((body.mass_kg, body.material), (28.0, ImpactMaterial::Steel));
+        assert_eq!((body.mass_kg, body.material), (28.0, ImpactMaterial::Rubber));
         assert!(body.com.abs_diff_eq(Vec3::X * (1.5 / 28.0), 1e-5), "{}", body.com);
         let around = body.collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0);
         assert!(around.min.abs_diff_eq(Vec3::new(-0.25, -0.35, -0.35), 1e-3), "{}", around.min);
