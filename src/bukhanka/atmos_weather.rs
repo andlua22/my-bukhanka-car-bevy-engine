@@ -126,6 +126,8 @@ const LOOK_DEFAULTS: &[(&str, f32)] = &[
     ("sky.brightness", 1.0),
     ("fog.distance", 240.0),
     ("shafts.strength", 0.85),
+    // Atmos replaces the camera's VolumetricFog when its step count differs from this.
+    ("shafts.steps", 28.0),
     ("shadows.contact", 1.0),
     ("shadows.distance", 110.0),
     ("shadows.cascades", 4.0),
@@ -328,6 +330,12 @@ mod tests {
         app.update();
         assert!(knobs::is_set("time.hour"), "a stopped clock keeps its hour");
         knobs::set("time.hour", None);
+    }
+
+    #[test]
+    fn atmos_is_told_the_cameras_step_count() {
+        let steps = camera_volumetrics().step_count as f32;
+        assert!(LOOK_DEFAULTS.contains(&("shafts.steps", steps)));
     }
 
     #[test]
