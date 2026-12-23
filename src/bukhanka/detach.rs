@@ -50,7 +50,7 @@ const CORE_M: (f32, f32) = (0.06, 0.25);
 const GAP_M: f32 = 0.01;
 
 /// Where a thing meant to be at `want` ends up on its way there from the eye: short of the first
-/// solid in the way.
+/// solid in the way. A thing longer than the wall is far comes to lie past the eye, behind it.
 pub fn pulled_back(
     spatial: &SpatialQuery,
     collider: &Collider,
@@ -68,19 +68,29 @@ pub fn pulled_back(
     half.sort_by(f32::total_cmp);
     let core = Collider::sphere(half[1].clamp(CORE_M.0, CORE_M.1));
     let Ok((dir, len)) = Dir3::new_and_length(want + middle - eye) else { return want };
-    let config = ShapeCastConfig { max_distance: len, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
-    // What a shape already overlaps at the eye is left out of its cast: it would stop it there, at the
-    // face. A wide thing overlaps a wall beside the player, a tall one the roof of the van.
+    // The whole of it sets out from just behind the eye: from around the eye, a long thing would
+    // already be in the wall it is held toward, and pass it.
+    let turned = collider.aabb(Vec3::ZERO, turn, 0.0);
+    let reach = ((turned.max - turned.min) / 2.0).dot(dir.abs());
+    let config = |max_distance| ShapeCastConfig { max_distance, ignore_origin_penetration: true, ..ShapeCastConfig::DEFAULT };
+    // What a shape already overlaps where it sets out is left out of its cast: it would stop it there,
+    // at the face. A wide thing overlaps a wall beside the player, a tall one the roof of the van.
     let clear_of = |shape: &Collider, at: Vec3, turn: Quat| {
         let mut clear = filter.clone();
         clear.excluded_entities.extend(spatial.shape_intersections(shape, at, turn, filter));
         clear
     };
-    let from = eye - middle;
-    let whole = spatial.cast_shape_predicate(collider, from, turn, dir, &config, &clear_of(collider, from, turn), solid);
+    let from = eye - middle - *dir * reach;
+    let whole = spatial.cast_shape_predicate(collider, from, turn, dir, &config(len + reach), &clear_of(collider, from, turn), solid);
     // Its middle still stops at what the whole of it passed over.
-    let core = spatial.cast_shape_predicate(&core, eye, Quat::IDENTITY, dir, &config, &clear_of(&core, eye, Quat::IDENTITY), solid);
-    let stop = [whole, core].into_iter().flatten().map(|hit| (hit.distance - GAP_M).max(0.0)).fold(len, f32::min);
+    let core = spatial.cast_shape_predicate(&core, eye, Quat::IDENTITY, dir, &config(len), &clear_of(&core, eye, Quat::IDENTITY), solid);
+    let stop = [
+        whole.map(|hit| (hit.distance - GAP_M).max(0.0) - reach),
+        core.map(|hit| (hit.distance - GAP_M).max(0.0)),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(len, f32::min);
     eye - middle + *dir * stop
 }
 
@@ -522,6 +532,16 @@ mod tests {
             (near, past)
         };
         let (near, past) = app.world_mut().run_system_once(carry).unwrap();
+        // A rod longer than the eye is from the wall, pointed at it: its end stays on this side.
+        let pointed = |spatial: SpatialQuery, sensors: Query<(), With<Sensor>>, doorways: Query<&DoorwayCollider>| {
+            let solid = |e| stops_items(e, &sensors, &doorways);
+            let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+            let eye = Vec3::new(0.0, 1.5, -0.6);
+            let rod = Collider::cuboid(0.1, 0.1, 1.0);
+            pulled_back(&spatial, &rod, eye, eye - Vec3::Z * 0.5, Quat::IDENTITY, &filter, &solid)
+        };
+        let rod = app.world_mut().run_system_once(pointed).unwrap();
+        assert!(rod.z - 0.5 > -1.0 && rod.z - 0.5 < -0.97, "its end is at z {}", rod.z - 0.5);
         assert!(near.abs_diff_eq(Vec3::new(-0.3, 1.4, -0.4), 1e-4), "nothing in the way: {near}");
         // The wall's face is at -1.0 and the box reaches 0.2 ahead of its middle.
         assert!((past.z - (-0.79)).abs() < 0.02, "{past}");

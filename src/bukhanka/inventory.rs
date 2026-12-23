@@ -2999,13 +2999,13 @@ fn handle_drop_pack_backpack_keys(
                 let fwd = cam_gtf.forward().as_vec3();
                 let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
                 let mut place_pos = cam_gtf.translation() + fwd_flat * 0.95 - Vec3::new(0.0, 0.55, 0.0);
+                // Upright, its front to the player, so that what is in it lies as it was packed.
+                let turn = Quat::from_rotation_y((-fwd_flat.x).atan2(-fwd_flat.z));
                 if let Ok(collider) = colliders_q.get(bp_ent) {
                     let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
                     let solid = |e| stops_items(e, &sensors_q, &doorways_q);
-                    place_pos = pulled_back(&spatial_query, collider, cam_gtf.translation(), place_pos, Quat::IDENTITY, &filter, &solid);
+                    place_pos = pulled_back(&spatial_query, collider, cam_gtf.translation(), place_pos, turn, &filter, &solid);
                 }
-                // Upright, its front to the player, so that what is in it lies as it was packed.
-                let turn = Quat::from_rotation_y((-fwd_flat.x).atan2(-fwd_flat.z));
                 if let Ok((_, _, mut vis, mut tf, lv_opt, av_opt)) = items_q.get_mut(bp_ent) {
                     commands.entity(bp_ent).remove::<(Sensor, SleepingDisabled)>().insert((
                         RigidBody::Dynamic,
