@@ -516,6 +516,25 @@ fn sync_sim_state_from_dynamic_body(
     }
 }
 
+/// Rotation that points a driveshaft from the transfer-case yoke at the pinion flange of its axle,
+/// whose origin is at height `axle_y`. The joints are the `Anchor_Yoke_*` empties on the flange
+/// centres; a body exported without them gets the design positions.
+fn driveshaft_tilt(registry: &BukhankaRegistry, is_front: bool, axle_y: f32) -> Quat {
+    let (tc_name, axle_name, tc_design, axle_design) = if is_front {
+        ("Anchor_Yoke_TC_Front", "Anchor_Yoke_FrontAxle", Vec3::new(0.110, 0.440, 0.340), Vec3::new(0.060, 0.372, 1.050))
+    } else {
+        ("Anchor_Yoke_TC_Rear", "Anchor_Yoke_RearAxle", Vec3::new(0.060, 0.520, 0.025), Vec3::new(0.060, 0.372, -1.040))
+    };
+    let anchors = &registry.anchors_by_name;
+    let tc = anchors.get(tc_name).map_or(tc_design, |a| a.vehicle);
+    let rest = anchors.get(axle_name).map_or(axle_design, |a| a.vehicle);
+    // The flange rides with the axle, at its exported height above the axle origin.
+    let above_axle = anchors.get(axle_name).map_or(0.0, |a| a.local.y);
+    let rest_dir = (rest - tc).normalize();
+    let live_dir = (Vec3::new(rest.x, axle_y + above_axle, rest.z) - tc).normalize_or(rest_dir);
+    Quat::from_rotation_arc(rest_dir, live_dir)
+}
+
 fn animate_wheels_axles_and_driveshafts(
     mut susp: ResMut<SuspensionState>,
     registry: Res<BukhankaRegistry>,
@@ -581,23 +600,56 @@ fn animate_wheels_axles_and_driveshafts(
         if parts_q.get(ent).is_ok_and(|p| !p.installed) {
             continue;
         }
-        let (rk_yoke, diff_yoke) = if sh.is_front {
-            (Vec3::new(0.110, 0.440, 0.340), Vec3::new(0.060, front_axle_y, 1.050))
-        } else {
-            (Vec3::new(0.060, 0.520, 0.025), Vec3::new(0.060, rear_axle_y, -1.040))
-        };
-        let rest_dir = if sh.is_front {
-            (Vec3::new(0.060, 0.372, 1.050) - rk_yoke).normalize()
-        } else {
-            (Vec3::new(0.060, 0.372, -1.040) - rk_yoke).normalize()
-        };
-        let live_dir = (diff_yoke - rk_yoke).normalize_or(rest_dir);
-        let tilt = Quat::from_rotation_arc(rest_dir, live_dir);
+        let axle_y = if sh.is_front { front_axle_y } else { rear_axle_y };
+        let tilt = driveshaft_tilt(&registry, sh.is_front, axle_y);
         let spin_ratio = if sh.is_front && sim.drive_mode == DriveMode::TwoWd {
             0.0
         } else {
             4.11
         };
         tf.rotation = tilt * sh.rest_rotation * Quat::from_rotation_z(sim.wheel_spin * spin_ratio);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bukhanka::assets::VehicleAnchor;
+
+    fn registry(anchors: &[(&str, Vec3, f32)]) -> BukhankaRegistry {
+        let mut reg = BukhankaRegistry::default();
+        for &(name, vehicle, above) in anchors {
+            let local = Vec3::new(0.0, above, 0.0);
+            reg.anchors_by_name.insert(name.to_owned(), VehicleAnchor { entity: Entity::PLACEHOLDER, local, vehicle });
+        }
+        reg
+    }
+
+    #[test]
+    fn anchors_with_the_design_values_leave_the_shafts_as_they_were() {
+        let none = registry(&[]);
+        let design = registry(&[
+            ("Anchor_Yoke_TC_Front", Vec3::new(0.110, 0.440, 0.340), 0.0),
+            ("Anchor_Yoke_FrontAxle", Vec3::new(0.060, 0.372, 1.050), 0.0),
+            ("Anchor_Yoke_TC_Rear", Vec3::new(0.060, 0.520, 0.025), 0.0),
+            ("Anchor_Yoke_RearAxle", Vec3::new(0.060, 0.372, -1.040), 0.0),
+        ]);
+        for is_front in [true, false] {
+            for axle_y in [0.22, 0.372, 0.46] {
+                assert_eq!(driveshaft_tilt(&design, is_front, axle_y), driveshaft_tilt(&none, is_front, axle_y));
+            }
+            assert!(driveshaft_tilt(&none, is_front, 0.372).angle_between(Quat::IDENTITY) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_shaft_follows_the_flange_of_its_anchor() {
+        // The front pinion flange of the model: beside and above the axle origin.
+        let (tc, flange) = (Vec3::new(0.110, 0.440, 0.340), Vec3::new(0.110, 0.388, 0.904));
+        let reg = registry(&[("Anchor_Yoke_TC_Front", tc, 0.0), ("Anchor_Yoke_FrontAxle", flange, 0.016)]);
+        assert!(driveshaft_tilt(&reg, true, 0.372).angle_between(Quat::IDENTITY) < 1e-3);
+        let dropped = driveshaft_tilt(&reg, true, 0.22) * (flange - tc).normalize();
+        let want = (Vec3::new(0.110, 0.236, 0.904) - tc).normalize();
+        assert!(dropped.abs_diff_eq(want, 1e-5), "{dropped} instead of {want}");
     }
 }

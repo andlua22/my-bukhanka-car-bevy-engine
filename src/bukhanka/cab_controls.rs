@@ -5,7 +5,7 @@ use super::assets::{
 };
 use super::engine_sim::EngineSimState;
 use super::fluids::VehicleFluids;
-use super::inventory::{HandsState, MechanicSfx};
+use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
 
 /// 3-position ignition cylinder state turned via `Part_Switch_IgnitionKey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -521,7 +521,7 @@ pub(crate) fn animate_cab_controls_and_wipers(
     sim: Res<EngineSimState>,
     fluids: Res<VehicleFluids>,
     mut ctrl_q: Query<(&CabControl, &mut Transform)>,
-    mut wiper_q: Query<(&AnimWiper, &mut Transform), Without<CabControl>>,
+    mut wiper_q: Query<(&AnimWiper, &mut Transform), (Without<CabControl>, Without<PhysicalItem>)>,
     mut hinge_q: Query<(&mut HingePart, &Transform), (Without<CabControl>, Without<AnimWiper>)>,
 ) {
     let dt = time.delta_secs();
@@ -628,7 +628,8 @@ fn animate_pedals(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     sim: Res<EngineSimState>,
-    mut pedals_q: Query<(&AnimPedal, &mut Transform)>,
+    // A pedal in the hand or on the floor is not moved by the driver's feet.
+    mut pedals_q: Query<(&AnimPedal, &mut Transform), Without<PhysicalItem>>,
 ) {
     let dt = time.delta_secs();
     let braking = sim.driving_mode && (keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown));

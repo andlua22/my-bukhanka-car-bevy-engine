@@ -553,6 +553,11 @@ pub(crate) fn structural_part_hint(name: &str) -> Option<(&'static str, &'static
             "E / Click: Sit & Drive · Shift+E (when unbolted): Remove seat",
             "Driver Seat — E/Click to sit & drive, or unbolt & Shift+E to remove.",
         )),
+        // Targetable like any part, but the driving code would not notice one gone.
+        "Part_Pedal_Clutch" | "Part_Pedal_Brake" | "Part_Pedal_Gas" => Some((
+            "Pedal · Fixed to its bracket",
+            "Pedals stay on their brackets.",
+        )),
         _ => None,
     }
 }
@@ -1535,40 +1540,16 @@ fn handle_mechanic_interactions(
             }
         }
         InteractKind::AssemblySocket => {
-            // Allow swapping a fresh Spare Wheel directly onto an unbolted wheel socket!
-            if let Ok(asm) = mq.asm_q.get(t_ent)
-                && asm.part_name.starts_with("Part_Wheel_Rim_")
-                && let Some(held_ent) = hands.main_hand
-                && mq.parts_q.get(held_ent).is_ok_and(|p| p.name == "Part_Wheel_Spare")
-            {
-                let rim_ent = asm.part_entity;
-                let mount_tf = asm.mount_local_tf;
-                let mount_parent = asm.mount_parent;
-                commands.entity(rim_ent).insert((mount_tf, Visibility::Inherited, RigidBody::Static));
-                if let Some(parent) = mount_parent {
-                    commands.entity(parent).add_child(rim_ent);
-                }
-                if let Ok(mut p) = mq.parts_q.get_mut(rim_ent) {
-                    p.installed = true;
-                }
-                if let Ok(mut t) = mq.tires_q.get_mut(rim_ent) {
-                    t.punctured = false;
-                    t.leak_rate_bar_s = 0.0;
-                    t.pressure_bar = t.target_bar;
-                    t.tread_wear = 0.02;
-                    t.recompute_grip();
-                }
-                commands.entity(held_ent).insert(Visibility::Hidden);
-                commands.entity(t_ent).despawn();
-                hands.main_hand = None;
-                hands.push_sfx(MechanicSfx::MetalDrop);
-                hands.notify("Swapped in Spare Wheel (2.2 bar fresh tire)! Bolt 5 lug nuts.");
-                return;
-            }
             let Ok(asm) = mq.asm_q.get(t_ent) else {
                 return;
             };
-            if hands.main_hand != Some(asm.part_entity) {
+            // The spare goes on an unbolted hub in place of the wheel that was there: that wheel is
+            // put back with a fresh tyre and the spare is used up.
+            let spare = hands.main_hand.filter(|&held| {
+                asm.part_name.starts_with("Part_Wheel_Rim_")
+                    && mq.parts_q.get(held).is_ok_and(|p| p.name == "Part_Wheel_Spare")
+            });
+            if spare.is_none() && hands.main_hand != Some(asm.part_entity) {
                 hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
@@ -1635,6 +1616,20 @@ fn handle_mechanic_interactions(
             commands.entity(t_ent).despawn();
             hands.main_hand = None;
             hands.push_sfx(MechanicSfx::MetalDrop);
+            if let Some(spare) = spare {
+                if let Ok(mut t) = mq.tires_q.get_mut(part_ent) {
+                    t.punctured = false;
+                    t.leak_rate_bar_s = 0.0;
+                    t.pressure_bar = t.target_bar;
+                    t.tread_wear = 0.02;
+                    t.recompute_grip();
+                }
+                // Out of sight and out of reach, with its tyre.
+                commands.entity(spare).insert(Visibility::Hidden);
+                commands.entity(spare).insert_recursive::<Children>(ColliderDisabled);
+                hands.notify("Swapped in Spare Wheel (2.2 bar fresh tire)! Bolt 5 lug nuts.");
+                return;
+            }
             let next = if sealed_glass { "Its rubber seal holds it." } else { "Tighten its bolts." };
             hands.notify(format!("Installed {}! {next}", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
         }

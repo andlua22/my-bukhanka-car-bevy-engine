@@ -387,7 +387,14 @@ fn setup_socket_assets(
 
 /// Estimates clean ghost box half-extents + snap metadata for any detachable UAZ-452 part.
 pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
-    if name.contains("Bumper") {
+    if name.contains("DrainPlug") {
+        ("Drain Plug Seat", Vec3::splat(0.02), 0.22)
+    } else if name.contains("Dipstick") {
+        ("Dipstick Tube", Vec3::new(0.03, 0.20, 0.03), 0.28)
+    } else if name == "Part_Wheel_Spare" || name == "Part_Wheel_Tire_Spare" {
+        // The spare lies flat.
+        ("Spare Wheel Carrier", Vec3::new(0.37, 0.12, 0.37), 0.62)
+    } else if name.contains("Bumper") {
         ("Bumper Mount", Vec3::new(0.95, 0.06, 0.12), 0.75)
     } else if name.contains("FrontGrille") {
         ("Grille Frame", Vec3::new(0.38, 0.26, 0.06), 0.55)
@@ -421,7 +428,7 @@ pub fn part_socket_spec(name: &str) -> (&'static str, Vec3, f32) {
         ("Engine Cover Bay", Vec3::new(0.36, 0.34, 0.44), 0.68)
     } else if name.contains("Axle_") {
         ("Live Axle Mount", Vec3::new(0.84, 0.22, 0.22), 0.78)
-    } else if name.contains("Wheel_Rim_") || name.contains("Wheel_Spare") {
+    } else if name.contains("Wheel_Rim_") {
         ("Wheel Hub (5x139.7)", Vec3::new(0.14, 0.36, 0.36), 0.62)
     } else if name.contains("Wheel_Tire_") {
         ("Tire Bead (225/75 R16)", Vec3::new(0.14, 0.37, 0.37), 0.62)

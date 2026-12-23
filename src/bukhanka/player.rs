@@ -583,6 +583,29 @@ fn update_interaction_raycast(
         }
         None
     };
+    // The held part's own socket wins over the others its sphere overlaps: the gears sit 4 cm
+    // apart under the larger socket of the top cover.
+    let own_socket = |e: Entity| rq.asm_q.get(e).is_ok_and(|a| hands.main_hand == Some(a.part_entity));
+    if all_hits.iter().any(|h| own_socket(h.entity)) {
+        all_hits.retain(|h| own_socket(h.entity) || rq.asm_q.get(h.entity).is_err());
+    }
+    // Bare hands turn no bolt. Once every bolt of a part is slack, they give way to the part under
+    // them, which can now be pulled: a drain plug or a wingnut could not be taken otherwise.
+    if hands.main_hand.is_none() && !sim.driving_mode {
+        let slack = |b: Entity| rq.bolts_q.get(b).is_ok_and(|b| b.tightness < 0.05);
+        // Parts the ray meets by a volume of their own, not merely by one of their bolts.
+        let under: Vec<Entity> = all_hits
+            .iter()
+            .filter(|h| rq.bolts_q.get(h.entity).is_err())
+            .filter_map(|h| part_of(h.entity))
+            .collect();
+        all_hits.retain(|h| {
+            let part = rq.bolts_q.get(h.entity).ok().and_then(|b| b.parent_part);
+            part.filter(|p| under.contains(p))
+                .and_then(|p| rq.parts_q.get(p).ok())
+                .is_none_or(|(p, _)| !p.required_bolts.iter().all(|&b| slack(b)))
+        });
+    }
     // A lowered pane hangs inside its door: only what is still above its closed lower edge shows.
     all_hits.retain(|h| {
         let pane = part_of(h.entity).unwrap_or(h.entity);
@@ -684,7 +707,10 @@ fn update_interaction_raycast(
             || nm.starts_with("Conn_SparkPlug_")
             || nm == "Conn_Alternator"
             || nm == "Conn_Starter"
-            || (nm.starts_with("Part_UMZ417_") && !nm.contains("Radiator") && !nm.contains("HeadlightBulb"))
+            || (nm.starts_with("Part_UMZ417_")
+                && !nm.contains("Radiator")
+                && !nm.contains("HeadlightBulb")
+                && !nm.contains("DrainPlug"))
         {
             return doghouse_accessible;
         }
@@ -895,6 +921,12 @@ fn update_interaction_raycast(
 
     let mut cur = hit_ent;
     for _ in 0..4 {
+        // The spare and its tyre are one wheel to the crosshair: the tyre's proxy covers the rim.
+        if rq.parts_q.get(cur).is_ok_and(|(p, _)| p.installed && p.name == "Part_Wheel_Tire_Spare")
+            && let Ok(spare) = parents_q.get(cur)
+        {
+            cur = spare.parent();
+        }
         if let Ok((part, _)) = rq.parts_q.get(cur)
             && !sim.driving_mode
             && part.name == "Part_Body_Seat_Driver"
@@ -1338,6 +1370,12 @@ mod tests {
     const LATCH: Vec3 = Vec3::new(0.308, 0.747, 0.82);
     const GLOVEBOX: Vec3 = Vec3::new(-0.505, 1.158, 1.762);
     const GRAB_HANDLE: Vec3 = Vec3::new(-0.505, 1.326, 1.755);
+    const GEAR: Vec3 = Vec3::new(-4.0, 1.0, -3.0);
+    const SPARE: Vec3 = Vec3::new(-4.0, 1.0, -1.5);
+    const HUB: Vec3 = Vec3::new(-4.0, 1.0, 0.0);
+    const PLUG: Vec3 = Vec3::new(-4.0, 1.0, 1.5);
+    const HOSE: Vec3 = Vec3::new(-4.0, 1.0, 3.0);
+    const PEDAL: Vec3 = Vec3::new(-4.0, 1.0, 4.5);
     /// Eye of someone in the cargo bay.
     const CARGO_EYE: Vec3 = Vec3::new(0.1, 1.85, -0.4);
 
@@ -1349,20 +1387,26 @@ mod tests {
 
     impl Rig {
         /// A cab door with its mirror and two windows, the folding table and the glovebox lid under
-        /// its grab handle. Loaded the way the
+        /// its grab handle, each with the proxy of the 0C export. Loaded the way the
         /// glTF loader delivers them (a `Col_*` mesh is a node with a primitive child of the same
         /// name) into a van that is not at the origin, with the real crosshair and click systems.
         fn new() -> Self {
-            Self::build(false)
+            Self::build(false, false)
         }
 
         /// With the driver seat and a doghouse latch beyond the table. Only for the tests that need
         /// them: the seat takes clicks through the doors, which no panel hides it from.
         fn with_cab() -> Self {
-            Self::build(true)
+            Self::build(true, false)
         }
 
-        fn build(cab: bool) -> Self {
+        /// Beside the van: a gear under the gearbox top cover, the spare with its tyre, a front hub
+        /// wheel, the drain plug and a radiator hose with its clamps.
+        fn with_mechanicals() -> Self {
+            Self::build(false, true)
+        }
+
+        fn build(cab: bool, mech: bool) -> Self {
             let mut app = App::new();
             app.add_plugins((
                 MinimalPlugins,
@@ -1373,6 +1417,14 @@ mod tests {
                 PhysicsPlugins::default(),
                 PhysicalInventoryPlugin,
             ))
+            .add_systems(
+                Update,
+                (
+                    crate::bukhanka::assets::shut_enclosed_proxies,
+                    crate::bukhanka::fluids::spawn_vehicle_service_points,
+                    crate::bukhanka::fluids::gate_service_points,
+                ),
+            )
             .insert_resource(Time::<Fixed>::from_hz(60.0))
             .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
             .init_asset::<StandardMaterial>()
@@ -1407,6 +1459,22 @@ mod tests {
             let table_top = slab(Vec3::new(0.56, 0.018, 0.268), Vec3::new(0.0, 0.04, -0.126));
             let seat_box = slab(Vec3::new(0.47, 0.637, 0.593), Vec3::new(0.021, 0.44, -0.057));
             let lid = slab(Vec3::new(0.49, 0.146, 0.04), Vec3::new(0.005, 0.076, -0.01));
+            // Proxies the size of the boxes the loader used to make up for these parts.
+            let mirror_box = slab(Vec3::new(0.26, 0.30, 0.22), Vec3::ZERO);
+            let lid_box = slab(Vec3::new(0.50, 0.146, 0.045), Vec3::new(0.0, 0.075, -0.008));
+            let handle_box = slab(Vec3::new(0.40, 0.034, 0.08), Vec3::new(0.0, 0.0, -0.022));
+            let latch_box = slab(Vec3::new(0.026, 0.078, 0.06), Vec3::new(0.009, 0.029, -0.012));
+            let pane_box = slab(Vec3::new(0.01, 0.36, 0.50), Vec3::ZERO);
+            // Thicker than the glass, as a hull of the bowed windscreen is.
+            let screen_box = slab(Vec3::new(1.58, 0.45, 0.14), Vec3::ZERO);
+            let cover_box = slab(Vec3::new(0.24, 0.04, 0.44), Vec3::ZERO);
+            let gear_box = slab(Vec3::new(0.09, 0.09, 0.03), Vec3::ZERO);
+            let tyre_box = slab(Vec3::new(0.74, 0.23, 0.74), Vec3::ZERO);
+            let rim_box = slab(Vec3::new(0.44, 0.20, 0.44), Vec3::ZERO);
+            let hub_box = slab(Vec3::new(0.20, 0.44, 0.44), Vec3::ZERO);
+            let plug_box = slab(Vec3::new(0.03, 0.02, 0.03), Vec3::ZERO);
+            let hose_box = slab(Vec3::new(0.05, 0.05, 0.30), Vec3::ZERO);
+            let pedal_box = slab(Vec3::new(0.09, 0.14, 0.05), Vec3::ZERO);
             let mut scene = World::new();
             let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
             let mut node = |name: &str, tf: Transform, parent: Entity| {
@@ -1420,20 +1488,30 @@ mod tests {
             node("Socket_Bolt_M8_Door_FL_Hinge_98", bolt(Vec3::new(-0.05, -0.26, -0.036)), door);
             let mirror = node("Part_Body_Mirror_L", Transform::from_translation(MIRROR), door);
             node("Socket_Bolt_M6_Mirror_L_Top", bolt(MIRROR_BOLT), mirror);
+            // A `Col_*` mesh: a node with a primitive child of the same name.
+            let mut extra = Vec::new();
+            let mut proxy = |node: &mut dyn FnMut(&str, Transform, Entity) -> Entity, name: &str, part: Entity, mesh: Mesh3d| {
+                let col = node(name, Transform::IDENTITY, part);
+                extra.push((node(name, Transform::IDENTITY, col), mesh));
+            };
+            proxy(&mut node, "Col_Body_Mirror_L", mirror, mirror_box);
             let pane_node = node("Part_Door_Glass_FL", Transform::from_translation(DOOR_PANE), door);
             let pane_prim = node("Part_Door_Glass_FL.Glass", Transform::IDENTITY, pane_node);
+            proxy(&mut node, "Col_Door_Glass_FL", pane_node, pane_box);
             let side = node("Part_Body_SideGlass_L1", Transform::from_translation(SIDE_GLASS), top);
             let side_col = node("Col_Body_SideGlass_L1", Transform::IDENTITY, side);
             let side_prim = node("Col_Body_SideGlass_L1", Transform::IDENTITY, side_col);
             let front = node("Part_Body_Windshield", Transform::from_translation(WINDSCREEN), top);
             let front_prim = node("Part_Body_Windshield.Glass", Transform::IDENTITY, front);
+            proxy(&mut node, "Col_Body_Windshield", front, screen_box);
             let table = node("Part_Body_FoldingTable", Transform::from_translation(TABLE), top);
             let table_col = node("Col_Body_FoldingTable", Transform::IDENTITY, table);
             let table_prim = node("Col_Body_FoldingTable", Transform::IDENTITY, table_col);
             let seat_prim = cab.then(|| {
                 let seat = node("Part_Body_Seat_Driver", Transform::from_translation(SEAT), top);
                 let seat_col = node("Col_Body_Seat_Driver", Transform::IDENTITY, seat);
-                node("Part_Doghouse_Latch_2", Transform::from_translation(LATCH), top);
+                let latch = node("Part_Doghouse_Latch_2", Transform::from_translation(LATCH), top);
+                proxy(&mut node, "Col_Doghouse_Latch_2", latch, latch_box);
                 node("Col_Body_Seat_Driver", Transform::IDENTITY, seat_col)
             });
             let glovebox = node("Part_Body_GloveboxLid", Transform::from_translation(GLOVEBOX), top);
@@ -1441,7 +1519,38 @@ mod tests {
             // On the back of the lid, so that the box of the lid is in front of it.
             let screw = Transform::from_xyz(-0.21, 0.016, 0.02).with_rotation(Quat::from_rotation_x(FRAC_PI_2));
             node("Socket_Bolt_M6_Glovebox_L", screw, glovebox);
-            node("Part_Body_GrabHandle", Transform::from_translation(GRAB_HANDLE), top);
+            proxy(&mut node, "Col_Body_GloveboxLid", glovebox, lid_box);
+            let grab = node("Part_Body_GrabHandle", Transform::from_translation(GRAB_HANDLE), top);
+            proxy(&mut node, "Col_Body_GrabHandle", grab, handle_box);
+            if mech {
+                let at = Transform::from_translation;
+                let cover = node("Part_Drive_Gearbox_TopCover", at(GEAR + Vec3::Y * 0.12), top);
+                proxy(&mut node, "Col_Drive_Gearbox_TopCover", cover, cover_box);
+                let gear = node("Part_Drive_Gear_4th", at(GEAR), top);
+                proxy(&mut node, "Col_Drive_Gear_4th", gear, gear_box);
+                let spare = node("Part_Wheel_Spare", at(SPARE), top);
+                proxy(&mut node, "Col_Wheel_Spare", spare, rim_box);
+                let tyre = node("Part_Wheel_Tire_Spare", Transform::IDENTITY, spare);
+                proxy(&mut node, "Col_Wheel_Tire_Spare", tyre, tyre_box);
+                let hub = node("Part_Wheel_Rim_FL", at(HUB), top);
+                proxy(&mut node, "Col_Wheel_Rim_FL", hub, hub_box);
+                node("Socket_Bolt_M14_Lug_FL_01", bolt(Vec3::new(-0.12, 0.0, 0.0)), hub);
+                let plug = node("Part_UMZ417_DrainPlug", at(PLUG), top);
+                proxy(&mut node, "Col_UMZ417_DrainPlug", plug, plug_box);
+                // The axis points down, out of the pan.
+                node("Socket_Bolt_M10_DrainPlug", Transform::from_xyz(0.0, -0.01, 0.0).with_rotation(Quat::from_rotation_x(2.0 * FRAC_PI_2)), plug);
+                node("Anchor_DrainPlug", at(PLUG), top);
+                let pedal = node("Part_Pedal_Brake", at(PEDAL), top);
+                proxy(&mut node, "Col_Pedal_Brake", pedal, pedal_box);
+                let hose = node("Part_UMZ417_RadiatorHose_Upper", at(HOSE), top);
+                proxy(&mut node, "Col_UMZ417_RadiatorHose_Upper", hose, hose_box);
+                for (end, z) in [("01", -0.13), ("02", 0.13)] {
+                    node(&format!("Socket_Bolt_M6_HoseClamp_Upper_{end}"), at(Vec3::new(0.0, 0.0, z)), hose);
+                }
+            }
+            for (ent, mesh) in extra {
+                scene.entity_mut(ent).insert(mesh);
+            }
             for (ent, mesh) in [
                 (leaf_prim, leaf),
                 (side_prim, pane),
@@ -1481,6 +1590,9 @@ mod tests {
             let cam = world.spawn((PlayerCamera, Transform::IDENTITY)).id();
             let mut rig = Self { app, cam, root };
             rig.run(5);
+            // Only the body is loaded here. The service points wait for the whole van.
+            rig.app.world_mut().resource_mut::<BukhankaRegistry>().vehicle_ready = true;
+            rig.run(3);
             rig
         }
 
@@ -1665,9 +1777,13 @@ mod tests {
                 .iter(r.app.world())
                 .map(|p| p.source_name.clone())
                 .collect();
-            for (proxy, n) in [("Col_Body_SideGlass_L1", 2), ("Part_Body_Windshield", 1), ("Part_Door_Glass_FL", 1)] {
+            for (proxy, n) in [("Col_Body_SideGlass_L1", 2), ("Part_Body_Windshield", 1), ("Col_Door_Glass_FL", 2)] {
                 assert_eq!(proxies.iter().filter(|p| *p == proxy).count(), n, "{proxy}");
             }
+            // The windscreen keeps its triangles: its exported proxy gets no collider.
+            let mut shapes = r.app.world_mut().query::<(&ParsedColliderProxy, Has<Collider>)>();
+            let hulls = shapes.iter(r.app.world()).filter(|(p, solid)| p.source_name == "Col_Body_Windshield" && *solid);
+            assert_eq!(hulls.count(), 0);
             // Also low, where the chassis collider stands in front of the pane, and from inside.
             for view in [out - Vec3::Y * 0.12, -out * 0.5, out] {
                 let spot = at - Vec3::Y * 0.12;
@@ -1867,5 +1983,188 @@ mod tests {
         assert!(r.hand().is_none() && r.installed(lid));
         r.run(20);
         lid_top_to_bottom(&mut r);
+    }
+
+    /// Looks away from everything and puts down what is in the hand.
+    fn put_down(r: &mut Rig) {
+        r.aim(r.root, Vec3::new(-9.0, 1.5, -6.0), Vec3::new(-12.0, 1.5, -6.0));
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        r.run(3);
+        assert!(r.hand().is_none());
+    }
+
+    fn hold(r: &mut Rig, kind: Option<WorkshopKind>) {
+        let tool = kind.map(|kind| {
+            let tool = PhysicalItem {
+                label: "Tool".to_owned(),
+                kind,
+                weight_kg: 0.2,
+                volume_l: 0.2,
+                size: ItemSizeClass::Small,
+                stowed_in: None,
+                hung_on: None,
+            };
+            r.app.world_mut().spawn((tool, Transform::IDENTITY, Visibility::default())).id()
+        });
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = tool;
+    }
+
+    fn set_bolts(r: &mut Rig, part: Entity, tightness: f32) {
+        for b in r.app.world().get::<DetachablePart>(part).unwrap().required_bolts.clone() {
+            r.app.world_mut().get_mut::<BoltSocket>(b).unwrap().tightness = tightness;
+        }
+    }
+
+    const SIDE: Vec3 = Vec3::new(-1.2, 0.0, 0.0);
+    const ABOVE: Vec3 = Vec3::new(-0.3, 1.0, 0.0);
+    const BELOW: Vec3 = Vec3::new(-0.3, -0.8, 0.0);
+
+    #[test]
+    fn a_gear_is_out_of_reach_until_the_top_cover_is_off() {
+        let mut r = Rig::with_mechanicals();
+        let (cover, gear, root) = (r.part("Part_Drive_Gearbox_TopCover"), r.part("Part_Drive_Gear_4th"), r.root);
+        // Through where the case walls are: it has no collider to stop the ray.
+        let t = r.aim(root, GEAR + SIDE, GEAR);
+        assert_ne!(t.entity, Some(gear), "a gear through the closed case: {t:?}");
+        r.aim(root, GEAR + ABOVE + Vec3::Y * 0.12, GEAR + Vec3::Y * 0.12);
+        r.click();
+        assert_eq!(r.hand(), Some(cover));
+        put_down(&mut r);
+        let t = r.aim(root, GEAR + SIDE, GEAR);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(gear)), "{t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(gear));
+        // Back in from above, through the larger socket left by the cover.
+        let t = r.aim(root, GEAR + ABOVE, GEAR);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(gear));
+    }
+
+    #[test]
+    fn the_spare_is_one_wheel_and_goes_onto_a_bare_hub() {
+        let mut r = Rig::with_mechanicals();
+        let (spare, tyre, hub, root) = (
+            r.part("Part_Wheel_Spare"),
+            r.part("Part_Wheel_Tire_Spare"),
+            r.part("Part_Wheel_Rim_FL"),
+            r.root,
+        );
+        let nut = r.app.world().get::<DetachablePart>(hub).unwrap().required_bolts[0];
+        r.loosen(hub);
+        r.aim(root, HUB + SIDE + Vec3::Y * 0.3, HUB + Vec3::Y * 0.12);
+        r.click();
+        assert_eq!(r.hand(), Some(hub));
+        put_down(&mut r);
+        assert_eq!(r.app.world().get::<Visibility>(nut), Some(&Visibility::Hidden));
+        // Aimed at its tyre, far outside the rim.
+        let at = SPARE + Vec3::new(0.0, 0.0, 0.30);
+        let t = r.aim(root, at + ABOVE, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(spare)), "{t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(spare));
+        assert!(r.installed(tyre));
+        assert_eq!(r.app.world().get::<ChildOf>(tyre).unwrap().parent(), spare);
+        let t = r.aim(root, HUB + SIDE, HUB);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        r.run(5);
+        assert!(r.hand().is_none() && r.installed(hub) && !r.installed(spare));
+        assert!(r.app.world().get::<PhysicalItem>(hub).is_none(), "the wheel on the hub is no loose item");
+        assert_eq!(r.app.world().get::<BoltSocket>(nut).unwrap().tightness, 0.0);
+        assert_eq!(r.app.world().get::<Visibility>(nut), Some(&Visibility::Inherited));
+        assert_eq!(r.app.world().get::<Visibility>(spare), Some(&Visibility::Hidden));
+        let mut gone = vec![spare];
+        while let Some(e) = gone.pop() {
+            if r.app.world().get::<Collider>(e).is_some() {
+                assert!(r.app.world().get::<ColliderDisabled>(e).is_some(), "the used spare can still be picked");
+            }
+            gone.extend(r.app.world().get::<Children>(e).into_iter().flat_map(|c| c.iter()));
+        }
+    }
+
+    #[test]
+    fn a_pedal_is_picked_but_stays_on_its_bracket() {
+        let mut r = Rig::with_mechanicals();
+        let (pedal, root) = (r.part("Part_Pedal_Brake"), r.root);
+        let t = r.aim(root, PEDAL + OUT, PEDAL);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(pedal)), "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(pedal));
+    }
+
+    #[test]
+    fn a_slack_drain_plug_comes_out_and_goes_back() {
+        let mut r = Rig::with_mechanicals();
+        let (plug, root) = (r.part("Part_UMZ417_DrainPlug"), r.root);
+        let bolt = PLUG - Vec3::Y * 0.01;
+        let points: Vec<_> = {
+            let mut q = r.app.world_mut().query::<(&FluidServicePoint, &Transform, Has<Mesh3d>)>();
+            q.iter(r.app.world())
+                .filter(|(p, ..)| p.kind == ServicePointKind::OilDrainPlug)
+                .map(|(_, t, mesh)| (t.translation, mesh))
+                .collect()
+        };
+        assert!(
+            matches!(points[..], [(at, false)] if at.abs_diff_eq(PLUG, 1e-4)),
+            "the drain point sits on its anchor without a mesh of its own: {points:?}"
+        );
+        hold(&mut r, Some(WorkshopKind::Wrench(17)));
+        let t = r.aim(root, bolt + BELOW, bolt);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+        set_bolts(&mut r, plug, 0.0);
+        // With the wrench the slack bolt can still be turned back.
+        let t = r.aim(root, bolt + BELOW, bolt);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+        hold(&mut r, None);
+        let t = r.aim(root, bolt + BELOW, bolt);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(plug)), "{t:?}");
+        // A slack bolt with nothing but itself under the crosshair stays a target.
+        let lone = bolt - Vec3::Y * 0.03;
+        let t = r.aim(root, lone + Vec3::Z, lone);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+        r.aim(root, bolt + BELOW, bolt);
+        r.click();
+        assert_eq!(r.hand(), Some(plug));
+        let t = r.aim(root, bolt + BELOW, bolt);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(plug));
+    }
+
+    #[test]
+    fn a_radiator_hose_needs_its_clamps_undone() {
+        let mut r = Rig::with_mechanicals();
+        let (hose, root) = (r.part("Part_UMZ417_RadiatorHose_Upper"), r.root);
+        let clamps = r.app.world().get::<DetachablePart>(hose).unwrap().required_bolts.clone();
+        assert_eq!(clamps.len(), 2);
+        assert!(clamps.iter().all(|&c| r.app.world().get::<BoltSocket>(c).unwrap().is_hose_clamp));
+        let t = r.aim(root, HOSE + SIDE, HOSE);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(hose)), "{t:?}");
+        r.click();
+        assert!(r.installed(hose) && r.hand().is_none(), "the hose came off with its clamps tight");
+        hold(&mut r, Some(WorkshopKind::Screwdriver));
+        let end = HOSE + Vec3::Z * 0.13;
+        let t = r.aim(root, end + SIDE, end);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
+        assert!(t.title.contains("Screwdriver"), "{t:?}");
+        set_bolts(&mut r, hose, 0.0);
+        hold(&mut r, None);
+        let t = r.aim(root, end + SIDE, end);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(hose)), "{t:?}");
+        r.click();
+        assert_eq!(r.hand(), Some(hose));
+        assert!(clamps.iter().all(|&c| r.app.world().get::<Visibility>(c) == Some(&Visibility::Hidden)));
+        let t = r.aim(root, HOSE + SIDE, HOSE);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(hose));
+        for &c in &clamps {
+            assert_eq!(r.app.world().get::<Visibility>(c), Some(&Visibility::Inherited));
+            assert_eq!(r.app.world().get::<BoltSocket>(c).unwrap().tightness, 0.0);
+        }
+        hold(&mut r, Some(WorkshopKind::Screwdriver));
+        let t = r.aim(root, end + SIDE, end);
+        assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");
     }
 }

@@ -12,9 +12,6 @@ use std::sync::OnceLock;
 
 /// `(node name, file, file)`: names that two GLBs may share, each with its reason. Keep it empty
 /// unless a duplicate is intended; the loader's registry keeps only the last one it sees.
-///
-/// The `Conn_*` empties in 01-03 (`Conn_FuelSender_L`, `Conn_Alternator_BPlus`, ...) and the plugs
-/// in 05 (`Conn_FuelSender_L_Plug`, `Conn_Alternator`, ...) are different names, so none is listed.
 const ALLOWED_DUPLICATES: &[(&str, &str, &str)] = &[];
 
 const BODY: &str = "04_body_bukhanka.glb";
@@ -651,4 +648,142 @@ fn phase_0b_parts_are_exported() {
         }
     }
     check("Phase 0B part list", bad);
+}
+
+fn module(prefix: &str) -> &'static Glb {
+    glbs().iter().find(|g| g.file.starts_with(prefix)).unwrap_or_else(|| panic!("no {prefix} GLB"))
+}
+
+/// Parts, proxies, sockets, anchors, budgets and fasteners as Phase 0C exports them.
+#[test]
+fn phase_0c_parts_are_exported() {
+    let mut bad = Vec::new();
+    let vehicle = ["01_", "02_", "03_", "04_", "05_"].map(module);
+    for g in vehicle {
+        for (i, n) in g.nodes.iter().enumerate() {
+            if !n.name.starts_with("Part_") || n.name == "Part_Body_MainShell" {
+                continue;
+            }
+            let proxy = format!("Col_{}", &n.name["Part_".len()..]);
+            if !g.nodes.iter().any(|c| c.parent == Some(i) && c.name == proxy) {
+                bad.push(format!("{}: {} has no {proxy}", g.file, n.name));
+            }
+        }
+    }
+    let find = |name: &str| vehicle.iter().find_map(|g| Some((*g, g.node(name)?)));
+
+    // (node, the parent it needs, if the code depends on one)
+    let mut wanted: Vec<(String, Option<String>)> = Vec::new();
+    let mut want = |node: &str, parent: Option<&str>| wanted.push((node.to_owned(), parent.map(str::to_owned)));
+    want("Part_UMZ417_DrainPlug", None);
+    want("Part_UMZ417_Dipstick", None);
+    want("Part_Drive_Gear_4th", None);
+    want("Part_Wheel_Tire_Spare", Some("Part_Wheel_Spare"));
+    // The plug is loose when the bolts of its own part are.
+    want("Socket_Bolt_M10_DrainPlug", Some("Part_UMZ417_DrainPlug"));
+    want("Socket_Bolt_M8_TP_Band", Some("Part_Drive_Tailpipe"));
+    want("Bolt_M8_TP_Band", Some("Socket_Bolt_M8_TP_Band"));
+    for hose in ["Upper", "Lower"] {
+        for end in ["01", "02"] {
+            want(
+                &format!("Socket_Bolt_M6_HoseClamp_{hose}_{end}"),
+                Some(&format!("Part_UMZ417_RadiatorHose_{hose}")),
+            );
+        }
+    }
+    for anchor in ["DrainPlug", "Dipstick", "RadiatorCap", "OilFiller", "FuelFiller_L", "FuelFiller_R", "Exhaust_Tip"] {
+        want(&format!("Anchor_{anchor}"), None);
+    }
+    want("Anchor_Yoke_FrontAxle", Some("Part_Axle_Front"));
+    want("Anchor_Yoke_RearAxle", Some("Part_Axle_Rear"));
+    want("Anchor_Yoke_TC_Front", Some("Part_Drive_TransferCase_RK"));
+    want("Anchor_Yoke_TC_Rear", Some("Part_Drive_TransferCase_RK"));
+    for (corner, axle) in [("FL", "Front"), ("FR", "Front"), ("RL", "Rear"), ("RR", "Rear")] {
+        let axle = format!("Part_Axle_{axle}");
+        want(&format!("Anchor_Shock_{corner}_Top"), None);
+        want(&format!("Anchor_Shock_{corner}_Bot"), Some(&axle));
+        want(&format!("Anchor_Spring_{corner}_Front"), None);
+        want(&format!("Anchor_Spring_{corner}_Rear"), None);
+        want(&format!("Anchor_Spring_{corner}_Axle"), Some(&axle));
+        want(&format!("Anchor_Jack_{corner}"), None);
+    }
+    for (name, parent) in &wanted {
+        match find(name) {
+            None => bad.push(format!("{name} is missing")),
+            Some((g, n)) if parent.is_some() && parent_name(g, n) != parent.as_deref() => {
+                bad.push(format!("{name} is under {:?}, not {parent:?}", parent_name(g, n)));
+            }
+            _ => {}
+        }
+    }
+    for old in ["Socket_Bolt_M8_TP_Clamp", "Bolt_M8_TP_Clamp"] {
+        if find(old).is_some() {
+            bad.push(format!("{old} should be gone"));
+        }
+    }
+    let engine = module("02_");
+    for (i, n) in engine.nodes.iter().enumerate() {
+        if n.name.starts_with("Socket_Bolt_M6_HoseClamp_")
+            && !engine.nodes.iter().any(|c| c.parent == Some(i) && c.name.starts_with("Hose_Clamp_"))
+        {
+            bad.push(format!("{} carries no Hose_Clamp_* mesh", n.name));
+        }
+    }
+
+    // The game tilts each shaft about its origin, towards the pinion flange of its axle.
+    let at = |name: &str| find(name).map(|(_, n)| n.world.w_axis.truncate());
+    for (end, shaft) in [("Front", "Part_Drive_FrontDriveshaft"), ("Rear", "Part_Drive_RearDriveshaft")] {
+        let (Some(tc), Some((g, n))) = (at(&format!("Anchor_Yoke_TC_{end}")), find(shaft)) else {
+            continue;
+        };
+        let origin = n.world.w_axis.truncate();
+        if tc.distance(origin) > 0.005 {
+            bad.push(format!("Anchor_Yoke_TC_{end} at {tc} is off the origin of {shaft} at {origin}"));
+        }
+        let length = -g.mesh_bounds(n, Mat4::IDENTITY).unwrap().lo.z;
+        if let Some(axle) = at(&format!("Anchor_Yoke_{end}Axle"))
+            && (tc.distance(axle) - length).abs() > 0.03
+        {
+            bad.push(format!("{shaft} is {length:.3} m long, its flanges are {:.3} m apart", tc.distance(axle)));
+        }
+    }
+
+    for g in &vehicle[..3] {
+        for n in g.nodes.iter().filter(|n| n.name.starts_with("Conn_")) {
+            bad.push(format!("{}: {} should be gone", g.file, n.name));
+        }
+    }
+    let plugs = vehicle[4].nodes.iter().filter(|n| n.name.starts_with("Conn_")).count();
+    if plugs != 22 {
+        bad.push(format!("05 has {plugs} Conn_* terminals, not 22"));
+    }
+
+    for (g, budget) in [(vehicle[0], 75_000), (vehicle[1], 50_000), (vehicle[2], 42_000), (vehicle[4], 6_000)] {
+        let total: u64 = g
+            .nodes
+            .iter()
+            .filter(|n| !n.name.starts_with("Col_"))
+            .filter_map(|n| Some(g.triangles(n.mesh?)))
+            .sum();
+        println!("{}: {total} triangles of {budget}", g.file);
+        if total > budget {
+            bad.push(format!("{}: {total} triangles, budget {budget}", g.file));
+        }
+    }
+
+    let library = module("fasteners");
+    for prototype in [
+        "Bolt_M6_10mm",
+        "Bolt_M8_13mm",
+        "Bolt_M10_17mm",
+        "Bolt_M12_19mm",
+        "Lug_Nut_M14",
+        "U_Bolt_Axle",
+        "Hose_Clamp",
+    ] {
+        if library.node(prototype).is_none_or(|n| n.mesh.is_none()) {
+            bad.push(format!("fasteners.glb has no {prototype} mesh"));
+        }
+    }
+    check("Phase 0C", bad);
 }

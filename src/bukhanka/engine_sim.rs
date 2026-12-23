@@ -557,7 +557,7 @@ fn animate_vehicle_mechanisms(
     mut fan_q: Query<(&AnimCoolingFan, &mut Transform)>,
     mut steer_q: Query<(&AnimSteeringWheel, &mut Transform), Without<AnimCoolingFan>>,
     mut levers_q: Query<(&AnimLever, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
-    mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>)>,
+    mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<super::inventory::PhysicalItem>)>,
     registry: Res<BukhankaRegistry>,
     mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
 ) {

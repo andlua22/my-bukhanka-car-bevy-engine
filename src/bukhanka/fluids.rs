@@ -4,7 +4,7 @@ use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use super::assets::BukhankaRegistry;
+use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart};
 use super::environment::terrain_height_at;
 
 /// Unified real-time liquid types for the UAZ-452 simulator.
@@ -243,6 +243,7 @@ impl Plugin for FluidSystemPlugin {
                 Update,
                 (
                     spawn_vehicle_service_points,
+                    gate_service_points,
                     tick_fluid_leaks_and_streams,
                     simulate_droplets_and_puddles,
                 ),
@@ -454,7 +455,7 @@ fn setup_fluid_assets(
 }
 
 /// Spawns physical sensor markers attached to `UAZ452_Bukhanka_Root` for service points.
-fn spawn_vehicle_service_points(
+pub(crate) fn spawn_vehicle_service_points(
     mut commands: Commands,
     mut fluids: ResMut<VehicleFluids>,
     registry: Res<BukhankaRegistry>,
@@ -464,7 +465,8 @@ fn spawn_vehicle_service_points(
     if fluids.spawned_service_nodes {
         return;
     }
-    let Some(root) = registry.root else {
+    // The anchors are known once the whole van is loaded.
+    let Some(root) = registry.root.filter(|_| registry.vehicle_ready) else {
         return;
     };
     fluids.spawned_service_nodes = true;
@@ -497,13 +499,26 @@ fn spawn_vehicle_service_points(
         (ServicePointKind::FuelSelectorValve, "Fuel Tank Valve (L/R/OFF)", Vec3::new(0.38, 0.88, 0.88), 0.13),
     ];
 
-    for &(kind, label, pos, rad) in points {
-        let vis_mesh = match kind {
+    for &(kind, label, mut pos, mut rad) in points {
+        let mut vis_mesh = match kind {
             ServicePointKind::OilDipstick => Some((meshes.add(Cylinder::new(0.015, 0.14)), yellow.clone())),
             ServicePointKind::OilDrainPlug => Some((meshes.add(Cylinder::new(0.024, 0.04)), brass.clone())),
             ServicePointKind::FuelSelectorValve => Some((meshes.add(Cuboid::new(0.07, 0.03, 0.12)), red_valve.clone())),
             _ => None,
         };
+        // The exported plug and dipstick have their own meshes: their points sit on them, unseen
+        // and no wider than the part.
+        let anchored = match kind {
+            ServicePointKind::OilDrainPlug => Some(("Anchor_DrainPlug", 0.05)),
+            ServicePointKind::OilDipstick => Some(("Anchor_Dipstick", 0.06)),
+            _ => None,
+        };
+        if let Some((anchor, size)) = anchored {
+            pos = registry.anchor_or(anchor, pos);
+            if registry.anchors_by_name.contains_key(anchor) {
+                (rad, vis_mesh) = (size, None);
+            }
+        }
         let mut ec = commands.spawn((
             Name::new(label),
             FluidServicePoint { kind },
@@ -522,6 +537,72 @@ fn spawn_vehicle_service_points(
         let ent = ec.id();
         commands.entity(root).add_child(ent);
     }
+}
+
+/// A service point of a part takes no ray once the part is off the van. The drain point also steps
+/// aside while its plug is slack, so that the plug itself can be pulled.
+pub(crate) fn gate_service_points(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    parts_q: Query<&DetachablePart>,
+    bolts_q: Query<&BoltSocket>,
+    points_q: Query<(Entity, &FluidServicePoint, Has<ColliderDisabled>)>,
+) {
+    for (ent, point, disabled) in &points_q {
+        let name = match point.kind {
+            ServicePointKind::OilDrainPlug => "Part_UMZ417_DrainPlug",
+            ServicePointKind::OilDipstick => "Part_UMZ417_Dipstick",
+            _ => continue,
+        };
+        let shut = registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok()).is_some_and(|p| {
+            !p.installed
+                || (!p.required_bolts.is_empty()
+                    && p.required_bolts.iter().all(|&b| bolts_q.get(b).is_ok_and(|b| b.tightness < 0.05)))
+        });
+        if shut != disabled {
+            if shut {
+                commands.entity(ent).insert(ColliderDisabled);
+            } else {
+                commands.entity(ent).remove::<ColliderDisabled>();
+            }
+        }
+    }
+}
+
+/// Litres per second lost as `(oil, coolant, gasoline)` through slack fasteners, the drain hole and
+/// the openings of parts that are off the van. `off` is true for a part that was removed.
+fn leak_rates<'a>(
+    drain_open: bool,
+    bolts: impl IntoIterator<Item = &'a BoltSocket>,
+    off: impl Fn(&str) -> bool,
+) -> (f32, f32, f32) {
+    let (mut oil, mut coolant, mut fuel) = (0u32, 0u32, 0u32);
+    let mut drain = drain_open || off("Part_UMZ417_DrainPlug");
+    for b in bolts {
+        if b.tightness >= 0.65 {
+            continue;
+        }
+        if b.name.contains("DrainPlug") {
+            drain = true;
+        } else if b.name.contains("OilPan") || b.name.contains("OilFilter") {
+            oil += 1;
+        } else if b.is_hose_clamp || b.name.contains("Radiator") {
+            coolant += 1;
+        } else if b.name.contains("Fuel") {
+            fuel += 1;
+        }
+    }
+    let open_hoses = ["Part_UMZ417_RadiatorHose_Upper", "Part_UMZ417_RadiatorHose_Lower"]
+        .into_iter()
+        .filter(|n| off(n))
+        .count();
+    let oil_lps = if drain { 0.14 } else { 0.0 }
+        + oil as f32 * 0.008
+        + if off("Part_UMZ417_OilFilterHousing") { 0.09 } else { 0.0 };
+    let coolant_lps = coolant as f32 * 0.015
+        + if off("Part_UMZ417_Radiator") { 0.18 } else { 0.0 }
+        + open_hoses as f32 * 0.12;
+    (oil_lps, coolant_lps, fuel as f32 * 0.009)
 }
 
 pub fn spawn_fluid_droplet(
@@ -557,8 +638,8 @@ fn tick_fluid_leaks_and_streams(
     time: Res<Time>,
     mut fluids: ResMut<VehicleFluids>,
     registry: Res<BukhankaRegistry>,
-    bolts_q: Query<&super::assets::BoltSocket>,
-    parts_q: Query<&super::assets::DetachablePart>,
+    bolts_q: Query<&BoltSocket>,
+    parts_q: Query<&DetachablePart>,
     gtf_q: Query<&GlobalTransform>,
     assets: Res<FluidAssets>,
     mut timer: Local<f32>,
@@ -568,36 +649,15 @@ fn tick_fluid_leaks_and_streams(
         fluids.dipstick_pulled_timer = (fluids.dipstick_pulled_timer - dt).max(0.0);
     }
 
-    let mut loose_oil_bolts = 0u32;
-    let mut loose_coolant_bolts = 0u32;
-    let mut loose_fuel_bolts = 0u32;
-    for b in &bolts_q {
-        if b.tightness < 0.65 {
-            if b.name.contains("OilPan") || b.name.contains("OilFilter") {
-                loose_oil_bolts += 1;
-            } else if b.is_hose_clamp || b.name.contains("Radiator") || b.name.contains("Hose") {
-                loose_coolant_bolts += 1;
-            } else if b.name.contains("Fuel") {
-                loose_fuel_bolts += 1;
-            }
-        }
-    }
-    let oil_filter_missing = registry
-        .parts_by_name
-        .get("Part_UMZ417_OilFilterHousing")
-        .and_then(|e| parts_q.get(*e).ok())
-        .is_some_and(|p| !p.installed);
-    let rad_missing = registry
-        .radiator_entity
-        .and_then(|e| parts_q.get(e).ok())
-        .is_some_and(|p| !p.installed);
-
-    fluids.oil_leak_rate_lps = (if fluids.oil_drain_plug_open { 0.14 } else { 0.0 })
-        + (loose_oil_bolts as f32 * 0.008)
-        + if oil_filter_missing { 0.09 } else { 0.0 };
-    fluids.coolant_leak_rate_lps = (loose_coolant_bolts as f32 * 0.015)
-        + if rad_missing { 0.18 } else { 0.0 };
-    fluids.fuel_leak_rate_lps = loose_fuel_bolts as f32 * 0.009;
+    let off = |name: &str| {
+        registry
+            .parts_by_name
+            .get(name)
+            .and_then(|e| parts_q.get(*e).ok())
+            .is_some_and(|p| !p.installed)
+    };
+    (fluids.oil_leak_rate_lps, fluids.coolant_leak_rate_lps, fluids.fuel_leak_rate_lps) =
+        leak_rates(fluids.oil_drain_plug_open, &bolts_q, off);
 
     *timer += dt;
     let emit = *timer >= 0.16;
@@ -750,5 +810,40 @@ pub fn spawn_pour_stream(
 ) {
     if let Some(a) = assets {
         spawn_fluid_droplet(commands, a, kind, origin, forward * 0.55 + Vec3::new(0.0, -0.35, 0.0), liters);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slack(name: &str) -> BoltSocket {
+        BoltSocket {
+            name: name.to_owned(),
+            wrench_mm: 10,
+            tightness: 0.0,
+            bolt_entity: None,
+            rest_local_pos: Vec3::ZERO,
+            rest_local_rot: Quat::IDENTITY,
+            parent_part: None,
+            is_wheel_lug: None,
+            // As the loader sets it.
+            is_hose_clamp: name.contains("Clamp") || name.contains("Hose"),
+        }
+    }
+
+    #[test]
+    fn the_new_sockets_leak_the_right_fluid() {
+        let on = |_: &str| false;
+        let one = |name: &str| leak_rates(false, &[slack(name)], on);
+        for end in ["Upper_01", "Upper_02", "Lower_01", "Lower_02"] {
+            assert_eq!(one(&format!("Socket_Bolt_M6_HoseClamp_{end}")), (0.0, 0.015, 0.0));
+        }
+        assert_eq!(one("Socket_Bolt_M10_DrainPlug"), (0.14, 0.0, 0.0));
+        assert_eq!(one("Socket_Bolt_M8_TP_Band"), (0.0, 0.0, 0.0), "a tailpipe band is not a hose clamp");
+        let tight = BoltSocket { tightness: 1.0, ..slack("Socket_Bolt_M10_DrainPlug") };
+        assert_eq!(leak_rates(false, &[tight], on), (0.0, 0.0, 0.0));
+        assert_eq!(leak_rates(false, [], |n| n == "Part_UMZ417_DrainPlug"), (0.14, 0.0, 0.0));
+        assert_eq!(leak_rates(false, [], |n| n == "Part_UMZ417_RadiatorHose_Lower"), (0.0, 0.12, 0.0));
     }
 }

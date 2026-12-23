@@ -29,7 +29,7 @@ pub struct PartAssemblySocket {
     pub mount_local_tf: Transform,
 }
 
-/// All 15 rebuildable UAZ-452 4-speed gearbox parts tracked by `GearboxSimPlugin`.
+/// All 16 rebuildable UAZ-452 4-speed gearbox parts tracked by `GearboxSimPlugin`.
 pub const GEARBOX_PARTS: &[&str] = &[
     "Part_Drive_Gearbox_4Spd",
     "Part_Drive_Gearbox_TopCover",
@@ -43,6 +43,7 @@ pub const GEARBOX_PARTS: &[&str] = &[
     "Part_Drive_Gear_1st",
     "Part_Drive_Gear_2nd",
     "Part_Drive_Gear_3rd",
+    "Part_Drive_Gear_4th",
     "Part_Drive_Gear_Reverse",
     "Part_Drive_Synchro_1_2",
     "Part_Drive_Synchro_3_4",
@@ -57,6 +58,7 @@ pub const GEARBOX_INTERNAL_PARTS: &[&str] = &[
     "Part_Drive_Gear_1st",
     "Part_Drive_Gear_2nd",
     "Part_Drive_Gear_3rd",
+    "Part_Drive_Gear_4th",
     "Part_Drive_Gear_Reverse",
     "Part_Drive_Synchro_1_2",
     "Part_Drive_Synchro_3_4",
@@ -134,6 +136,9 @@ impl GearboxState {
                 }
             }
             4 => {
+                if !self.part_ok("Part_Drive_Gear_4th", 0.15) {
+                    return Err("4th gear GRINDS — Gear_4th missing or stripped!".to_owned());
+                }
                 if !self.part_ok("Part_Drive_Synchro_3_4", 0.15) {
                     return Err("4th gear POPS OUT — Synchro_3_4 missing or worn!".to_owned());
                 }
@@ -348,6 +353,7 @@ fn step_gearbox_engagement_and_wear(
             1 => "Part_Drive_Gear_1st",
             2 => "Part_Drive_Gear_2nd",
             3 => "Part_Drive_Gear_3rd",
+            4 => "Part_Drive_Gear_4th",
             _ => "",
         };
         let active_synchro = match sim.gear {
@@ -365,6 +371,25 @@ fn step_gearbox_engagement_and_wear(
                 let clutch_penalty = if sim.clutch < 0.2 { 1.8 } else { 0.4 };
                 pc.condition = (pc.condition - dt * 0.00065 * load * clutch_penalty).max(0.0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fourth_gear_needs_its_own_gear() {
+        assert!(GEARBOX_PARTS.contains(&"Part_Drive_Gear_4th"));
+        assert!(GEARBOX_INTERNAL_PARTS.contains(&"Part_Drive_Gear_4th"));
+        let mut gb = GearboxState::default();
+        gb.installed_cache = GEARBOX_PARTS.iter().map(|&n| (n.to_owned(), (true, 1.0))).collect();
+        assert_eq!(gb.check_gear_engage(4), Ok(()));
+        for broken in [(false, 1.0), (true, 0.1)] {
+            gb.installed_cache.insert("Part_Drive_Gear_4th".to_owned(), broken);
+            assert!(gb.check_gear_engage(4).is_err_and(|e| e.contains("Gear_4th")));
+            assert_eq!(gb.check_gear_engage(3), Ok(()), "the other gears do not need it");
         }
     }
 }

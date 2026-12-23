@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use super::atmos_weather::RainReactiveSurface;
 use super::body_layout;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
-use super::gearbox_sim::PartCondition;
+use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, PartCondition};
 
 /// All 7 modular UAZ-452 + Workshop glTF assets exported from Blender (`assets/models/`).
 pub const BUKHANKA_GLBS: &[(VehicleModule, &str)] = &[
@@ -347,6 +347,7 @@ impl Plugin for BukhankaAssetPlugin {
                 (
                     report_failed_modules,
                     make_vehicle_skins_double_sided,
+                    shut_enclosed_proxies,
                     place_headlight_spots,
                     body_layout::sync_doorway_colliders,
                 ),
@@ -375,6 +376,55 @@ fn report_failed_modules(
         if !registry.failed_files.contains(&file) {
             error!("Could not load {file} ({:?}): {err}", root.module);
             registry.failed_files.push(file);
+        }
+    }
+}
+
+/// Parts shut inside an engine cover, and the covers that must all be on to hide them. The block
+/// has no collider, so nothing else would keep them from the crosshair.
+const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
+    ("Part_UMZ417_Crankshaft", &["Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_ConRod_1", &["Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_ConRod_2", &["Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_ConRod_3", &["Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_ConRod_4", &["Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_Piston_1", &["Part_UMZ417_CylinderHead", "Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_Piston_2", &["Part_UMZ417_CylinderHead", "Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_Piston_3", &["Part_UMZ417_CylinderHead", "Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_Piston_4", &["Part_UMZ417_CylinderHead", "Part_UMZ417_OilPan"]),
+    ("Part_UMZ417_HeadGasket", &["Part_UMZ417_CylinderHead"]),
+    ("Part_UMZ417_RockerShaft", &["Part_UMZ417_ValveCover"]),
+    ("Part_UMZ417_DistributorRotor", &["Part_UMZ417_DistributorCap"]),
+];
+
+/// Switches off the proxy of a mounted part while what encloses it is mounted too, so that gearbox
+/// and engine internals are not picked through their housing. A part off the van keeps its proxy.
+pub(crate) fn shut_enclosed_proxies(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    parts_q: Query<&DetachablePart>,
+    children_q: Query<&Children>,
+    proxies_q: Query<Has<ColliderDisabled>, With<ParsedColliderProxy>>,
+) {
+    let part = |name: &str| registry.parts_by_name.get(name).copied();
+    let mounted = |name: &str| part(name).and_then(|e| parts_q.get(e).ok()).is_some_and(|p| p.installed);
+    let gearbox = GEARBOX_INTERNAL_PARTS.iter().map(|&n| (n, &["Part_Drive_Gearbox_TopCover"][..]));
+    for (name, covers) in gearbox.chain(ENCLOSED_ENGINE_PARTS.iter().copied()) {
+        let Some(children) = part(name).and_then(|e| children_q.get(e).ok()) else {
+            continue;
+        };
+        let shut = mounted(name) && covers.iter().all(|c| mounted(c));
+        // A proxy is a node, and its primitive child may carry a collider of its own.
+        let proxies = children.iter().filter(|&c| proxies_q.contains(c));
+        let prims = proxies.clone().filter_map(|c| children_q.get(c).ok()).flat_map(|c| c.iter());
+        for ent in proxies.chain(prims) {
+            if proxies_q.get(ent).is_ok_and(|disabled| disabled != shut) {
+                if shut {
+                    commands.entity(ent).insert(ColliderDisabled);
+                } else {
+                    commands.entity(ent).remove::<ColliderDisabled>();
+                }
+            }
         }
     }
 }
@@ -715,7 +765,9 @@ pub(crate) fn on_module_scene_ready(
             let is_hollow_blocker = n == "Col_Body_MainShell"
                 || n == "Col_Drive_Gearbox_4Spd"
                 || n == "Col_UMZ417_Block";
-            if !is_hollow_blocker {
+            // The windscreen is picked by its triangles: its bowed glass leaves the space behind it
+            // free, a hull would not.
+            if !is_hollow_blocker && n != "Col_Body_Windshield" {
                 if let Some(collider) = build_convex_collider(ent, &children_q, &mesh_q, &meshes) {
                     // Sensor without nested RigidBody so child Col_* move rigidly with dynamic BukhankaRoot
                     // for raycast picking WITHOUT dragging on the floor or fighting parent physics!
@@ -786,73 +838,16 @@ pub(crate) fn on_module_scene_ready(
             if tag_animated_or_hinged(&mut commands, ent, n, local_tf) {
                 registry.animated_tags += 1;
             }
-            // Dedicated generous clickable sensor on driver seat & trim parts lacking Col_* proxies
-            // (strictly on Vehicle layer, NEVER World!).
-            if n == "Part_Body_Seat_Driver" {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.42, 0.55, 0.42),
-                ));
-            } else if n.starts_with("Part_Body_Wiper_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.28, 0.24, 0.14),
-                ));
-            } else if n.starts_with("Part_Body_Mirror_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.26, 0.30, 0.22),
-                ));
-            } else if n.starts_with("Part_Body_Headlight_") || n.starts_with("Part_Body_TurnSignal_") || n.starts_with("Part_Body_Taillight_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::sphere(0.14),
-                ));
-            } else if n.starts_with("Part_Body_Plate_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.52, 0.112, 0.03),
-                ));
-            } else if n == "Part_Body_GrabHandle" {
-                // As thin as the bar: the glovebox lid ends 3 mm below it.
-                spawn_pick_child(&mut commands, ent, n, Collider::cuboid(0.40, 0.034, 0.08), Vec3::new(0.0, 0.0, -0.022));
-            } else if n.starts_with("Part_Body_FloorMat_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.28, 0.04, 0.56),
-                ));
-            } else if n.starts_with("Part_Body_SunVisor_") {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::cuboid(0.42, 0.14, 0.08),
-                ));
-            } else if n == "Part_Body_RearViewMirror" || n == "Part_Elec_CabinLamp" || n == "Part_Elec_CabinLamp_Rear" {
-                commands.entity(ent).insert((
-                    Sensor,
-                    CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-                    Collider::sphere(0.11),
-                ));
-            } else if n == "Part_Body_GloveboxLid" {
-                // The origin is the bottom hinge: the box covers the lid standing up from it.
-                spawn_pick_child(&mut commands, ent, n, Collider::cuboid(0.50, 0.146, 0.045), Vec3::new(0.0, 0.075, -0.008));
-            }
-            // The windscreen is bowed: its own triangles leave the space behind the glass free, a hull would not.
-            // Door panes and the table use their triangles too when the body has no proxy for them.
+            // Every other part is picked by its `Col_*` proxy. The windscreen uses its triangles (see
+            // above); door panes and the table do so too when the body has no proxy for them.
             let has_proxy = children_q.get(ent).is_ok_and(|chs| {
                 chs.iter().any(|c| names_q.get(c).is_ok_and(|cn| cn.as_str().starts_with("Col_")))
             });
-            if (n == "Part_Body_Windshield" || n == "Part_Body_FoldingTable" || n.starts_with("Part_Door_Glass_"))
-                && !has_proxy
+            if (n == "Part_Body_Windshield"
+                || (!has_proxy && (n == "Part_Body_FoldingTable" || n.starts_with("Part_Door_Glass_"))))
                 && let Some(collider) = build_mesh_collider(ent, n, &children_q, &names_q, &mesh_q, &meshes)
             {
-                spawn_pick_child(&mut commands, ent, n, collider, Vec3::ZERO);
+                spawn_pick_child(&mut commands, ent, n, collider);
             }
             if let Some(cond_label) = consumable_condition_label(n) {
                 commands.entity(ent).insert(PartCondition {
@@ -979,9 +974,9 @@ pub(crate) fn on_module_scene_ready(
     );
 }
 
-/// Pick volume of a part without a `Col_*` proxy, at `offset` from its origin. It is a child like a
-/// proxy, so that a refitted part loses the box it had as a loose item.
-fn spawn_pick_child(commands: &mut Commands, part: Entity, name: &str, collider: Collider, offset: Vec3) {
+/// Pick volume made from a part's own triangles. It is a child like a `Col_*` proxy, so that a
+/// refitted part loses the box it had as a loose item.
+fn spawn_pick_child(commands: &mut Commands, part: Entity, name: &str, collider: Collider) {
     commands.spawn((
         Name::new(format!("Pick_{name}")),
         ParsedColliderProxy { source_name: name.to_owned() },
@@ -989,7 +984,7 @@ fn spawn_pick_child(commands: &mut Commands, part: Entity, name: &str, collider:
         CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
         collider,
         ColliderDensity(0.0),
-        Transform::from_translation(offset),
+        Transform::IDENTITY,
         ChildOf(part),
     ));
 }
@@ -1149,7 +1144,13 @@ fn classify_circuit(name: &str) -> &'static str {
 }
 
 fn estimate_part_mass_kg(name: &str) -> f32 {
-    if name.contains("MainShell") {
+    if name.contains("DrainPlug") {
+        0.05
+    } else if name.contains("Dipstick") {
+        0.15
+    } else if name.contains("Gear_4th") {
+        0.6
+    } else if name.contains("MainShell") {
         620.0
     } else if name.contains("Frame_Ladder") {
         210.0
@@ -1486,16 +1487,11 @@ fn cab_control_kind(name: &str) -> Option<CabControlKind> {
 }
 
 fn tag_cab_ctrl(commands: &mut Commands, ent: Entity, kind: CabControlKind, local_tf: Transform) -> bool {
-    commands.entity(ent).insert((
-        CabControl {
-            kind,
-            rest_pos: local_tf.translation,
-            rest_rot: local_tf.rotation,
-        },
-        Sensor,
-        CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-        Collider::sphere(0.045),
-    ));
+    commands.entity(ent).insert(CabControl {
+        kind,
+        rest_pos: local_tf.translation,
+        rest_rot: local_tf.rotation,
+    });
     true
 }
 
@@ -1516,6 +1512,7 @@ fn consumable_condition_label(name: &str) -> Option<&'static str> {
         "Part_Drive_Gear_1st" => Some("1st Gear"),
         "Part_Drive_Gear_2nd" => Some("2nd Gear"),
         "Part_Drive_Gear_3rd" => Some("3rd Gear"),
+        "Part_Drive_Gear_4th" => Some("4th Gear"),
         "Part_Drive_Gear_Reverse" => Some("Reverse Gear"),
         "Part_Drive_Synchro_1_2" => Some("1-2 Synchronizer"),
         "Part_Drive_Synchro_3_4" => Some("3-4 Synchronizer"),

@@ -1,9 +1,11 @@
 //! Runs the real game, points the player's camera at the van, opens the doors, runs the wipers,
-//! opens the glovebox, folds the table and winds a window down, saves screenshots and prints what
-//! the crosshair reports on every door handle.
+//! opens the glovebox, folds the table and winds a window down, looks at the wheels, the engine bay,
+//! the spare and the underside, saves screenshots and prints what the crosshair reports on every
+//! door handle.
 //!
 //! `cargo run --example qa_shots -- OUT_DIR`
 
+use avian3d::prelude::ColliderDisabled;
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::input::InputSystems;
 use bevy::prelude::*;
@@ -33,10 +35,12 @@ struct Shot {
     /// Turns of the driver's window crank, and whether the key and the dome lamps are on.
     window_turns: f32,
     cab_on: bool,
+    /// Parts left out of this shot to show what is behind them (their children go with them).
+    hide: &'static [&'static str],
 }
 
 const fn shot(name: &'static str, eye: Vec3, look: Vec3) -> Shot {
-    Shot { name, eye, look, doors: false, wipers: false, lights: false, glovebox: false, table_folded: false, window_turns: 0.0, cab_on: false }
+    Shot { name, eye, look, doors: false, wipers: false, lights: false, glovebox: false, table_folded: false, window_turns: 0.0, cab_on: false, hide: &[] }
 }
 
 const SHOTS: &[Shot] = &[
@@ -55,6 +59,31 @@ const SHOTS: &[Shot] = &[
     Shot { cab_on: true, ..shot("13_cargo_rear", b(0.0, -0.40, 1.65), b(0.0, 1.9, 1.0)) },
     shot("14_window_up", b(2.6, -1.9, 1.65), b(0.9, -1.2, 1.45)),
     Shot { window_turns: 5.0, ..shot("15_window_down", b(2.6, -1.9, 1.65), b(0.9, -1.2, 1.45)) },
+    shot("16_wheel_front", b(-1.95, -1.75, 0.62), b(-0.75, -1.15, 0.37)),
+    Shot { hide: BAY, ..shot("17_engine_bay", b(-0.95, -0.35, 2.25), b(-0.42, -1.20, 1.00)) },
+    Shot { hide: BAY, ..shot("18_engine_bay_front", b(0.80, -1.62, 1.72), b(-0.02, -1.42, 0.98)) },
+    shot("19_spare", b(1.05, 3.05, 0.22), b(0.10, 1.70, 0.38)),
+    shot("20_under_front", b(0.30, -2.45, -0.75), b(0.0, -1.0, 0.55)),
+    shot("21_under_rear", b(-0.30, 0.05, -0.80), b(0.0, 1.35, 0.55)),
+    Shot { hide: BAY, ..shot("22_chassis", b(2.9, -2.6, 2.1), b(0.0, -0.1, 0.55)) },
+    shot("23_oil_pan", b(0.42, -0.25, 0.02), b(0.0, -0.95, 0.56)),
+];
+
+/// Everything that stands between the camera and the engine or the chassis.
+const BAY: &[&str] = &[
+    "Part_Body_MainShell",
+    "Part_Body_EngineDoghouse",
+    "Part_Body_Dashboard",
+    "Part_Body_Door_FL",
+    "Part_Body_Door_FR",
+    "Part_Body_Seat_Driver",
+    "Part_Body_Seat_Passenger",
+    "Part_Body_FrontGrille",
+    "Part_Body_Bumper_Front",
+    "Part_Body_RadiatorShroud",
+    "Part_Body_Windshield",
+    "Part_Body_SteeringWheel",
+    "Part_Body_SteeringColumn",
 ];
 
 const HANDLES: &[(&str, Vec3)] = &[
@@ -123,6 +152,8 @@ fn drive(
     mut cab: ResMut<CabControlsState>,
     mut sim: ResMut<EngineSimState>,
     mut hinges: Query<&mut HingePart>,
+    mut shown: Query<&mut Visibility>,
+    children: Query<&Children>,
     mut cam: Query<&mut GlobalTransform, With<PlayerCamera>>,
     globals: Query<&GlobalTransform, Without<PlayerCamera>>,
     mut exit: MessageWriter<AppExit>,
@@ -151,6 +182,21 @@ fn drive(
                 HingeKind::GloveboxLid => h.is_open = s.glovebox,
                 HingeKind::FoldingTable => h.is_open = s.table_folded,
                 _ => h.is_open = s.doors,
+            }
+        }
+        // A hidden part must not catch the crosshair either, or its hover ghost is drawn.
+        for name in BAY {
+            let Some(&part) = registry.parts_by_name.get(*name) else { continue };
+            let hidden = s.hide.contains(name);
+            if let Ok(mut v) = shown.get_mut(part) {
+                *v = if hidden { Visibility::Hidden } else { Visibility::Inherited };
+            }
+            for e in std::iter::once(part).chain(children.iter_descendants(part)) {
+                if hidden {
+                    commands.entity(e).insert(ColliderDisabled);
+                } else {
+                    commands.entity(e).remove::<ColliderDisabled>();
+                }
             }
         }
         cab.window_crank_l_turns = s.window_turns;
