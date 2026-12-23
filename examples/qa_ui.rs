@@ -1,24 +1,29 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
+
+#[path = "qa_ui_parts/hud.rs"]
+mod hud;
 
 use std::collections::VecDeque;
 
 use bevy::input::ButtonState;
 use bevy::input::gamepad::{GamepadConnection, GamepadConnectionEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
-use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input::mouse::MouseButtonInput;
+use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
+use bevy::input::mouse::{MouseButtonInput, MouseMotion};
 use bevy::input_focus::tab_navigation::TabIndex;
 use bevy::input_focus::InputFocus;
+use bevy::ecs::message::MessageUpdateSystems;
+use bevy::picking::PickingSystems;
 use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::{Activate, Button, Checkbox, Slider, ValueChange};
-use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions, PresentMode, PrimaryWindow, WindowEvent};
+use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions, PresentMode, PrimaryWindow, WindowEvent, WindowFocused};
 use my_golf_4_car::BukhankaGamePlugin;
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc, LocKey};
 use my_golf_4_car::bukhanka::inventory::{InteractKind, InteractionTarget};
@@ -32,7 +37,7 @@ use my_golf_4_car::bukhanka::ui::theme::{Chosen, Tr};
 const SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
 /// Atmos makes its cloud noise for about 12 s after start.
 const WARMUP_S: f32 = 16.0;
-const WATCHDOG_S: f32 = 280.0;
+const WATCHDOG_S: f32 = 560.0;
 
 type Act = Box<dyn FnMut(&mut World) + Send + Sync>;
 type Ready = Box<dyn FnMut(&mut World) -> bool + Send + Sync>;
@@ -65,20 +70,76 @@ struct Log {
     quitting: bool,
 }
 
+/// The probe's own keys and pointer, on their way into the next frame. What comes from the desk is
+/// thrown away, so that whoever sits at it cannot move the view or press anything.
+#[derive(Resource, Default)]
+struct Sent {
+    keys: Vec<KeyboardInput>,
+    pointer: Vec<WindowEvent>,
+    dropped: usize,
+}
+
+fn only_the_probe(
+    mut sent: ResMut<Sent>,
+    mut keys: ResMut<Messages<KeyboardInput>>,
+    mut buttons: ResMut<Messages<MouseButtonInput>>,
+    mut motion: ResMut<Messages<MouseMotion>>,
+    mut moved: ResMut<Messages<CursorMoved>>,
+    mut lost: ResMut<Messages<KeyboardFocusLost>>,
+    // The game lets the pointer go when the window is left, and then ignores the hands.
+    mut focus: ResMut<Messages<WindowFocused>>,
+    mut all: ResMut<Messages<WindowEvent>>,
+) {
+    sent.dropped += keys.drain().count() + buttons.drain().count();
+    motion.clear();
+    moved.clear();
+    lost.clear();
+    focus.clear();
+    let rest: Vec<WindowEvent> = all
+        .drain()
+        .filter(|event| {
+            !matches!(
+                event,
+                WindowEvent::KeyboardInput(_)
+                    | WindowEvent::KeyboardFocusLost(_)
+                    | WindowEvent::WindowFocused(_)
+                    | WindowEvent::MouseButtonInput(_)
+                    | WindowEvent::MouseMotion(_)
+                    | WindowEvent::MouseWheel(_)
+                    | WindowEvent::CursorMoved(_)
+                    | WindowEvent::CursorEntered(_)
+                    | WindowEvent::CursorLeft(_)
+            )
+        })
+        .collect();
+    for event in rest {
+        all.write(event);
+    }
+    for key in std::mem::take(&mut sent.keys) {
+        keys.write(key);
+    }
+    for event in std::mem::take(&mut sent.pointer) {
+        all.write(event);
+    }
+}
+
 /// The loading screen is kept up for its pictures.
 #[derive(Resource)]
 struct HoldBoot(bool);
 
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
+    let part = std::env::args().nth(2).unwrap_or_default();
     let mut probe = Probe::default();
-    probe.script = script(&out).into();
+    probe.script = script(&out, &part).into();
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(probe)
         .insert_resource(Out(out))
         .init_resource::<Log>()
+        .init_resource::<Sent>()
+        .add_systems(First, only_the_probe.after(MessageUpdateSystems).before(PickingSystems::Input))
         .insert_resource(HoldBoot(true))
         // A window that is hidden gets no frame callbacks: do not wait for them.
         .add_systems(Startup, |mut window: Query<&mut Window>| {
@@ -93,6 +154,7 @@ fn main() {
         .add_systems(Update, run)
         .add_systems(PostUpdate, hold_boot)
         .add_systems(Last, farewell)
+        .add_plugins(hud::plugin)
         .run();
 }
 
@@ -102,7 +164,7 @@ fn hold_boot(hold: Res<HoldBoot>, mut next: ResMut<NextState<AppState>>) {
     }
 }
 
-fn farewell(mut exit: MessageReader<AppExit>, log: Res<Log>, probe: Res<Probe>) {
+fn farewell(mut exit: MessageReader<AppExit>, log: Res<Log>, sent: Res<Sent>, probe: Res<Probe>) {
     if exit.read().count() == 0 {
         return;
     }
@@ -113,6 +175,7 @@ fn farewell(mut exit: MessageReader<AppExit>, log: Res<Log>, probe: Res<Probe>) 
         println!("QA FAIL the game left with {} steps to go", probe.script.len());
         fails += 1;
     }
+    println!("QA dropped {} keys and clicks that came from the desk", sent.dropped);
     println!("QA done: {fails} failures");
 }
 
@@ -240,7 +303,8 @@ fn key(code: KeyCode) -> Vec<Step> {
                 KeyCode::ArrowLeft => Key::ArrowLeft,
                 _ => Key::ArrowRight,
             };
-            world.write_message(KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window });
+            let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window };
+            world.resource_mut::<Sent>().keys.push(key);
         })
     };
     vec![send(ButtonState::Pressed), Step::Frames(3), send(ButtonState::Released), Step::Frames(3)]
@@ -276,7 +340,8 @@ fn click(key: LocKey, answers: bool) -> Vec<Step> {
     let button = |state: ButtonState| {
         act(move |world: &mut World| {
             let window = window_of(world);
-            world.write_message(WindowEvent::MouseButtonInput(MouseButtonInput { button: MouseButton::Left, state, window }));
+            let press = MouseButtonInput { button: MouseButton::Left, state, window };
+            world.resource_mut::<Sent>().pointer.push(WindowEvent::MouseButtonInput(press));
         })
     };
     vec![
@@ -289,7 +354,8 @@ fn click(key: LocKey, answers: bool) -> Vec<Step> {
             let window = window_of(world);
             let scale = world.get::<Window>(window).map_or(1.0, Window::scale_factor);
             let at = world.get::<UiGlobalTransform>(target).map(|t| t.translation).unwrap_or_default() / scale;
-            world.write_message(WindowEvent::CursorMoved(CursorMoved { window, position: at, delta: None }));
+            let to = CursorMoved { window, position: at, delta: None };
+            world.resource_mut::<Sent>().pointer.push(WindowEvent::CursorMoved(to));
         }),
         Step::Frames(4),
         act(move |world| {
@@ -376,14 +442,8 @@ fn menu_is_quiet() -> Step {
         check(world, free, "the cursor is free");
         let rig = world.query::<&FpSegment>().iter(world).count();
         check(world, rig == 0, format!("no body behind the menu ({rig} segments)"));
-        let hud: Vec<(String, Display)> = world
-            .query::<(&Name, &Node)>()
-            .iter(world)
-            .filter(|(name, _)| name.as_str().starts_with("Hud_"))
-            .map(|(name, node)| (name.to_string(), node.display))
-            .collect();
-        let hidden = !hud.is_empty() && hud.iter().all(|(_, d)| *d == Display::None);
-        check(world, hidden, format!("the HUD is hidden ({} roots)", hud.len()));
+        let roots = hud::roots(world).len();
+        check(world, roots == 0, format!("no HUD behind the menu ({roots} roots)"));
         let target = world.resource::<InteractionTarget>().kind;
         check(world, target == InteractKind::None, "nothing is targeted");
         let panel = world
@@ -422,12 +482,8 @@ fn game_is_on() -> Step {
         check(world, over_the_body, format!("the eye is back on the body ({eye:?})"));
         let rig = world.query::<&FpSegment>().iter(world).count();
         check(world, rig > 0, format!("the body is there ({rig} segments)"));
-        let shown = world
-            .query::<(&Name, &Node)>()
-            .iter(world)
-            .filter(|(name, _)| name.as_str().starts_with("Hud_"))
-            .all(|(_, node)| node.display == Display::Flex);
-        check(world, shown, "the HUD is shown");
+        let roots = hud::roots(world).len();
+        check(world, roots == 6, format!("the HUD is there ({roots} roots)"));
     })
 }
 
@@ -461,10 +517,22 @@ fn expect_lang(lang: Lang) -> Step {
     })
 }
 
-fn script(out: &str) -> Vec<Step> {
+/// Loading, the menu and the way into the game.
+fn script(out: &str, part: &str) -> Vec<Step> {
     use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space};
     let slot = format!("{out}/slot.ron");
     let mut s = vec![Step::Seconds(1.5)];
+    if part == "hud" {
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        s.extend(click(LocKey::MenuNewGame, true));
+        s.extend([until_state(AppState::InGame), Step::Seconds(3.0), game_is_on()]);
+        s.extend(hud::script());
+        s.extend(back_to_the_menu());
+        s.push(menu_is_quiet());
+        s.extend(quit());
+        return s;
+    }
     s.extend(pictures("loading"));
     s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
     s.push(Step::Seconds(WARMUP_S));
@@ -599,14 +667,22 @@ fn script(out: &str) -> Vec<Step> {
     s.extend(back_to_the_menu());
     s.extend(click(LocKey::MenuContinue, true));
     s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
+    if part.is_empty() {
+        s.extend(hud::script());
+    }
     s.extend(back_to_the_menu());
 
     let slot = format!("{out}/slot.ron");
     s.push(act(move |_| {
         let _ = std::fs::remove_file(&slot);
     }));
-    // Quit ends the program: its click is the last thing seen.
-    s.push(act(|world| world.resource_mut::<Log>().quitting = true));
+    s.extend(quit());
+    s
+}
+
+/// Quit ends the program: its click is the last thing seen.
+fn quit() -> Vec<Step> {
+    let mut s = vec![act(|world| world.resource_mut::<Log>().quitting = true)];
     s.extend(click(LocKey::MenuQuit, true));
     s.extend([Step::Seconds(5.0), act(|world| {
         fail(world, "Quit did not end the game".to_owned());

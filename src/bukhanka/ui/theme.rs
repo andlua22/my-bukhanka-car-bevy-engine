@@ -66,6 +66,10 @@ pub struct Chosen(pub bool);
 #[derive(Component)]
 struct CheckMark;
 
+/// Where the texts are written from their messages: what changes them goes before it.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawTexts;
+
 pub fn font(handle: &Handle<Font>, size: f32) -> TextFont {
     TextFont { font: FontSource::Handle(handle.clone()), font_size: FontSize::Px(size), ..default() }
 }
@@ -209,7 +213,7 @@ impl Plugin for ThemePlugin {
             .insert_resource(AutoNavigationConfig { min_alignment_factor: 0.05, ..default() })
             .init_resource::<Fonts>()
             .add_systems(Update, (navigate, style_buttons, style_checks, place_thumbs))
-            .add_systems(PostUpdate, draw_texts.before(bevy::ui::UiSystems::Content));
+            .add_systems(PostUpdate, draw_texts.in_set(DrawTexts).before(bevy::ui::UiSystems::Content));
     }
 }
 

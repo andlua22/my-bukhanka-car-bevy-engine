@@ -1,3 +1,5 @@
+pub mod hud;
+mod icons;
 mod loading;
 pub mod main_menu;
 pub mod settings_panel;
@@ -6,25 +8,22 @@ pub mod theme;
 #[cfg(test)]
 pub(crate) use loading::loading_status;
 
-use bevy::picking::Pickable;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontSource};
-use bevy::ui::{Pressed, UiScale};
+use bevy::ui::Pressed;
 use bevy::ui_widgets::{Activate, Button, observe};
 use bevy::window::PrimaryWindow;
 
 use super::assets::{BukhankaRegistry, WheelCorner};
 use super::atmos_weather::{AtmosControlState, WeatherPreset, apply_weather_preset};
-use super::cab_controls::CabControlsState;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageLightsState, MudPatchZones};
 use super::flexible_wiring::FlexibleWiringState;
 use super::fluids::VehicleFluids;
 use super::i18n::{Loc, LocKey};
-use super::inventory::{HandsState, InteractKind, InteractionTarget, PhysicalItem, StorageContainer, ToolReq, item_name};
 use super::player::{FirstPersonPlayer, LookCaptureState};
-use super::state::{AppState, PlayState};
+use super::state::PlayState;
 use super::tire_physics::VehicleTiresState;
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,72 +34,6 @@ pub enum MenuTab {
     Controls,
     Settings,
 }
-
-#[derive(Component)]
-struct CrosshairReticle;
-
-#[derive(Component)]
-struct CompassHeadingText;
-
-#[derive(Component)]
-struct CompassWaypointsText;
-
-#[derive(Component)]
-struct PromptPanel;
-
-#[derive(Component)]
-struct PromptToolBadge;
-
-#[derive(Component)]
-struct PromptToolText;
-
-#[derive(Component)]
-struct PromptTitleText;
-
-#[derive(Component)]
-struct PromptSubText;
-
-#[derive(Component)]
-struct PromptBarTrack;
-
-#[derive(Component)]
-struct PromptBarFill;
-
-#[derive(Component)]
-struct HandBadgePanel;
-
-#[derive(Component)]
-struct HandBadgeText;
-
-#[derive(Component)]
-struct ToastPanel;
-
-#[derive(Component)]
-struct ToastText;
-
-#[derive(Component)]
-struct DriveClusterPanel;
-
-#[derive(Component)]
-struct DriveGearBigText;
-
-#[derive(Component)]
-struct DriveStatsText;
-
-#[derive(Component)]
-struct DriveRpmFill;
-
-#[derive(Component)]
-struct DriveAlertsText;
-
-#[derive(Component)]
-struct BackpackBarPanel;
-
-#[derive(Component)]
-struct BackpackBarFill;
-
-#[derive(Component)]
-struct BackpackBarText;
 
 #[derive(Component)]
 struct NavMenuOverlay;
@@ -141,16 +74,6 @@ struct MapCoordText;
 #[derive(Component)]
 struct SettingsStatusText;
 
-/// The roots of the screen furniture of a game: not shown outside one.
-#[derive(Component)]
-struct HudRoot;
-
-#[derive(Component)]
-struct FrostOverlay;
-
-#[derive(Component)]
-struct FrostEdge;
-
 #[derive(Component, Clone, Copy)]
 enum MenuAction {
     Resume,
@@ -175,20 +98,14 @@ impl Plugin for GameUiPlugin {
             loading::LoadingPlugin,
             main_menu::MainMenuPlugin,
             settings_panel::SettingsPanelPlugin,
+            hud::HudPlugin,
         ));
         app.init_resource::<MenuTab>()
             .add_systems(Startup, setup_ui)
             .add_systems(
                 Update,
                 (
-                    scale_hud_to_window,
-                    update_frost_overlay,
-                    show_hud_in_a_game,
                     translate_window_title,
-                    update_compass_strip,
-                    update_crosshair_prompt,
-                    update_hand_and_backpack_hud,
-                    update_drive_cluster,
                     update_nav_menu_visibility,
                     update_diagnostics_tab,
                     update_map_tab,
@@ -198,7 +115,6 @@ impl Plugin for GameUiPlugin {
     }
 }
 
-const COL_BG_DARK: Color = Color::srgba(0.055, 0.068, 0.058, 0.88);
 const COL_CARD: Color = Color::srgba(0.095, 0.115, 0.098, 0.92);
 const COL_BORDER: Color = Color::srgba(0.58, 0.62, 0.48, 0.36);
 const COL_AMBER: Color = Color::srgb(0.86, 0.69, 0.32);
@@ -344,332 +260,6 @@ fn setup_ui(
     let font_reg: FontSource = asset_server.load("fonts/NotoSans-Regular.ttf").into();
     let font_bold: FontSource = asset_server.load("fonts/NotoSans-Bold.ttf").into();
     let font_mono: FontSource = asset_server.load("fonts/NotoSansMono-Bold.ttf").into();
-
-    // === 1. TOP-CENTER COMPASS STRIP ===
-    commands.spawn((
-        Name::new("Hud_CompassStrip"),
-        HudRoot,
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(12),
-            left: percent(50),
-            width: px(390),
-            margin: UiRect::left(px(-195)),
-            padding: UiRect::axes(px(16), px(6)),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(8)),
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: px(1),
-            ..default()
-        },
-        BackgroundColor(COL_BG_DARK),
-        BorderColor::all(COL_BORDER),
-        children![
-            (
-                CompassHeadingText,
-                Text::new("N   000°"),
-                TextFont { font: font_mono.clone(), font_size: FontSize::Px(13.0), ..default() },
-                TextColor(COL_AMBER),
-            ),
-            (
-                CompassWaypointsText,
-                Text::new("Garage 0m  ·  Bukhanka 0m  ·  Hill 42m"),
-                TextFont { font: font_reg.clone(), font_size: FontSize::Px(10.5), ..default() },
-                TextColor(COL_MUTED),
-            ),
-        ],
-    ));
-
-    // === 2. TOP FEEDBACK TOAST (below compass) ===
-    commands.spawn((
-        Name::new("Hud_Toast_Row"),
-        HudRoot,
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(60),
-            left: px(0),
-            width: percent(100),
-            justify_content: JustifyContent::Center,
-            ..default()
-        },
-        children![(
-            ToastPanel,
-            Node {
-                padding: UiRect::axes(px(14), px(6)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(6)),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.08, 0.08, 0.06, 0.90)),
-            BorderColor::all(Color::srgba(0.86, 0.69, 0.32, 0.58)),
-            Visibility::Hidden,
-            children![(
-                ToastText,
-                Text::new(""),
-                TextFont { font: font_mono.clone(), font_size: FontSize::Px(12.5), ..default() },
-                TextColor(COL_AMBER),
-            )],
-        )],
-    ));
-
-    // === 3. CLEAN CENTER CROSSHAIR ===
-    commands.spawn((
-        Name::new("Hud_Crosshair"),
-        HudRoot,
-        CrosshairReticle,
-        Node {
-            position_type: PositionType::Absolute,
-            left: percent(50),
-            top: percent(50),
-            width: px(6),
-            height: px(6),
-            margin: UiRect::axes(px(-3), px(-3)),
-            border_radius: BorderRadius::MAX,
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.95, 0.94, 0.88, 0.72)),
-    ));
-
-    // === 4. CONTEXTUAL INTERACTION CARD (Tool Badge + Progress Bar) ===
-    commands.spawn((
-        Name::new("Hud_Prompt_Row"),
-        HudRoot,
-        Node {
-            position_type: PositionType::Absolute,
-            bottom: px(54),
-            left: px(0),
-            width: percent(100),
-            justify_content: JustifyContent::Center,
-            ..default()
-        },
-        children![(
-            PromptPanel,
-            Node {
-                min_width: px(280),
-                padding: UiRect::axes(px(16), px(10)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(8)),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                row_gap: px(4),
-                ..default()
-            },
-            BackgroundColor(COL_BG_DARK),
-            BorderColor::all(Color::srgba(0.86, 0.69, 0.32, 0.55)),
-            Visibility::Hidden,
-            children![
-                (
-                    Node {
-                        column_gap: px(8),
-                        align_items: AlignItems::Center,
-                        ..default()
-                    },
-                    children![
-                        (
-                            PromptTitleText,
-                            Text::new(""),
-                            TextFont { font: font_bold.clone(), font_size: FontSize::Px(14.5), ..default() },
-                            TextColor(COL_TEXT),
-                        ),
-                        (
-                            PromptToolBadge,
-                            Node {
-                                padding: UiRect::axes(px(7), px(2)),
-                                border_radius: BorderRadius::all(px(4)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(0.86, 0.69, 0.32, 0.22)),
-                            Visibility::Hidden,
-                            children![(
-                                PromptToolText,
-                                Text::new(""),
-                                TextFont { font: font_mono.clone(), font_size: FontSize::Px(10.5), ..default() },
-                                TextColor(COL_AMBER),
-                            )],
-                        ),
-                    ],
-                ),
-                (
-                    PromptSubText,
-                    Text::new(""),
-                    TextFont { font: font_reg.clone(), font_size: FontSize::Px(11.5), ..default() },
-                    TextColor(COL_MUTED),
-                ),
-                (
-                    PromptBarTrack,
-                    Node {
-                        width: px(220),
-                        height: px(5),
-                        border_radius: BorderRadius::all(px(3)),
-                        margin: UiRect::top(px(2)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.22, 0.24, 0.20, 0.90)),
-                    Visibility::Hidden,
-                    children![(
-                        PromptBarFill,
-                        Node {
-                            width: percent(0),
-                            height: percent(100),
-                            border_radius: BorderRadius::all(px(3)),
-                            ..default()
-                        },
-                        BackgroundColor(COL_SAGE),
-                    )],
-                ),
-            ],
-        )],
-    ));
-
-    // === 5. BOTTOM-LEFT DISCREET HAND / BACKPACK PILL ===
-    commands.spawn((
-        Name::new("Hud_HandBadge"),
-        HudRoot,
-        HandBadgePanel,
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(18),
-            bottom: px(16),
-            padding: UiRect::axes(px(12), px(7)),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(7)),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(4),
-            ..default()
-        },
-        BackgroundColor(COL_BG_DARK),
-        BorderColor::all(COL_BORDER),
-        children![
-            (
-                HandBadgeText,
-                Text::new("Hands empty  ·  Tab: Menu"),
-                TextFont { font: font_mono.clone(), font_size: FontSize::Px(11.5), ..default() },
-                TextColor(COL_TEXT),
-            ),
-            (
-                BackpackBarPanel,
-                Node {
-                    width: px(186),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(2),
-                    ..default()
-                },
-                Visibility::Hidden,
-                children![
-                    (
-                        BackpackBarText,
-                        Text::new("Backpack 0.0 / 12 kg"),
-                        TextFont { font: font_reg.clone(), font_size: FontSize::Px(10.5), ..default() },
-                        TextColor(COL_MUTED),
-                    ),
-                    (
-                        Node {
-                            width: percent(100),
-                            height: px(4),
-                            border_radius: BorderRadius::all(px(2)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.22, 0.25, 0.22, 0.90)),
-                        children![(
-                            BackpackBarFill,
-                            Node {
-                                width: percent(0),
-                                height: percent(100),
-                                border_radius: BorderRadius::all(px(2)),
-                                ..default()
-                            },
-                            BackgroundColor(COL_SAGE),
-                        )],
-                    ),
-                ],
-            ),
-        ],
-    ));
-
-    // === 6. BOTTOM-RIGHT DRIVING CLUSTER (ONLY visible when driving!) ===
-    commands.spawn((
-        Name::new("Hud_DriveCluster"),
-        HudRoot,
-        DriveClusterPanel,
-        Node {
-            position_type: PositionType::Absolute,
-            right: px(18),
-            bottom: px(16),
-            padding: UiRect::axes(px(16), px(10)),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(9)),
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(14),
-            ..default()
-        },
-        BackgroundColor(COL_BG_DARK),
-        BorderColor::all(Color::srgba(0.86, 0.69, 0.32, 0.48)),
-        Visibility::Hidden,
-        children![
-            (
-                Node {
-                    width: px(46),
-                    height: px(46),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(8)),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.14, 0.16, 0.12, 0.95)),
-                BorderColor::all(COL_AMBER),
-                children![(
-                    DriveGearBigText,
-                    Text::new("N"),
-                    TextFont { font: font_mono.clone(), font_size: FontSize::Px(24.0), ..default() },
-                    TextColor(COL_AMBER),
-                )],
-            ),
-            (
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(3),
-                    min_width: px(210),
-                    ..default()
-                },
-                children![
-                    (
-                        DriveStatsText,
-                        Text::new("0 km/h  ·  2WD  ·  Left Tank"),
-                        TextFont { font: font_mono.clone(), font_size: FontSize::Px(12.5), ..default() },
-                        TextColor(COL_TEXT),
-                    ),
-                    (
-                        Node {
-                            width: percent(100),
-                            height: px(5),
-                            border_radius: BorderRadius::all(px(3)),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.20, 0.22, 0.20, 0.90)),
-                        children![(
-                            DriveRpmFill,
-                            Node {
-                                width: percent(0),
-                                height: percent(100),
-                                border_radius: BorderRadius::all(px(3)),
-                                ..default()
-                            },
-                            BackgroundColor(COL_SAGE),
-                        )],
-                    ),
-                    (
-                        DriveAlertsText,
-                        Text::new("[I] Ign  [X] Start  [Q/E] Gear  [T] 4WD  [F] Exit"),
-                        TextFont { font: font_reg.clone(), font_size: FontSize::Px(10.0), ..default() },
-                        TextColor(COL_MUTED),
-                    ),
-                ],
-            ),
-        ],
-    ));
 
     // === 7. TABBED NAVIGATION MENU (`Tab` / `Esc`) ===
     commands
@@ -1171,63 +761,6 @@ fn setup_ui(
                 });
             });
         });
-
-    // === 7b. WINDSCREEN FROST / FOG VEIL (creeps in from the frame edges) ===
-    commands.spawn((
-        Name::new("Hud_FrostOverlay"),
-        HudRoot,
-        FrostOverlay,
-        Pickable::IGNORE,
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(0),
-            top: px(0),
-            width: percent(100),
-            height: percent(100),
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.88, 0.93, 0.98, 0.0)),
-        children![(
-            FrostEdge,
-            Pickable::IGNORE,
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                top: px(0),
-                width: percent(100),
-                height: percent(100),
-                border: UiRect::all(px(34)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.94, 0.97, 1.0, 0.0)),
-        )],
-        Visibility::Visible,
-    ));
-}
-
-/// Windscreen icing reads on screen as a cold veil creeping in from the frame plus frosted edges.
-fn update_frost_overlay(
-    sim: Res<EngineSimState>,
-    mut veil_q: Query<&mut BackgroundColor, (With<FrostOverlay>, Without<FrostEdge>)>,
-    mut edge_q: Query<&mut BorderColor, With<FrostEdge>>,
-) {
-    let f = sim.windshield_frost.clamp(0.0, 1.0);
-    if let Ok(mut veil) = veil_q.single_mut() {
-        veil.0 = Color::srgba(0.88, 0.93, 0.98, (f * 0.30).clamp(0.0, 0.32));
-    }
-    for mut border in &mut edge_q {
-        border.set_all(Color::srgba(0.95, 0.98, 1.0, (f * 0.95).clamp(0.0, 0.95)));
-    }
-}
-
-/// `Display` rather than `Visibility`: the panels inside show and hide themselves.
-fn show_hud_in_a_game(state: Option<Res<State<AppState>>>, mut roots: Query<&mut Node, With<HudRoot>>) {
-    let want = if state.is_none_or(|s| *s.get() == AppState::InGame) { Display::Flex } else { Display::None };
-    for mut node in &mut roots {
-        if node.display != want {
-            node.display = want;
-        }
-    }
 }
 
 fn translate_window_title(loc: Res<Loc>, mut window: Query<&mut Window, With<PrimaryWindow>>) {
@@ -1235,296 +768,6 @@ fn translate_window_title(loc: Res<Loc>, mut window: Query<&mut Window, With<Pri
         && let Ok(mut window) = window.single_mut()
     {
         window.title = loc.text(LocKey::WindowTitle).to_owned();
-    }
-}
-
-/// The HUD is authored in 1280x720 pixels. Without this, every `px()` value is absolute and the
-/// diagnostics card swallows half the screen on a 720p window while being unreadable on 4K.
-fn scale_hud_to_window(
-    window_q: Query<&Window, With<PrimaryWindow>>,
-    mut ui_scale: ResMut<UiScale>,
-) {
-    let Ok(window) = window_q.single() else {
-        return;
-    };
-    let want = (window.height() / 720.0).clamp(0.9, 1.65);
-    if (ui_scale.0 - want).abs() > 0.005 {
-        ui_scale.0 = want;
-    }
-}
-
-fn update_compass_strip(
-    player_q: Query<(&FirstPersonPlayer, &GlobalTransform)>,
-    sim: Res<EngineSimState>,
-    orders: Res<super::orders::OrdersState>,
-    loc: Res<Loc>,
-    mut head_q: Query<&mut Text, (With<CompassHeadingText>, Without<CompassWaypointsText>)>,
-    mut wp_q: Query<&mut Text, (With<CompassWaypointsText>, Without<CompassHeadingText>)>,
-) {
-    let Ok((player, pgtf)) = player_q.single() else {
-        return;
-    };
-    let deg = ((-player.yaw.to_degrees()).rem_euclid(360.0)).round() as i32 % 360;
-    let card = match deg {
-        338..=360 | 0..=22 => "N",
-        23..=67 => "NE",
-        68..=112 => "E",
-        113..=157 => "SE",
-        158..=202 => "S",
-        203..=247 => "SW",
-        248..=292 => "W",
-        _ => "NW",
-    };
-    if let Ok(mut t) = head_q.single_mut() {
-        **t = format!("{card:<2}  {deg:03}°");
-    }
-    if let Ok(mut w) = wp_q.single_mut() {
-        let pp = pgtf.translation();
-        let d_hill = Vec2::new(pp.x, pp.z - 44.0).length();
-        **w = format!(
-            "{}  ·  {} ₴  ·  пагорб {:.0} м",
-            loc.format(&super::orders::order_status_line(&orders, sim.veh_pos)),
-            orders.money_uah,
-            d_hill
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn update_crosshair_prompt(
-    target: Res<InteractionTarget>,
-    hands: Res<HandsState>,
-    loc: Res<Loc>,
-    mut panel_q: Query<&mut Visibility, (With<PromptPanel>, Without<PromptToolBadge>, Without<PromptBarTrack>, Without<ToastPanel>)>,
-    mut tool_badge_q: Query<&mut Visibility, (With<PromptToolBadge>, Without<PromptPanel>, Without<PromptBarTrack>, Without<ToastPanel>)>,
-    mut bar_track_q: Query<&mut Visibility, (With<PromptBarTrack>, Without<PromptPanel>, Without<PromptToolBadge>, Without<ToastPanel>)>,
-    mut bar_fill_q: Query<&mut Node, With<PromptBarFill>>,
-    mut toast_panel_q: Query<&mut Visibility, (With<ToastPanel>, Without<PromptPanel>, Without<PromptToolBadge>, Without<PromptBarTrack>)>,
-    mut title_q: Query<&mut Text, (With<PromptTitleText>, Without<PromptSubText>, Without<ToastText>, Without<PromptToolText>)>,
-    mut tool_txt_q: Query<&mut Text, (With<PromptToolText>, Without<PromptTitleText>, Without<PromptSubText>, Without<ToastText>)>,
-    mut sub_q: Query<&mut Text, (With<PromptSubText>, Without<PromptTitleText>, Without<ToastText>, Without<PromptToolText>)>,
-    mut toast_q: Query<&mut Text, (With<ToastText>, Without<PromptTitleText>, Without<PromptSubText>, Without<PromptToolText>)>,
-    mut dot_q: Query<&mut BackgroundColor, With<CrosshairReticle>>,
-) {
-    let active = target.kind != InteractKind::None;
-    if let Ok(mut vis) = panel_q.single_mut() {
-        *vis = if active { Visibility::Visible } else { Visibility::Hidden };
-    }
-    if let Ok(mut dot) = dot_q.single_mut() {
-        dot.0 = match target.kind {
-            InteractKind::None => Color::srgba(0.95, 0.94, 0.88, 0.72),
-            InteractKind::Bolt => COL_AMBER,
-            InteractKind::Part | InteractKind::Item | InteractKind::DoorHandle => COL_SAGE,
-            InteractKind::JackPlacement | InteractKind::AssemblySocket => {
-                if !target.valid {
-                    COL_ALERT
-                } else {
-                    Color::srgb(0.20, 0.96, 0.42)
-                }
-            }
-            InteractKind::Connector | InteractKind::FluidPoint => Color::srgb(0.32, 0.82, 0.92),
-            InteractKind::Spill => COL_ALERT,
-            _ => COL_TEXT,
-        };
-    }
-    if active {
-        if let Ok(mut t) = title_q.single_mut() {
-            **t = loc.format(&target.title);
-        }
-        if let Ok(mut s) = sub_q.single_mut() {
-            let lines: Vec<String> = target.info.iter().chain(&target.actions).map(|line| loc.format(line)).collect();
-            **s = lines.join("\n");
-        }
-        let badge = match (target.kind, target.tool) {
-            (InteractKind::JackPlacement, _) => Some(if target.valid { "VALID JACK" } else { "NO JACK" }.to_owned()),
-            (InteractKind::AssemblySocket, _) => Some("SOCKET".to_owned()),
-            (InteractKind::DoorHandle, _) => Some("HANDLE".to_owned()),
-            (_, Some(tool)) => Some(match tool {
-                ToolReq::Wrench(mm) => format!("{mm} mm"),
-                ToolReq::LugWrench => "LUG WRENCH".to_owned(),
-                ToolReq::Screwdriver => "SCREWDRIVER".to_owned(),
-                ToolReq::OilFilterWrench => "FILTER WRENCH".to_owned(),
-                ToolReq::SparkPlugWrench => "PLUG WRENCH".to_owned(),
-                ToolReq::FootPump => "FOOT PUMP".to_owned(),
-                ToolReq::Rag => "SHOP RAG".to_owned(),
-            }),
-            (InteractKind::Connector, None) => Some("WIRE".to_owned()),
-            _ => None,
-        };
-        if let Ok(mut bv) = tool_badge_q.single_mut() {
-            // `Inherited`, not `Visible`: the badge must go away with its panel.
-            *bv = if badge.is_some() { Visibility::Inherited } else { Visibility::Hidden };
-        }
-        if let Some(b) = badge
-            && let Ok(mut bt) = tool_txt_q.single_mut()
-        {
-            **bt = b;
-        }
-
-        // 2.2 bar is a full tyre.
-        let pct_opt = target.condition.or(target.pressure_bar.map(|bar| bar / 2.2)).map(|full| full * 100.0);
-        if let Ok(mut tv) = bar_track_q.single_mut() {
-            *tv = if pct_opt.is_some() { Visibility::Inherited } else { Visibility::Hidden };
-        }
-        if let Some(p) = pct_opt
-            && let Ok(mut bf) = bar_fill_q.single_mut()
-        {
-            bf.width = percent(p.clamp(0.0, 100.0));
-        }
-    }
-
-    let shown = hands.toast.as_ref().filter(|_| hands.toast_timer > 0.0);
-    if let Ok(mut tp) = toast_panel_q.single_mut() {
-        *tp = if shown.is_some() { Visibility::Visible } else { Visibility::Hidden };
-    }
-    if let Some(msg) = shown
-        && let Ok(mut toast) = toast_q.single_mut()
-    {
-        **toast = loc.format(msg);
-    }
-}
-
-fn update_hand_and_backpack_hud(
-    hands: Res<HandsState>,
-    items_q: Query<&PhysicalItem>,
-    conts_q: Query<&StorageContainer>,
-    loc: Res<Loc>,
-    mut hand_q: Query<&mut Text, (With<HandBadgeText>, Without<BackpackBarText>)>,
-    mut bp_panel_q: Query<&mut Visibility, With<BackpackBarPanel>>,
-    mut bp_fill_q: Query<&mut Node, With<BackpackBarFill>>,
-    mut bp_text_q: Query<&mut Text, (With<BackpackBarText>, Without<HandBadgeText>)>,
-) {
-    if let Ok(mut t) = hand_q.single_mut() {
-        if let Some(ent) = hands.main_hand
-            && let Ok(item) = items_q.get(ent)
-        {
-            let name = |label: &str| loc.format(&LocKey::OldName.with(item_name(label)));
-            let clean = name(&item.label);
-            let left = hands.off_hand.and_then(|e| items_q.get(e).ok()).map(|i| format!("  ·  Left: {}", name(&i.label)));
-            let left = left.unwrap_or_default();
-            **t = format!("In hand: {clean} ({:.1} kg){left}  ·  Q: Drop  ·  Tab: Menu", item.weight_kg);
-        } else {
-            **t = "Hands empty  ·  Tab: Menu".to_owned();
-        }
-    }
-    if let Ok(mut vis) = bp_panel_q.single_mut() {
-        if let Some(bp_ent) = hands.worn_backpack
-            && let Ok(sc) = conts_q.get(bp_ent)
-        {
-            *vis = Visibility::Visible;
-            let cur_kg = sc.current_kg(&items_q);
-            let cur_vol = sc.current_volume(&items_q);
-            let pct = (cur_kg / sc.max_kg * 100.0).clamp(0.0, 100.0);
-            if let Ok(mut fill) = bp_fill_q.single_mut() {
-                fill.width = percent(pct);
-            }
-            if let Ok(mut bt) = bp_text_q.single_mut() {
-                **bt = format!("Backpack {:.1}/{:.0} kg  ·  {:.1}/{:.0} L", cur_kg, sc.max_kg, cur_vol, sc.max_volume_l);
-            }
-        } else {
-            *vis = Visibility::Hidden;
-        }
-    }
-}
-
-fn update_drive_cluster(
-    sim: Res<EngineSimState>,
-    drive: Res<super::drivetrain::DrivetrainState>,
-    cab: Res<CabControlsState>,
-    tires: Res<VehicleTiresState>,
-    loc: Res<Loc>,
-    mut panel_q: Query<&mut Visibility, With<DriveClusterPanel>>,
-    mut gear_q: Query<&mut Text, (With<DriveGearBigText>, Without<DriveStatsText>, Without<DriveAlertsText>)>,
-    mut stats_q: Query<&mut Text, (With<DriveStatsText>, Without<DriveGearBigText>, Without<DriveAlertsText>)>,
-    mut alerts_q: Query<&mut Text, (With<DriveAlertsText>, Without<DriveGearBigText>, Without<DriveStatsText>)>,
-    mut rpm_q: Query<&mut Node, With<DriveRpmFill>>,
-) {
-    if let Ok(mut vis) = panel_q.single_mut() {
-        *vis = if sim.driving_mode { Visibility::Visible } else { Visibility::Hidden };
-    }
-    if !sim.driving_mode {
-        return;
-    }
-    if let Ok(mut g) = gear_q.single_mut() {
-        **g = match sim.gear {
-            -1 => "R".to_owned(),
-            0 => "N".to_owned(),
-            n => n.to_string(),
-        };
-    }
-    if let Ok(mut st) = stats_q.single_mut() {
-        **st = format!(
-            "{:.0} km/h  ·  {}  ·  {}  ·  повітря {:.0}°C  ·  салон {:.0}°C",
-            sim.veh_speed.abs() * 3.6,
-            loc.text(sim.drive_mode.key()),
-            loc.text(sim.surface.key()),
-            sim.ambient_temp_c,
-            sim.cabin_temp_c
-        );
-    }
-    if let Ok(mut r) = rpm_q.single_mut() {
-        r.width = percent((sim.rpm / 4600.0 * 100.0).clamp(0.0, 100.0));
-    }
-    if let Ok(mut al) = alerts_q.single_mut() {
-        // Most common "the van will not move" causes first: dead engine, handbrake, neutral.
-        if !sim.running {
-            **al = if let Some(reason) = &sim.missing_reason {
-                loc.format(reason)
-            } else if sim.starter_cranking {
-                "CRANKING — hold [X] until it catches…".to_owned()
-            } else {
-                "[I] Ignition ON, then hold [X] to crank the starter".to_owned()
-            };
-            return;
-        }
-        if sim.handbrake {
-            **al = "HANDBRAKE ON — press [Space] to release before driving".to_owned();
-            return;
-        }
-        // Frozen glass is a safety problem before anything else, even in neutral.
-        if sim.windshield_frost > super::climate::FROST_WARNING {
-            **al = format!(
-                "СКЛО ЗАМЕРЗЛО ({:.0}%) — увімкни пічку [Part_Switch_HeaterFan] або двірники",
-                sim.windshield_frost * 100.0
-            );
-            return;
-        }
-        if sim.gear == 0 {
-            let name = |gear: i8| match gear {
-                -1 => "reverse",
-                1 => "1st",
-                2 => "2nd",
-                3 => "3rd",
-                _ => "4th",
-            };
-            let (below, above) = sim.lever_gap;
-            **al = format!("NEUTRAL — [E] {} gear, [Q] {}, then [W] for throttle", name(above), name(below));
-            return;
-        }
-        // Show a slipping clutch explicitly: otherwise "the engine revs but the van crawls"
-        // looks like broken physics instead of a pedal being held.
-        if sim.clutch > 0.5 {
-            **al = "CLUTCH PEDAL HELD — release [Shift] to let the drive through".to_owned();
-            return;
-        }
-        if drive.engaged && drive.clutch_slip.abs() > 25.0 && sim.throttle > 0.15 {
-            **al = format!(
-                "CLUTCH SLIPPING ({:.0} rpm slip) — ease the throttle or drop a gear",
-                drive.clutch_slip.abs() * 9.5493
-            );
-            return;
-        }
-        let mut tags = Vec::new();
-        if sim.headlights_on { tags.push("LIGHTS"); }
-        if cab.wiper_mode != super::cab_controls::WiperMode::Off { tags.push("WIPERS"); }
-        if tires.any_punctured() { tags.push("FLAT TIRE!"); }
-        if sim.overheating { tags.push("OVERHEAT!"); }
-        if sim.oil_knocking { tags.push("LOW OIL!"); }
-        if !tags.is_empty() {
-            **al = format!("{}  ·  [I] Ign [X] Start [Q/E] Gear [F] Exit", tags.join(" | "));
-        } else {
-            **al = "[I] Ign  [X] Start  [Q/E] Gear  [T] 4WD  [V] Tank  [F] Exit".to_owned();
-        }
     }
 }
 
