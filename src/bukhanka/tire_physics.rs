@@ -187,6 +187,14 @@ impl VehicleTiresState {
     }
 }
 
+/// Steering angle that flat tyres add, rad; `flat` is `[FL, FR, RL, RR]`, each 0 at full
+/// pressure and 1 at none.
+pub fn steering_pull(flat: [f32; 4], speed_abs: f32) -> f32 {
+    // Flat left (+X) pulls steering left (+steer_angle); flat right (-X) pulls right (-steer_angle).
+    let [fl, fr, rl, rr] = flat;
+    ((fl + rl * 0.45) - (fr + rr * 0.45)) * 0.24 * (speed_abs / 8.0).clamp(0.0, 1.0)
+}
+
 /// Marker on physical sharp-rock / nail hazards scattered along the off-road dirt track.
 #[derive(Component)]
 pub struct PunctureHazard {
@@ -409,8 +417,7 @@ fn step_tire_hazards_and_wear(
     let max_flat = flat_fl.max(flat_fr).max(flat_rl).max(flat_rr);
 
     let speed_factor = (speed_abs / 8.0).clamp(0.0, 1.0);
-    // Flat left (+X) pulls steering left (+steer_angle); flat right (-X) pulls right (-steer_angle).
-    state.steering_pull = ((flat_fl + flat_rl * 0.45) - (flat_fr + flat_rr * 0.45)) * 0.24 * speed_factor;
+    state.steering_pull = steering_pull([flat_fl, flat_fr, flat_rl, flat_rr], speed_abs);
     state.steering_shake = (sim.wheel_spin * 1.0).sin() * max_flat * 0.14 * speed_factor;
     state.rolling_drag_mul = 1.0 + (flat_fl + flat_fr + flat_rl + flat_rr) * 0.85;
     state.avg_grip = (state.tires[0].grip_multiplier

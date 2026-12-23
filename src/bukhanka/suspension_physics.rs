@@ -115,13 +115,22 @@ impl Default for SuspensionState {
 /// hydraulic Bottle Jack physical lift, solid live axle articulation, and driveshaft tracking!
 pub struct SuspensionPhysicsPlugin;
 
+/// The forces alone: springs, jacks, drivetrain and tyres on the van's body. Headless checks add
+/// this without the visuals.
+pub struct SuspensionForcesPlugin;
+
+impl Plugin for SuspensionForcesPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SuspensionState>().add_systems(
+            FixedUpdate,
+            step_dynamic_suspension_and_tires.before(PhysicsSystems::First),
+        );
+    }
+}
+
 impl Plugin for SuspensionPhysicsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SuspensionState>()
-            .add_systems(
-                FixedUpdate,
-                step_dynamic_suspension_and_tires.before(PhysicsSystems::First),
-            )
+        app.add_plugins(SuspensionForcesPlugin)
             .add_systems(
                 PostUpdate,
                 (
@@ -447,54 +456,23 @@ fn step_dynamic_suspension_and_tires(
         let wheel = &mut drive.wheels[i];
         let mu = wheel_mu[i];
         let fz = wheel_fz[i];
-        let v_ref = v_long.abs().max(2.2);
-
-        // Tire relaxation length (~0.25 m) sets how fast the contact patch builds force. This is
-        // what physically damps the wheel-slip loop; without it a stiff tire rings at any step size.
-        let relax_rate = (v_long.abs() / 0.25).clamp(9.0, 70.0);
 
         // Rolling resistance of the carcass grows with a deflated tire and in mud.
         let flat = 1.0 - (tires.tires[i].pressure_bar / 2.2).clamp(0.0, 1.0);
         let roll_res =
             (fz * 0.014 * wheel_roll[i] * (1.0 + flat * 2.2) + mud_here * 260.0).clamp(0.0, 1400.0);
 
-        // Sub-stepped wheel/tire loop: 4 inner steps keep the stiff slip curve stable at 60 Hz.
-        const SUBSTEPS: usize = 4;
-        let h = dt / SUBSTEPS as f32;
-        let mut fx_total = 0.0_f32;
-        let mut fy = 0.0_f32;
-        for _ in 0..SUBSTEPS {
-            let kappa_target = (wheel.omega * spec.radius - v_long) / v_ref;
-            let alpha_target = (v_lat / v_long.abs().max(1.2)).atan();
-            drivetrain::relax_slip(&mut wheel.slip_ratio, kappa_target, h, relax_rate);
-            drivetrain::relax_slip(&mut wheel.slip_angle, alpha_target, h, relax_rate);
-            let (fx, fy_step) = drivetrain::tire_force(wheel.slip_ratio, wheel.slip_angle, mu, fz);
-            let probe = 0.02_f32;
-            let (fx_probe, _) =
-                drivetrain::tire_force(wheel.slip_ratio + probe, wheel.slip_angle, mu, fz);
-            let d_fx_d_kappa = (fx_probe - fx) / probe;
-            fx_total = fx - v_long.signum() * roll_res;
-            fy = fy_step;
-            drivetrain::integrate_wheel_with_stiffness(
-                wheel,
-                fx_total,
-                d_fx_d_kappa,
-                v_ref,
-                brake_torque,
-                spec.radius,
-                h,
-            );
-        }
+        let contact = drivetrain::Contact { v_long, v_lat, mu, normal_force: fz, rolling_resistance: roll_res };
+        let (fx, fy) = drivetrain::step_wheel(wheel, &contact, brake_torque, spec.radius, dt);
         susp.wheels[i].slip_lat = v_lat;
 
-        let total_tire_f = w_fwd * fx_total + w_right * fy;
+        let total_tire_f = w_fwd * fx + w_right * fy;
         forces.apply_force_at_point(total_tire_f, cp);
     }
 
     // Aerodynamic drag + gentle yaw stability damping so heavy 1.95t loaf drives planted and composed!
     let fwd_v = lin_vel.dot(fwd);
-    let aero_drag = -fwd * fwd_v * fwd_v.abs() * 0.95;
-    forces.apply_force(aero_drag);
+    forces.apply_force(fwd * drivetrain::aero_drag(fwd_v));
     forces.apply_torque(Vec3::Y * (-ang_vel.y * 1_900.0));
 
     // Real viscous parked handbrake hold damping so parked van sits rock-solid with zero micro-creep!

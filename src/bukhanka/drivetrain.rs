@@ -348,3 +348,49 @@ pub fn relax_slip(current: &mut f32, target: f32, dt: f32, rate: f32) {
     let k = (dt * rate).clamp(0.0, 1.0);
     *current += (target - *current) * k;
 }
+
+/// Tyre relaxation length, m: how far the wheel rolls while the contact patch builds its force.
+const RELAXATION_M: f32 = 0.25;
+/// Inner wheel steps per physics step; the slip curve is too stiff for one.
+const WHEEL_SUBSTEPS: usize = 4;
+
+/// What one wheel stands on and how it moves over it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Contact {
+    /// Speed of the contact patch along and across the wheel, m/s.
+    pub v_long: f32,
+    pub v_lat: f32,
+    pub mu: f32,
+    pub normal_force: f32,
+    /// Drag of the carcass and the ground, N.
+    pub rolling_resistance: f32,
+}
+
+/// Steps one wheel on the ground and returns what the ground pushes the van with, along and across
+/// the wheel. `wheel.drive_torque` is the drivetrain's, set beforehand.
+pub fn step_wheel(wheel: &mut WheelDynamics, contact: &Contact, brake_torque: f32, radius: f32, dt: f32) -> (f32, f32) {
+    let Contact { v_long, v_lat, mu, normal_force, rolling_resistance } = *contact;
+    let v_ref = v_long.abs().max(2.2);
+    // Relaxation is what damps the wheel-slip loop; without it a stiff tyre rings at any step size.
+    let relax_rate = (v_long.abs() / RELAXATION_M).clamp(9.0, 70.0);
+    let h = dt / WHEEL_SUBSTEPS as f32;
+    let (mut fx_total, mut fy_total) = (0.0, 0.0);
+    for _ in 0..WHEEL_SUBSTEPS {
+        let kappa_target = (wheel.omega * radius - v_long) / v_ref;
+        let alpha_target = (v_lat / v_long.abs().max(1.2)).atan();
+        relax_slip(&mut wheel.slip_ratio, kappa_target, h, relax_rate);
+        relax_slip(&mut wheel.slip_angle, alpha_target, h, relax_rate);
+        let (fx, fy) = tire_force(wheel.slip_ratio, wheel.slip_angle, mu, normal_force);
+        let probe = 0.02_f32;
+        let (fx_probe, _) = tire_force(wheel.slip_ratio + probe, wheel.slip_angle, mu, normal_force);
+        fx_total = fx - v_long.signum() * rolling_resistance;
+        fy_total = fy;
+        integrate_wheel_with_stiffness(wheel, fx_total, (fx_probe - fx) / probe, v_ref, brake_torque, radius, h);
+    }
+    (fx_total, fy_total)
+}
+
+/// Air drag along the van's own axis at `speed` m/s along it, N.
+pub fn aero_drag(speed: f32) -> f32 {
+    -speed * speed.abs() * 0.95
+}
