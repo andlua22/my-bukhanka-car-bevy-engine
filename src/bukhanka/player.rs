@@ -1354,6 +1354,8 @@ fn short_label(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::bukhanka::bolts::LooseFastener;
+    use crate::bukhanka::cargo::CargoLocked;
+    use crate::bukhanka::detach::loose_layers;
     use super::*;
     use crate::bukhanka::assets::{
         BukhankaRoot, FastenerLibrary, ModuleSceneRoot, ParsedColliderProxy, VehicleModule,
@@ -1766,6 +1768,35 @@ mod tests {
         assert_eq!(r.app.world().get::<Visibility>(mesh), Some(&Visibility::Inherited));
         assert_eq!(r.app.world().get::<LooseFastener>(held).unwrap().count, 1);
         assert_eq!(r.hand(), Some(held));
+    }
+
+    #[test]
+    fn bolts_taken_from_a_stack_riding_as_cargo_leave_it_its_right_weight() {
+        let mut r = Rig::new();
+        let root = r.root;
+        let at = Vec3::new(-4.0, 1.0, 6.0);
+        let lying = LooseFastener { size: 13, count: 12 };
+        let cargo = CargoLocked {
+            local: Transform::from_translation(at),
+            mass_kg: lying.mass_kg(),
+            com: Vec3::ZERO,
+            inertia: Vec3::splat(0.001),
+        };
+        let stack = r
+            .app
+            .world_mut()
+            .spawn((lying, lying.item(), cargo, cargo.local, Collider::sphere(0.06), loose_layers(), ChildOf(root)))
+            .id();
+        let held = LooseFastener { size: 13, count: 6 };
+        let held = r.app.world_mut().spawn((held, held.item(), Transform::IDENTITY)).id();
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(held);
+        r.run(3);
+        r.aim(root, at + OUT, at);
+        r.click();
+        assert_eq!(r.app.world().get::<LooseFastener>(held).unwrap().count, 8);
+        assert_eq!(r.app.world().get::<LooseFastener>(stack).unwrap().count, 10);
+        assert!(r.app.world().get::<CargoLocked>(stack).is_none());
+        assert!((r.app.world().get::<Mass>(stack).unwrap().0 - 0.2).abs() < 1e-6);
     }
 
     #[test]

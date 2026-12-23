@@ -1506,6 +1506,10 @@ fn handle_mechanic_interactions(
                 && let Ok([mut have, mut more]) = mq.fasteners_q.get_many_mut([held, t_ent])
                 && have.size == more.size
             {
+                // A stack that has become cargo gets its body back before its weight changes.
+                if let Ok((locked, at)) = mq.cargo_q.get(t_ent) {
+                    unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
+                }
                 if have.gather(&mut more) {
                     commands.entity(t_ent).despawn();
                 } else {
