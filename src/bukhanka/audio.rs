@@ -14,6 +14,7 @@ use super::body_layout::inside_van;
 use super::engine_sim::EngineSimState;
 use super::inventory::{HandsState, MechanicSfx};
 use super::player::{FirstPersonPlayer, PlayerCamera};
+use super::settings::{GameSettings, Volumes};
 use super::surface::Surface;
 
 /// Engine, starter, gears, tyres and belt: low-passed by the cab, with reverb.
@@ -32,6 +33,32 @@ struct FxHandles {
     low_pass: FilterHandle,
     engine_reverb: ReverbHandle,
     sfx_reverb: ReverbHandle,
+    /// The player's volume on the engine, effects, ambient and interface tracks. The channels' own
+    /// volume would not do: every sound that sets its loudness overwrites it.
+    volumes: [VolumeControlHandle; 4],
+}
+
+/// Decibels for a loudness of 0..1.
+pub fn gain_db(gain: f32) -> f32 {
+    if gain <= 0.001 { SILENT_DB } else { 20.0 * gain.log10() }
+}
+
+/// What the settings make of the four tracks, in the order of `FxHandles::volumes`.
+fn track_db(v: Volumes) -> [f32; 4] {
+    [v.engine, v.effects, v.ambient, v.interface].map(|own| gain_db(v.master * own))
+}
+
+fn apply_volumes(settings: Res<GameSettings>, mut fx: ResMut<FxHandles>, mut sent: Local<Option<[f32; 4]>>) {
+    let want = track_db(settings.volume);
+    // Nothing is sent while all is as built, and nothing twice.
+    if want == sent.unwrap_or([0.0; 4]) {
+        return;
+    }
+    for (handle, db) in fx.volumes.iter_mut().zip(want) {
+        handle.set_volume(db, AudioTween::linear(Duration::from_millis(50)));
+    }
+    info!("audio: track volumes {want:?} dB");
+    *sent = Some(want);
 }
 
 /// Low-pass of the engine heard outdoors, from a shut cab, and with a door or the cover open, Hz.
@@ -369,11 +396,17 @@ impl Plugin for FxAudioPlugin {
         let engine_reverb = engine.add_effect(ReverbBuilder::new().feedback(0.7).damping(0.4).mix(0.0_f32));
         let mut sfx = AudioTrack::new();
         let sfx_reverb = sfx.add_effect(ReverbBuilder::new().feedback(0.7).damping(0.4).mix(0.0_f32));
-        app.add_audio_channel_with_track::<EngineChan>(engine)
+        let (mut ambient, mut ui) = (AudioTrack::new(), AudioTrack::new());
+        // Last on each track, so that the reverb's tail is turned down with the rest.
+        let volumes = [&mut engine, &mut sfx, &mut ambient, &mut ui]
+            .map(|track| track.add_effect(VolumeControlBuilder::default()));
+        app.init_resource::<GameSettings>()
+            .add_audio_channel_with_track::<EngineChan>(engine)
             .add_audio_channel_with_track::<SfxChan>(sfx)
-            .add_audio_channel_with_track::<AmbientChan>(AudioTrack::new())
-            .add_audio_channel_with_track::<UiChan>(AudioTrack::new())
-            .insert_resource(FxHandles { low_pass, engine_reverb, sfx_reverb });
+            .add_audio_channel_with_track::<AmbientChan>(ambient)
+            .add_audio_channel_with_track::<UiChan>(ui)
+            .insert_resource(FxHandles { low_pass, engine_reverb, sfx_reverb, volumes })
+            .add_systems(Update, apply_volumes);
         add_acoustics(app);
         app.add_systems(Startup, load_clips).add_systems(
             Update,

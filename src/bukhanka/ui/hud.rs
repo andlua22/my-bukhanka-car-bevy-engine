@@ -1038,7 +1038,8 @@ fn spawn_cluster(commands: &mut Commands, fonts: &Fonts) {
 /// The HUD is authored for a window 720 pixels high, and the menus with it.
 fn scale_to_window(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
     let Ok(window) = window.single() else { return };
-    let want = (window.height() / 720.0).clamp(0.9, 1.65);
+    // The width counts where the window is narrower than 16:9, or the tabs have no room.
+    let want = (window.height() / 720.0).min(window.width() / 1280.0).clamp(0.9, 1.65);
     if (scale.0 - want).abs() > 0.005 {
         scale.0 = want;
     }

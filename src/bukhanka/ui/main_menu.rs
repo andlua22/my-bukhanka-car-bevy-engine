@@ -14,7 +14,7 @@ use bevy::ui_widgets::Activate;
 
 use super::settings_panel;
 use super::theme::{Fonts, GAP, TEXT, button, disabled_button, header, panel, text};
-use crate::bukhanka::i18n::{Loc, LocKey};
+use crate::bukhanka::i18n::LocKey;
 use crate::bukhanka::inventory::InteractionTarget;
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
 use crate::bukhanka::player_character::FpSegment;
@@ -101,6 +101,10 @@ impl Screen {
 #[derive(Component)]
 struct MenuBody;
 
+/// The whole of the menu's side of the screen: the settings need more of it than the buttons do.
+#[derive(Component)]
+struct MenuRoot;
+
 pub struct MainMenuPlugin;
 
 impl Plugin for MainMenuPlugin {
@@ -126,6 +130,7 @@ fn spawn_menu(mut commands: Commands, fonts: Res<Fonts>, mut screen: ResMut<Scre
     ring.0 = true;
     commands.spawn((
         Name::new("MainMenu"),
+        MenuRoot,
         DespawnOnExit(AppState::MainMenu),
         Node {
             position_type: PositionType::Absolute,
@@ -139,7 +144,15 @@ fn spawn_menu(mut commands: Commands, fonts: Res<Fonts>, mut screen: ResMut<Scre
         GlobalZIndex(10),
         Pickable::IGNORE,
         children![(
-            panel(Node { padding: UiRect::all(px(16)), flex_direction: FlexDirection::Column, row_gap: px(16), ..default() }),
+            panel(Node {
+                padding: UiRect::all(px(16)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(16),
+                max_width: px(1240),
+                align_self: AlignSelf::Center,
+                width: percent(100),
+                ..default()
+            }),
             children![
                 header(&fonts, LocKey::GameTitle, 24.0),
                 (
@@ -170,12 +183,17 @@ fn fill_menu(
     screen: Res<Screen>,
     body: Query<(Entity, Ref<MenuBody>)>,
     fonts: Res<Fonts>,
-    loc: Res<Loc>,
     slot: Res<SaveSlot>,
+    mut root: Query<&mut Node, With<MenuRoot>>,
 ) {
     let Ok((body, added)) = body.single() else { return };
     if !(screen.is_changed() || added.is_added()) {
         return;
+    }
+    // A third of the screen for the buttons, all of it for the settings.
+    let wide = if *screen == Screen::Settings { 100.0 } else { 100.0 / 3.0 };
+    if let Ok(mut root) = root.single_mut() {
+        root.width = percent(wide);
     }
     commands.entity(body).despawn_related::<Children>().with_children(|menu| match *screen {
         Screen::Start | Screen::BackFromStartOver | Screen::BackFromSettings => {
@@ -184,7 +202,7 @@ fn fill_menu(
         Screen::StartOver => start_over_screen(menu, &fonts),
         Screen::Settings => {
             menu.spawn(header(&fonts, LocKey::MenuSettings, 15.0));
-            settings_panel::spawn(menu, &fonts, loc.lang);
+            menu.spawn(settings_panel::panel());
             menu.spawn((button(&fonts, LocKey::MenuBack), AutoFocus))
                 .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromSettings);
         }

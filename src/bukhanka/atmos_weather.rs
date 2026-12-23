@@ -64,6 +64,10 @@ pub struct AtmosControlState {
     /// `time.hour` is set only to move the clock. It is released once the clock is there, because
     /// while it is set the clock cannot run.
     pub hour_held: bool,
+    /// Haze distance and shaft strength from before the fog was switched off.
+    pub fog_before: Option<(f32, f32)>,
+    /// The contact shadow knob from before shadows were switched off.
+    pub contact_before: Option<f32>,
 }
 
 impl Default for AtmosControlState {
@@ -79,6 +83,8 @@ impl Default for AtmosControlState {
             // Nothing to apply at startup: the look file and the seeds already describe it.
             dirty: false,
             hour_held: true,
+            fog_before: None,
+            contact_before: None,
         }
     }
 }
@@ -179,10 +185,57 @@ fn seed_knobs(defaults: &[(&str, f32)]) {
 
 pub fn apply_weather_preset(ctrl: &mut AtmosControlState, preset: WeatherPreset) {
     ctrl.preset = preset;
+    // The new weather brings its own fog.
+    ctrl.fog_before = None;
     if preset == WeatherPreset::FoggyMorning {
         ctrl.hour = 6.4;
     }
     ctrl.dirty = true;
+}
+
+/// Moves the clock. The rest of the look stays as it is, which a weather preset would not leave it.
+pub fn set_hour(ctrl: &mut AtmosControlState, hour: f32) {
+    ctrl.hour = hour;
+    ctrl.hour_held = true;
+    knobs::set("time.hour", Some(hour));
+    knobs::set("time.speed", Some(ctrl.time_speed));
+}
+
+/// How far the haze lets the eye see, and how strong the shafts of light are, in each weather.
+fn fog_of(preset: WeatherPreset) -> (f32, f32) {
+    match preset {
+        WeatherPreset::Clear => (260.0, 0.85),
+        WeatherPreset::Overcast => (130.0, 0.25),
+        WeatherPreset::FoggyMorning => (38.0, 1.45),
+        WeatherPreset::Rain => (72.0, 0.35),
+        WeatherPreset::Snowfall => (95.0, 0.30),
+    }
+}
+
+/// Fog is the haze and the shafts together. Switching it back on gives what there was before.
+pub fn set_fog(ctrl: &mut AtmosControlState, on: bool) {
+    ctrl.fog_enabled = on;
+    let (distance, shafts) = if on {
+        ctrl.fog_before.take().unwrap_or(fog_of(ctrl.preset))
+    } else {
+        let now = (knobs::get("fog.distance", 0.0), knobs::get("shafts.strength", 0.0));
+        ctrl.fog_before = (now.0 > 0.0 || now.1 > 0.0).then_some(now);
+        (0.0, 0.0)
+    };
+    knobs::set("fog.distance", Some(distance));
+    knobs::set("shafts.strength", Some(shafts));
+}
+
+/// The atmosphere puts contact shadows back on whenever a knob of its shadows changes, so the knob
+/// has to say no as well.
+pub fn set_contact_shadows(ctrl: &mut AtmosControlState, on: bool) {
+    let knob = if on {
+        ctrl.contact_before.take().unwrap_or(1.0)
+    } else {
+        ctrl.contact_before = Some(knobs::get("shadows.contact", 1.0));
+        0.0
+    };
+    knobs::set("shadows.contact", Some(knob));
 }
 
 fn sync_controls_to_atmos(
@@ -204,53 +257,21 @@ fn sync_controls_to_atmos(
     knobs::set("time.speed", Some(ctrl.time_speed));
     ctrl.hour_held = true;
 
-    match ctrl.preset {
-        WeatherPreset::Clear => {
-            knobs::set("sky.cover", Some(0.25));
-            knobs::set("sky.darkness", Some(0.0));
-            knobs::set("weather.rain", Some(0.0));
-            knobs::set("weather.snow", Some(0.0));
-            knobs::set("fog.distance", Some(if ctrl.fog_enabled { 260.0 } else { 0.0 }));
-            knobs::set("shafts.strength", Some(if ctrl.fog_enabled { 0.85 } else { 0.0 }));
-            knobs::set("sun.brightness", Some(1.15));
-        }
-        WeatherPreset::Overcast => {
-            knobs::set("sky.cover", Some(0.82));
-            knobs::set("sky.darkness", Some(0.45));
-            knobs::set("weather.rain", Some(0.0));
-            knobs::set("weather.snow", Some(0.0));
-            knobs::set("fog.distance", Some(if ctrl.fog_enabled { 130.0 } else { 0.0 }));
-            knobs::set("shafts.strength", Some(if ctrl.fog_enabled { 0.25 } else { 0.0 }));
-            knobs::set("sun.brightness", Some(0.45));
-        }
-        WeatherPreset::FoggyMorning => {
-            knobs::set("sky.cover", Some(0.55));
-            knobs::set("sky.darkness", Some(0.15));
-            knobs::set("weather.rain", Some(0.0));
-            knobs::set("weather.snow", Some(0.0));
-            knobs::set("fog.distance", Some(if ctrl.fog_enabled { 38.0 } else { 0.0 }));
-            knobs::set("shafts.strength", Some(if ctrl.fog_enabled { 1.45 } else { 0.0 }));
-            knobs::set("sun.brightness", Some(0.85));
-        }
-        WeatherPreset::Rain => {
-            knobs::set("sky.cover", Some(0.95));
-            knobs::set("sky.darkness", Some(0.75));
-            knobs::set("weather.rain", Some(0.88));
-            knobs::set("weather.snow", Some(0.0));
-            knobs::set("fog.distance", Some(if ctrl.fog_enabled { 72.0 } else { 0.0 }));
-            knobs::set("shafts.strength", Some(if ctrl.fog_enabled { 0.35 } else { 0.0 }));
-            knobs::set("sun.brightness", Some(0.32));
-        }
-        WeatherPreset::Snowfall => {
-            knobs::set("sky.cover", Some(0.92));
-            knobs::set("sky.darkness", Some(0.55));
-            knobs::set("weather.rain", Some(0.0));
-            knobs::set("weather.snow", Some(0.85));
-            knobs::set("fog.distance", Some(if ctrl.fog_enabled { 95.0 } else { 0.0 }));
-            knobs::set("shafts.strength", Some(if ctrl.fog_enabled { 0.30 } else { 0.0 }));
-            knobs::set("sun.brightness", Some(0.40));
-        }
-    }
+    let (cover, darkness, rain, snow, sun) = match ctrl.preset {
+        WeatherPreset::Clear => (0.25, 0.0, 0.0, 0.0, 1.15),
+        WeatherPreset::Overcast => (0.82, 0.45, 0.0, 0.0, 0.45),
+        WeatherPreset::FoggyMorning => (0.55, 0.15, 0.0, 0.0, 0.85),
+        WeatherPreset::Rain => (0.95, 0.75, 0.88, 0.0, 0.32),
+        WeatherPreset::Snowfall => (0.92, 0.55, 0.0, 0.85, 0.40),
+    };
+    knobs::set("sky.cover", Some(cover));
+    knobs::set("sky.darkness", Some(darkness));
+    knobs::set("weather.rain", Some(rain));
+    knobs::set("weather.snow", Some(snow));
+    knobs::set("sun.brightness", Some(sun));
+    let (distance, shafts) = if ctrl.fog_enabled { fog_of(ctrl.preset) } else { (0.0, 0.0) };
+    knobs::set("fog.distance", Some(distance));
+    knobs::set("shafts.strength", Some(shafts));
 
     knobs::set("ssao.enabled", Some(if ctrl.ssao_enabled { 1.0 } else { 0.0 }));
 }

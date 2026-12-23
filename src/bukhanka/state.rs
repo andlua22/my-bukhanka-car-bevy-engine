@@ -27,6 +27,14 @@ pub enum PlayState {
     Overlay,
 }
 
+/// Which tab an opening overlay is to show.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayAsked {
+    #[default]
+    LastTab,
+    Settings,
+}
+
 /// Inserted by probes and tools: loading ends in play, not at the main menu.
 #[derive(Resource)]
 pub struct SkipMainMenu;
@@ -45,6 +53,7 @@ impl Plugin for AppStatePlugin {
     fn build(&self, app: &mut App) {
         app.init_state::<AppState>()
             .add_sub_state::<PlayState>()
+            .init_resource::<OverlayAsked>()
             .configure_sets(Update, InWorld.run_if(in_state(AppState::InGame)))
             .configure_sets(PostUpdate, InWorld.run_if(in_state(AppState::InGame)))
             .add_systems(
@@ -76,19 +85,30 @@ fn leave_boot(
     }
 }
 
+/// Tab opens the tabs where they were left, Esc at the settings, and either shuts them. On a pad
+/// Start does both and the right button shuts.
 fn toggle_overlay(
     keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
     now: Option<Res<State<PlayState>>>,
     mut next: ResMut<NextState<PlayState>>,
+    mut asked: ResMut<OverlayAsked>,
 ) {
     let Some(now) = now else { return };
-    if !(keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::Escape)) || bevy_atmos::editor::open() {
+    if bevy_atmos::editor::open() {
         return;
     }
-    next.set(match now.get() {
-        PlayState::Running => PlayState::Overlay,
-        PlayState::Overlay => PlayState::Running,
-    });
+    let pad = |button| pads.iter().any(|p| p.just_pressed(button));
+    let (tab, esc) = (keys.just_pressed(KeyCode::Tab), keys.just_pressed(KeyCode::Escape));
+    let both = tab || esc || pad(GamepadButton::Start);
+    match now.get() {
+        PlayState::Running if both => {
+            *asked = if esc { OverlayAsked::Settings } else { OverlayAsked::LastTab };
+            next.set(PlayState::Overlay);
+        }
+        PlayState::Overlay if both || pad(GamepadButton::East) => next.set(PlayState::Running),
+        _ => {}
+    }
 }
 
 /// Outside play the game hears nothing: no walking, no driving, no switches. The widgets of the

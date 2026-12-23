@@ -177,7 +177,8 @@ pub fn slider(value: f32, min: f32, max: f32, step: f32) -> impl Bundle {
         SliderValue(value),
         SliderRange::new(min, max),
         SliderStep(step),
-        Node { width: px(220), height: px(18), align_items: AlignItems::Center, ..default() },
+        // As wide as its row leaves it.
+        Node { flex_grow: 1.0, min_width: px(60), height: px(18), align_items: AlignItems::Center, ..default() },
         Outline { width: px(2), offset: px(2), color: Color::NONE },
         Hovered::default(),
         TabIndex(0),
@@ -322,7 +323,27 @@ type Widget<'a> = (
     Has<InteractionDisabled>,
     Has<AutoFocus>,
     &'a InheritedVisibility,
+    &'a ComputedNode,
+    &'a UiGlobalTransform,
 );
+
+/// The widget nearest in height of those wholly to the left or the right of `from`. The columns of a
+/// panel need not have their rows level with one another, and the navigator asks for that.
+fn aside(from: Entity, east: bool, widgets: &Query<Widget, With<AutoDirectionalNavigation>>) -> Option<Entity> {
+    let at = |node: &ComputedNode, place: &UiGlobalTransform| (place.translation, node.size().x / 2.0);
+    let (.., node, place) = widgets.get(from).ok()?;
+    let (here, half) = at(node, place);
+    widgets
+        .iter()
+        .filter(|w| w.6.get() && !w.4)
+        .filter_map(|w| {
+            let (there, wide) = at(w.7, w.8);
+            let past = if east { there.x - wide >= here.x + half - 1.0 } else { there.x + wide <= here.x - half + 1.0 };
+            past.then(|| (w.0, (there.y - here.y).abs(), (there.x - here.x).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|(entity, ..)| entity)
+}
 
 /// Arrows and the d-pad move the focus; a pad's lower button presses what has it. Enter and Space
 /// are the widgets' own.
@@ -376,8 +397,14 @@ fn navigate(
                     commands.trigger(SetSliderValue { entity: slider, change: SliderValueChange::RelativeStep(by) });
                 }
             }
-            Some(_) => {
-                let _ = navigator.navigate(step);
+            Some((from, ..)) => {
+                let sideways = matches!(step, CompassOctant::West | CompassOctant::East);
+                if navigator.navigate(step).is_err()
+                    && sideways
+                    && let Some(to) = aside(from, step == CompassOctant::East, &widgets)
+                {
+                    navigator.manual_directional_navigation.focus.set(to, FocusCause::Navigated);
+                }
             }
             // A click beside everything drops the focus: a widget on screen takes it again, the one
             // the screen opened with if it has one.

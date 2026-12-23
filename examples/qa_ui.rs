@@ -1,12 +1,16 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR [menu|hud]`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
 
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
+#[path = "qa_ui_parts/settings.rs"]
+mod settings;
+#[path = "qa_ui_parts/tabs.rs"]
+mod tabs;
 
 use std::collections::VecDeque;
 
@@ -23,7 +27,10 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::{Activate, Button, Checkbox, Slider, ValueChange};
-use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions, PresentMode, PrimaryWindow, WindowEvent, WindowFocused};
+use bevy::window::{
+    CursorGrabMode, CursorMoved, CursorOptions, PresentMode, PrimaryWindow, WindowEvent, WindowFocused,
+    WindowResizeConstraints,
+};
 use my_golf_4_car::BukhankaGamePlugin;
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc, LocKey};
 use my_golf_4_car::bukhanka::inventory::{InteractKind, InteractionTarget};
@@ -32,12 +39,13 @@ use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::player_character::FpSegment;
 use my_golf_4_car::bukhanka::state::AppState;
 use my_golf_4_car::bukhanka::ui::main_menu::{MenuOrbit, SaveSlot, orbit_eye};
+use my_golf_4_car::bukhanka::ui::settings_panel::{Control, LanguageChoice};
 use my_golf_4_car::bukhanka::ui::theme::{Chosen, Tr};
 
 const SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
 /// Atmos makes its cloud noise for about 12 s after start.
 const WARMUP_S: f32 = 16.0;
-const WATCHDOG_S: f32 = 560.0;
+const WATCHDOG_S: f32 = 1100.0;
 
 type Act = Box<dyn FnMut(&mut World) + Send + Sync>;
 type Ready = Box<dyn FnMut(&mut World) -> bool + Send + Sync>;
@@ -289,25 +297,27 @@ fn expect_focus(key: LocKey) -> Step {
     })
 }
 
-fn key(code: KeyCode) -> Vec<Step> {
-    let send = move |state: ButtonState| {
-        act(move |world: &mut World| {
-            let window = window_of(world);
-            let logical_key = match code {
-                KeyCode::Enter => Key::Enter,
-                KeyCode::Space => Key::Space,
-                KeyCode::Escape => Key::Escape,
-                KeyCode::Tab => Key::Tab,
-                KeyCode::ArrowUp => Key::ArrowUp,
-                KeyCode::ArrowDown => Key::ArrowDown,
-                KeyCode::ArrowLeft => Key::ArrowLeft,
-                _ => Key::ArrowRight,
-            };
-            let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window };
-            world.resource_mut::<Sent>().keys.push(key);
-        })
+fn send_key(world: &mut World, code: KeyCode, down: bool) {
+    let window = window_of(world);
+    let logical_key = match code {
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Space => Key::Space,
+        KeyCode::Escape => Key::Escape,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::ArrowUp => Key::ArrowUp,
+        KeyCode::ArrowDown => Key::ArrowDown,
+        KeyCode::ArrowLeft => Key::ArrowLeft,
+        KeyCode::ArrowRight => Key::ArrowRight,
+        _ => Key::Dead(None),
     };
-    vec![send(ButtonState::Pressed), Step::Frames(3), send(ButtonState::Released), Step::Frames(3)]
+    let state = if down { ButtonState::Pressed } else { ButtonState::Released };
+    let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window };
+    world.resource_mut::<Sent>().keys.push(key);
+}
+
+fn key(code: KeyCode) -> Vec<Step> {
+    let send = move |down: bool| act(move |world: &mut World| send_key(world, code, down));
+    vec![send(true), Step::Frames(3), send(false), Step::Frames(3)]
 }
 
 fn pad(button: GamepadButton) -> Vec<Step> {
@@ -334,9 +344,20 @@ fn connect_a_pad() -> Vec<Step> {
     ]
 }
 
-/// Moves the pointer to the middle of the widget, presses and lets go, and says whether it was that
-/// widget which was under the pointer and which answered.
+/// Clicks the widget that says this.
 fn click(key: LocKey, answers: bool) -> Vec<Step> {
+    click_on(format!("{key:?}"), move |world| widget(world, key), 0.5, answers)
+}
+
+/// Moves the pointer onto the widget `find` gives, `along` of the way from its left edge to its
+/// right, presses and lets go, and says whether it was that widget which was under the pointer and
+/// which answered.
+fn click_on(
+    what: String,
+    find: impl Fn(&mut World) -> Option<Entity> + Send + Sync + 'static,
+    along: f32,
+    answers: bool,
+) -> Vec<Step> {
     let button = |state: ButtonState| {
         act(move |world: &mut World| {
             let window = window_of(world);
@@ -344,16 +365,22 @@ fn click(key: LocKey, answers: bool) -> Vec<Step> {
             world.resource_mut::<Sent>().pointer.push(WindowEvent::MouseButtonInput(press));
         })
     };
+    let (who, whom) = (what.clone(), what.clone());
     vec![
         act(move |world| {
-            let Some(target) = widget(world, key) else {
-                fail(world, format!("no widget says {key:?}"));
+            world.resource_mut::<Log>().aim = None;
+            let Some(target) = find(world) else {
+                fail(world, format!("there is no widget {what}"));
                 return;
             };
             world.resource_mut::<Log>().aim = Some(target);
             let window = window_of(world);
             let scale = world.get::<Window>(window).map_or(1.0, Window::scale_factor);
-            let at = world.get::<UiGlobalTransform>(target).map(|t| t.translation).unwrap_or_default() / scale;
+            let size = world.get::<ComputedNode>(target).map_or(Vec2::ZERO, ComputedNode::size);
+            let middle = world.get::<UiGlobalTransform>(target).map(|t| t.translation).unwrap_or_default();
+            // A pixel in from either end.
+            let off = ((along - 0.5) * size.x).clamp(1.0 - size.x / 2.0, size.x / 2.0 - 1.0);
+            let at = (middle + Vec2::new(off, 0.0)) / scale;
             let to = CursorMoved { window, position: at, delta: None };
             world.resource_mut::<Sent>().pointer.push(WindowEvent::CursorMoved(to));
         }),
@@ -374,7 +401,7 @@ fn click(key: LocKey, answers: bool) -> Vec<Step> {
                     }
                 }
             });
-            check(world, on_it, format!("pointer is over {key:?}"));
+            check(world, on_it, format!("pointer is over {who}"));
             world.resource_mut::<Log>().used.clear();
         }),
         button(ButtonState::Pressed),
@@ -385,7 +412,7 @@ fn click(key: LocKey, answers: bool) -> Vec<Step> {
             let log = world.resource::<Log>();
             let answered = log.aim.is_some_and(|t| log.used.contains(&t));
             let heard = log.used.len();
-            check(world, answered == answers && (answers || heard == 0), format!("click on {key:?}: answered {answered}"));
+            check(world, answered == answers && (answers || heard == 0), format!("click on {whom}: answered {answered}"));
         }),
     ]
 }
@@ -395,6 +422,10 @@ fn resize(width: u32, height: u32) -> Step {
         let window = window_of(world);
         if let Some(mut w) = world.get_mut::<Window>(window) {
             w.resolution.set(width as f32, height as f32);
+            // A window of one size only is left as it is by a desktop that tiles.
+            let (width, height) = (width as f32, height as f32);
+            w.resize_constraints =
+                WindowResizeConstraints { min_width: width, min_height: height, max_width: width, max_height: height };
         }
     })
 }
@@ -407,7 +438,12 @@ fn shot(name: String) -> Vec<Step> {
     vec![
         act(move |world| {
             let window = window_of(world);
-            let size = world.get::<Window>(window).map(|w| (w.physical_width(), w.physical_height()));
+            let w = world.get::<Window>(window);
+            let size = w.map(|w| (w.physical_width(), w.physical_height()));
+            let asked = w.map(|w| (w.resize_constraints.max_width as u32, w.resize_constraints.max_height as u32));
+            if asked.is_some_and(|(width, _)| width < 10_000) && size != asked {
+                println!("QA WINDOW is {size:?}, not {asked:?}: what follows is not to be trusted");
+            }
             let path = format!("{}/{name}.png", world.resource::<Out>().0);
             world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
             println!("QA shot {name} at {size:?}");
@@ -446,24 +482,22 @@ fn menu_is_quiet() -> Step {
         check(world, roots == 0, format!("no HUD behind the menu ({roots} roots)"));
         let target = world.resource::<InteractionTarget>().kind;
         check(world, target == InteractKind::None, "nothing is targeted");
-        let panel = world
-            .query::<(&Name, &Visibility)>()
-            .iter(world)
-            .any(|(name, seen)| name.as_str() == "Menu_NavOverlay" && *seen != Visibility::Hidden);
-        check(world, !panel, "the in-game panel is shut");
+        let panel = overlay_is_up(world);
+        check(world, !panel, "the overlay is shut");
         let orders = world.resource::<OrdersState>();
         let (none, wait) = (orders.active.is_none(), orders.next_job_in);
         println!("QA orders in the menu: none active {none}, next job in {wait:.2} s");
     })
 }
 
+fn overlay_is_up(world: &mut World) -> bool {
+    world.query::<&Name>().iter(world).any(|name| name.as_str() == "Overlay")
+}
+
 fn expect_panel(open: bool) -> Step {
     act(move |world| {
-        let seen = world
-            .query::<(&Name, &Visibility)>()
-            .iter(world)
-            .any(|(name, seen)| name.as_str() == "Menu_NavOverlay" && *seen != Visibility::Hidden);
-        check(world, seen == open, format!("the in-game panel is open: {seen}"));
+        let seen = overlay_is_up(world);
+        check(world, seen == open, format!("the overlay is open: {seen}"));
     })
 }
 
@@ -522,14 +556,26 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space};
     let slot = format!("{out}/slot.ron");
     let mut s = vec![Step::Seconds(1.5)];
-    if part == "hud" {
+    if matches!(part, "hud" | "tabs" | "settings") {
         s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
         s.push(Step::Seconds(WARMUP_S));
         s.extend(click(LocKey::MenuNewGame, true));
         s.extend([until_state(AppState::InGame), Step::Seconds(3.0), game_is_on()]);
-        s.extend(hud::script());
+        s.extend(match part {
+            "hud" => hud::script(),
+            "settings" => settings::script(),
+            _ => tabs::script(true),
+        });
         s.extend(back_to_the_menu());
         s.push(menu_is_quiet());
+        if part == "settings" {
+            s.extend(settings::in_the_menu());
+            // And out by the overlay's own Quit.
+            s.extend(click(LocKey::MenuNewGame, true));
+            s.extend([until_state(AppState::InGame), Step::Seconds(2.0)]);
+            s.extend(key(KeyCode::Escape));
+            s.push(Step::Frames(6));
+        }
         s.extend(quit());
         return s;
     }
@@ -589,13 +635,13 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.extend(pictures("settings"));
     s.extend(key(ArrowUp));
     s.push(act(|world| {
-        let got = focused(world);
-        let on_a_language = matches!(got, Some(LocKey::LanguageUkrainian | LocKey::LanguageEnglish));
-        check(world, on_a_language, format!("up from Back reaches the languages ({got:?})"));
+        let at = world.resource::<InputFocus>().get();
+        let in_the_panel = at.is_some_and(|e| {
+            world.get::<Control>(e).is_some() || world.get::<LanguageChoice>(e).is_some()
+        });
+        check(world, in_the_panel, "up from Back reaches the panel");
     }));
-    s.extend(key(ArrowRight));
-    s.push(expect_focus(LocKey::LanguageEnglish));
-    // Nothing is to the right of the last one.
+    s.push(settings::focus_language(Lang::Uk));
     s.extend(key(ArrowRight));
     s.push(expect_focus(LocKey::LanguageEnglish));
     s.extend(key(Enter));
@@ -630,7 +676,7 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.extend(click(LocKey::MenuNewGame, true));
     s.extend([until_state(AppState::InGame), Step::Seconds(3.0), game_is_on()]);
     s.extend(shot("game_after_new".to_owned()));
-    // Tab still opens the in-game panel, which the main menu must not.
+    // Tab opens the overlay, which the main menu must not.
     s.extend(key(KeyCode::Tab));
     s.extend([Step::Frames(4), expect_panel(true)]);
     s.extend(key(KeyCode::Tab));
@@ -669,8 +715,13 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
     if part.is_empty() {
         s.extend(hud::script());
+        s.extend(tabs::script(false));
+        s.extend(settings::script());
     }
     s.extend(back_to_the_menu());
+    if part.is_empty() {
+        s.extend(settings::in_the_menu());
+    }
 
     let slot = format!("{out}/slot.ron");
     s.push(act(move |_| {

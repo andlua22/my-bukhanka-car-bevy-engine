@@ -17,6 +17,7 @@ use bevy_tnua_avian3d::prelude::*;
 
 use super::bolts::LooseFastener;
 use super::i18n::{Arg, LocKey, Msg};
+use super::settings::{FOV_RANGE, GameSettings};
 use super::state::InWorld;
 use super::assets::{
     BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, VehicleModule, WiringConnector,
@@ -86,6 +87,7 @@ impl Plugin for FirstPersonPlayerPlugin {
             TnuaAvian3dPlugin::new(FixedUpdate),
         ))
         .init_resource::<LookCaptureState>()
+        .init_resource::<GameSettings>()
         .add_systems(Startup, spawn_first_person_player)
         // Ahead of everything that reads clicks: the one that takes the pointer back is spent on it.
         .add_systems(PreUpdate, manage_cursor_capture.after(bevy::input::InputSystems))
@@ -279,6 +281,7 @@ pub(crate) fn update_mouse_look_and_cab_cam(
     mut was_driving: Local<bool>,
     mut prev_veh_yaw: Local<f32>,
     mut logged_ready: Local<bool>,
+    settings: Res<GameSettings>,
 ) {
     let Ok((pe, mut player, mut body_tf, mut phys_pos, mut vel, mut grav_opt)) = player_q.single_mut() else {
         return;
@@ -352,9 +355,10 @@ pub(crate) fn update_mouse_look_and_cab_cam(
         }
         if look_delta != Vec2::ZERO {
             let load = if sim.driving_mode { 1.0 } else { look_factor(hands.held_kg, hands.dragging.is_some()) };
-            let sens = load * if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
+            let sens = load * settings.mouse_sensitivity * if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
+            let up = if settings.invert_y { -look_delta.y } else { look_delta.y };
             player.yaw -= look_delta.x * sens;
-            player.pitch = (player.pitch - look_delta.y * sens).clamp(-1.42, 1.42);
+            player.pitch = (player.pitch - up * sens).clamp(-1.42, 1.42);
         }
         // Smooth keyboard look fallback when on foot.
         if !sim.driving_mode {
@@ -375,16 +379,18 @@ pub(crate) fn update_mouse_look_and_cab_cam(
     }
 
     // Smooth Right-Click FOV zoom for inspecting tiny bolts & oil dipstick!
-    let base_fov = capture.base_fov_deg.clamp(55.0, 95.0);
+    let base_fov = capture.base_fov_deg.clamp(FOV_RANGE.0, FOV_RANGE.1);
     let want_fov = if capture.captured && mouse.pressed(MouseButton::Right) {
         38.0_f32.to_radians()
     } else if sim.driving_mode {
-        (base_fov + 4.0).min(98.0).to_radians()
+        (base_fov + 4.0).min(104.0).to_radians()
     } else {
         base_fov.to_radians()
     };
     if let Projection::Perspective(ref mut p) = *proj {
-        p.fov = p.fov.lerp(want_fov, (dt * 12.0).min(1.0));
+        // Under a menu the clock may be stopped, and the slider is to be seen working.
+        let ease = if capture.menu_open { 1.0 } else { (dt * 12.0).min(1.0) };
+        p.fov = p.fov.lerp(want_fov, ease);
     }
 
     // Apply yaw & pitch directly on PlayerCamera — NEVER mutate RigidBody body_tf.rotation!

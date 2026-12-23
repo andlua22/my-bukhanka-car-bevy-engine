@@ -1,41 +1,320 @@
-//! What the player can change, as rows under a given parent: the main menu and the overlay show the
-//! same ones.
+//! What the player can change, in three columns: the main menu and the overlay show the same ones.
 
+use avian3d::prelude::{AngularVelocity, LinearVelocity, Position, Rotation};
+use bevy::picking::Pickable;
 use bevy::prelude::*;
-use bevy::ui_widgets::Activate;
+use bevy::ui::Checked;
+use bevy::ui_widgets::{Activate, SliderPrecision, ValueChange};
 
-use super::theme::{Chosen, Fonts, GAP, MUTED, button, text};
-use crate::bukhanka::i18n::{Lang, Loc, LocKey};
+use super::tabs::card;
+use super::theme::{Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
+use crate::bukhanka::assets::BukhankaRoot;
+use crate::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset, apply_weather_preset, set_hour};
+use crate::bukhanka::engine_sim::EngineSimState;
+use crate::bukhanka::environment::GarageLightsState;
+use crate::bukhanka::i18n::{Lang, Loc, LocKey, Msg};
+use crate::bukhanka::settings::{FOV_RANGE, GameSettings, SENSITIVITY_RANGE};
 
 /// The button that turns every text to its language.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct LanguageChoice(pub Lang);
 
+/// What one widget of the panel changes.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub enum Control {
+    Ssao,
+    Taa,
+    Fog,
+    Shadows,
+    Fov,
+    Master,
+    Engine,
+    Effects,
+    Ambient,
+    Interface,
+    Sensitivity,
+    InvertY,
+    /// Sets the clock to this hour.
+    Hour(f32),
+    Weather(WeatherPreset),
+    Lamps,
+    ResetVan,
+    Save,
+    Load,
+    Quit,
+}
+
+/// The reading beside a slider.
+#[derive(Component)]
+struct Reading(Control);
+
+/// Where the panel is to be built.
+#[derive(Component)]
+pub struct SettingsPanel;
+
+const HOURS: [(f32, &str); 5] = [(6.5, "06:30"), (10.5, "10:30"), (13.0, "13:00"), (17.75, "17:45"), (22.5, "22:30")];
+const WEATHERS: [WeatherPreset; 5] = [
+    WeatherPreset::Clear,
+    WeatherPreset::Overcast,
+    WeatherPreset::FoggyMorning,
+    WeatherPreset::Rain,
+    WeatherPreset::Snowfall,
+];
+
+/// Spawn this under the page or the menu; it fills itself.
+pub fn panel() -> impl Bundle {
+    (
+        SettingsPanel,
+        Node { width: percent(100), column_gap: px(GAP), align_items: AlignItems::Stretch, ..default() },
+        Pickable::IGNORE,
+    )
+}
+
 pub struct SettingsPanelPlugin;
 
 impl Plugin for SettingsPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, mark_language);
+        app.add_systems(Update, (mark_language, fill, show_state).chain());
     }
 }
 
-pub fn spawn(parent: &mut ChildSpawnerCommands, fonts: &Fonts, lang: Lang) {
-    parent.spawn(text(fonts, LocKey::SettingsLanguage, 13.0, MUTED));
-    parent.spawn((Node { column_gap: px(GAP), ..default() }, Pickable::IGNORE)).with_children(|row| {
-        for choice in Lang::ALL {
-            // Each language is offered under its own name.
-            let name = match choice {
-                Lang::Uk => LocKey::LanguageUkrainian,
-                Lang::En => LocKey::LanguageEnglish,
-            };
-            row.spawn((button(fonts, name), LanguageChoice(choice), Chosen(choice == lang)))
-                .observe(move |_: On<Activate>, mut loc: ResMut<Loc>| {
-                    if loc.lang != choice {
-                        loc.lang = choice;
+/// On or off, for what has a checkbox.
+fn flag(control: Control, settings: &GameSettings, lamps: &GarageLightsState) -> Option<bool> {
+    Some(match control {
+        Control::Ssao => settings.ssao,
+        Control::Taa => settings.taa,
+        Control::Fog => settings.fog,
+        Control::Shadows => settings.shadows,
+        Control::InvertY => settings.invert_y,
+        Control::Lamps => lamps.on,
+        _ => return None,
+    })
+}
+
+/// The number behind a slider, with its range and step.
+fn number(control: Control, settings: &GameSettings) -> Option<(f32, f32, f32, f32)> {
+    let share = |v: f32| (v, 0.0, 1.0, 0.05);
+    Some(match control {
+        Control::Fov => (settings.fov_deg, FOV_RANGE.0, FOV_RANGE.1, 1.0),
+        Control::Sensitivity => (settings.mouse_sensitivity, SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1, 0.1),
+        Control::Master => share(settings.volume.master),
+        Control::Engine => share(settings.volume.engine),
+        Control::Effects => share(settings.volume.effects),
+        Control::Ambient => share(settings.volume.ambient),
+        Control::Interface => share(settings.volume.interface),
+        _ => return None,
+    })
+}
+
+fn set_number(control: Control, value: f32, settings: &mut GameSettings) {
+    // Whole degrees and whole percents: what the reading says is what there is.
+    let value = if control == Control::Fov { value.round() } else { (value * 100.0).round() / 100.0 };
+    let at = match control {
+        Control::Fov => &mut settings.fov_deg,
+        Control::Sensitivity => &mut settings.mouse_sensitivity,
+        Control::Master => &mut settings.volume.master,
+        Control::Engine => &mut settings.volume.engine,
+        Control::Effects => &mut settings.volume.effects,
+        Control::Ambient => &mut settings.volume.ambient,
+        Control::Interface => &mut settings.volume.interface,
+        _ => return,
+    };
+    *at = value;
+}
+
+fn reading(control: Control, value: f32) -> Msg {
+    match control {
+        Control::Fov => LocKey::SettingsDegrees.with(format!("{value:.0}")),
+        _ => LocKey::HudPercent.with(format!("{:.0}", value * 100.0)),
+    }
+}
+
+fn check(parent: &mut ChildSpawnerCommands, fonts: &Fonts, label: LocKey, control: Control, on: bool) {
+    let mut made = parent.spawn((checkbox(fonts, label), control));
+    if on {
+        made.insert(Checked);
+    }
+    made.observe(
+        move |change: On<ValueChange<bool>>, mut settings: ResMut<GameSettings>, mut lamps: ResMut<GarageLightsState>| {
+            let on = change.value;
+            match control {
+                Control::Ssao => settings.ssao = on,
+                Control::Taa => settings.taa = on,
+                Control::Fog => settings.fog = on,
+                Control::Shadows => settings.shadows = on,
+                Control::InvertY => settings.invert_y = on,
+                Control::Lamps => lamps.on = on,
+                _ => {}
+            }
+        },
+    );
+}
+
+fn slide(parent: &mut ChildSpawnerCommands, fonts: &Fonts, label: LocKey, control: Control, settings: &GameSettings) {
+    let Some((value, min, max, step)) = number(control, settings) else { return };
+    let row = Node { column_gap: px(GAP), align_items: AlignItems::Center, min_height: px(24), ..default() };
+    parent.spawn((row, Pickable::IGNORE)).with_children(|row| {
+        row.spawn((text(fonts, label, 12.0, MUTED), Node { width: px(112), flex_shrink: 0.0, ..default() }));
+        row.spawn((slider(value, min, max, step), SliderPrecision(2), control)).observe(
+            move |change: On<ValueChange<f32>>, mut settings: ResMut<GameSettings>| {
+                set_number(control, change.value, &mut settings);
+            },
+        );
+        row.spawn((
+            Node { width: px(44), flex_shrink: 0.0, justify_content: JustifyContent::FlexEnd, ..default() },
+            Pickable::IGNORE,
+            children![(bold(fonts, reading(control, value), 12.0, TEXT), Reading(control))],
+        ));
+    });
+}
+
+/// A row of buttons that folds where it runs out of width.
+fn folding() -> impl Bundle {
+    (Node { flex_wrap: FlexWrap::Wrap, column_gap: px(6), row_gap: px(6), ..default() }, Pickable::IGNORE)
+}
+
+fn column() -> impl Bundle {
+    (
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_width: px(0),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(GAP),
+            ..default()
+        },
+        Pickable::IGNORE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill(
+    mut commands: Commands,
+    panels: Query<Entity, Added<SettingsPanel>>,
+    fonts: Res<Fonts>,
+    loc: Res<Loc>,
+    settings: Res<GameSettings>,
+    lamps: Res<GarageLightsState>,
+    atmos: Res<AtmosControlState>,
+) {
+    for panel in &panels {
+        let on = |control| flag(control, &settings, &lamps).unwrap_or(false);
+        commands.entity(panel).with_children(|panel| {
+            panel.spawn(column()).with_children(|col| {
+                card(col, &fonts, LocKey::SettingsGraphics, Node::default()).with_children(|card| {
+                    card.spawn(folding()).with_children(|row| {
+                        for (label, control) in [
+                            (LocKey::SettingsSsao, Control::Ssao),
+                            (LocKey::SettingsTaa, Control::Taa),
+                            (LocKey::SettingsFog, Control::Fog),
+                            (LocKey::SettingsShadows, Control::Shadows),
+                        ] {
+                            check(row, &fonts, label, control, on(control));
+                        }
+                    });
+                    slide(card, &fonts, LocKey::SettingsFov, Control::Fov, &settings);
+                });
+                card(col, &fonts, LocKey::SettingsMouse, Node::default()).with_children(|card| {
+                    slide(card, &fonts, LocKey::SettingsSensitivity, Control::Sensitivity, &settings);
+                    check(card, &fonts, LocKey::SettingsInvertY, Control::InvertY, on(Control::InvertY));
+                });
+                card(col, &fonts, LocKey::SettingsLanguage, Node::default()).with_children(|card| {
+                    card.spawn(folding()).with_children(|row| languages(row, &fonts, loc.lang));
+                });
+            });
+            panel.spawn(column()).with_children(|col| {
+                card(col, &fonts, LocKey::SettingsSound, Node::default()).with_children(|card| {
+                    for (label, control) in [
+                        (LocKey::SettingsMaster, Control::Master),
+                        (LocKey::SettingsEngine, Control::Engine),
+                        (LocKey::SettingsEffects, Control::Effects),
+                        (LocKey::SettingsAmbient, Control::Ambient),
+                        (LocKey::SettingsInterface, Control::Interface),
+                    ] {
+                        slide(card, &fonts, label, control, &settings);
                     }
                 });
-        }
-    });
+                card(col, &fonts, LocKey::SettingsTime, Node::default()).with_children(|card| {
+                    card.spawn(folding()).with_children(|row| {
+                        for (hour, label) in HOURS {
+                            row.spawn((button(&fonts, LocKey::Plain.with(label)), Control::Hour(hour))).observe(
+                                move |_: On<Activate>, mut atmos: ResMut<AtmosControlState>| set_hour(&mut atmos, hour),
+                            );
+                        }
+                    });
+                });
+                card(col, &fonts, LocKey::SettingsWeather, Node::default()).with_children(|card| {
+                    card.spawn(folding()).with_children(|row| {
+                        for preset in WEATHERS {
+                            let chosen = Chosen(atmos.preset == preset);
+                            row.spawn((button(&fonts, preset.key()), Control::Weather(preset), chosen)).observe(
+                                move |_: On<Activate>, mut atmos: ResMut<AtmosControlState>| {
+                                    apply_weather_preset(&mut atmos, preset);
+                                },
+                            );
+                        }
+                    });
+                });
+            });
+            panel.spawn(column()).with_children(|col| {
+                card(col, &fonts, LocKey::SettingsYard, Node::default()).with_children(|card| {
+                    check(card, &fonts, LocKey::SettingsLamps, Control::Lamps, on(Control::Lamps));
+                    card.spawn((button(&fonts, LocKey::SettingsResetVan), Control::ResetVan)).observe(reset_van);
+                });
+                card(col, &fonts, LocKey::SettingsGame, Node::default()).with_children(|card| {
+                    card.spawn(folding()).with_children(|row| {
+                        // Phase 9 saves and loads.
+                        row.spawn((disabled_button(&fonts, LocKey::SettingsSave), Control::Save));
+                        row.spawn((disabled_button(&fonts, LocKey::SettingsLoad), Control::Load));
+                    });
+                    card.spawn(text(&fonts, LocKey::SettingsNoSaving, 11.0, MUTED));
+                    card.spawn((button(&fonts, LocKey::MenuQuit), Control::Quit)).observe(
+                        |_: On<Activate>, mut exit: MessageWriter<AppExit>| {
+                            exit.write(AppExit::Success);
+                        },
+                    );
+                    card.spawn(text(&fonts, LocKey::SettingsEditorKey, 11.0, MUTED));
+                });
+            });
+        });
+    }
+}
+
+fn languages(row: &mut ChildSpawnerCommands, fonts: &Fonts, lang: Lang) {
+    for choice in Lang::ALL {
+        // Each language is offered under its own name.
+        let name = match choice {
+            Lang::Uk => LocKey::LanguageUkrainian,
+            Lang::En => LocKey::LanguageEnglish,
+        };
+        row.spawn((button(fonts, name), LanguageChoice(choice), Chosen(choice == lang))).observe(
+            move |_: On<Activate>, mut loc: ResMut<Loc>| {
+                if loc.lang != choice {
+                    loc.lang = choice;
+                }
+            },
+        );
+    }
+}
+
+/// Puts the van back where a new game has it, on its wheels, at rest and braked.
+fn reset_van(
+    _: On<Activate>,
+    mut sim: ResMut<EngineSimState>,
+    mut van: Query<
+        (&mut Transform, &mut Position, &mut Rotation, &mut LinearVelocity, &mut AngularVelocity),
+        With<BukhankaRoot>,
+    >,
+) {
+    let home = Vec3::new(0.0, 0.04, 0.0);
+    (sim.veh_pos, sim.veh_yaw, sim.veh_speed, sim.veh_pitch, sim.veh_roll) = (home, 0.0, 0.0, 0.0, 0.0);
+    (sim.handbrake, sim.gear, sim.lever_gap) = (true, 0, (-1, 1));
+    // The transform too: physics is stopped under the overlay, and the van is to be seen to move.
+    if let Ok((mut at, mut position, mut rotation, mut linear, mut angular)) = van.single_mut() {
+        (at.translation, at.rotation) = (home, Quat::IDENTITY);
+        (position.0, rotation.0) = (home, Quat::IDENTITY);
+        (linear.0, angular.0) = (Vec3::ZERO, Vec3::ZERO);
+    }
 }
 
 fn mark_language(loc: Res<Loc>, mut choices: Query<(&LanguageChoice, &mut Chosen)>) {
@@ -44,5 +323,33 @@ fn mark_language(loc: Res<Loc>, mut choices: Query<(&LanguageChoice, &mut Chosen
     }
     for (choice, mut chosen) in &mut choices {
         chosen.set_if_neq(Chosen(choice.0 == loc.lang));
+    }
+}
+
+/// The boxes, the readings and the weather in force follow what they stand for, whoever changed it.
+fn show_state(
+    mut commands: Commands,
+    settings: Res<GameSettings>,
+    lamps: Res<GarageLightsState>,
+    atmos: Res<AtmosControlState>,
+    mut widgets: Query<(Entity, &Control, Has<Checked>, Option<&mut Chosen>)>,
+    mut readings: Query<(&Reading, &mut Tr)>,
+) {
+    for (widget, &control, checked, chosen) in &mut widgets {
+        if let Some(on) = flag(control, &settings, &lamps) {
+            if on && !checked {
+                commands.entity(widget).insert(Checked);
+            } else if !on && checked {
+                commands.entity(widget).remove::<Checked>();
+            }
+        }
+        if let (Control::Weather(preset), Some(mut chosen)) = (control, chosen) {
+            chosen.set_if_neq(Chosen(atmos.preset == preset));
+        }
+    }
+    for (&Reading(control), mut tr) in &mut readings {
+        if let Some((value, ..)) = number(control, &settings) {
+            tr.set_if_neq(Tr(reading(control, value)));
+        }
     }
 }

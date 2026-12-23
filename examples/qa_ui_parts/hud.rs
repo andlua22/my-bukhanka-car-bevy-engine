@@ -20,14 +20,14 @@ use super::{Sent, Step, act, check, key, pictures, resize, shot, speak};
 
 /// What the probe wants to look at.
 #[derive(Resource, Default)]
-struct Aimed(Option<Vec3>);
+pub struct Aimed(Option<Vec3>);
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Aimed>();
 }
 
 #[derive(Clone, Copy)]
-enum Thing {
+pub enum Thing {
     Part(&'static str),
     /// The first item whose label has this in it.
     Item(&'static str),
@@ -131,7 +131,7 @@ fn middle(world: &World, at: Entity) -> Vec3 {
     if low.is_finite() { (low + high) / 2.0 } else { world.get::<GlobalTransform>(at).map_or(Vec3::ZERO, GlobalTransform::translation) }
 }
 
-fn find(world: &mut World, thing: Thing) -> Option<Entity> {
+pub fn find(world: &mut World, thing: Thing) -> Option<Entity> {
     match thing {
         Thing::Part(name) => world.resource::<BukhankaRegistry>().parts_by_name.get(name).copied(),
         Thing::Item(label) => {
@@ -140,7 +140,7 @@ fn find(world: &mut World, thing: Thing) -> Option<Entity> {
     }
 }
 
-fn teleport(world: &mut World, spot: Vec2) {
+pub fn teleport(world: &mut World, spot: Vec2) {
     let at = Vec3::new(spot.x, 0.97, spot.y);
     let mut player = world.query_filtered::<(&mut Transform, &mut Position, &mut LinearVelocity), With<FirstPersonPlayer>>();
     if let Ok((mut place, mut body, mut speed)) = player.single_mut(world) {
@@ -149,7 +149,7 @@ fn teleport(world: &mut World, spot: Vec2) {
 }
 
 /// Turns the head to what was aimed at.
-fn turn() -> Step {
+pub fn turn() -> Step {
     act(|world| {
         let Some(at) = world.resource::<Aimed>().0 else { return };
         let Ok(eye) = world.query_filtered::<&GlobalTransform, With<PlayerCamera>>().single(world).map(|t| t.translation())
@@ -166,7 +166,7 @@ fn turn() -> Step {
 
 /// Stands `back` metres from the thing, to the side `from` points to, and looks at its middle, or
 /// `off` from there.
-fn aim(thing: Thing, from: Vec2, back: f32, off: Vec3) -> Vec<Step> {
+pub fn aim(thing: Thing, from: Vec2, back: f32, off: Vec3) -> Vec<Step> {
     vec![
         act(move |world| {
             let Some(found) = find(world, thing) else {

@@ -28,6 +28,7 @@ pub mod particles;
 pub mod part_spec;
 pub mod player;
 pub mod player_character;
+pub mod settings;
 pub mod shelf_items;
 pub mod storage;
 pub mod socket_behaviour;
@@ -83,7 +84,7 @@ impl Plugin for BukhankaGamePlugin {
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,
-                (ui::GameUiPlugin, state::AppStatePlugin),
+                (ui::GameUiPlugin, state::AppStatePlugin, settings::SettingsPlugin),
             ));
     }
 }

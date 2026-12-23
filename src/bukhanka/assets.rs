@@ -1184,7 +1184,7 @@ fn parse_wheel_corner(n: &str) -> Option<WheelCorner> {
     }
 }
 
-fn parse_wrench_mm(socket_name: &str) -> u8 {
+pub(crate) fn parse_wrench_mm(socket_name: &str) -> u8 {
     if socket_name.contains("M6") {
         10
     } else if socket_name.contains("M8") {

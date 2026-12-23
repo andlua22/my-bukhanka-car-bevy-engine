@@ -73,7 +73,7 @@ const THROWOUT: &str = "Part_Drive_ThrowoutBearing";
 
 /// The order the gearbox comes apart in, outermost first; it goes together the other way. The
 /// parts are flat siblings in the model, so one taken out of turn would leave others hanging.
-const STRIP_ORDER: [&[&str]; 9] = [
+pub(crate) const STRIP_ORDER: [&[&str]; 9] = [
     &[TOP_COVER],
     &[RETAINER],
     &["Part_Drive_InputShaft"],
@@ -131,7 +131,7 @@ pub fn rides_on_block(part: &str) -> bool {
 }
 
 /// Engine parts for a message: the four of a kind are counted, and a long list is cut short.
-fn engine_list(parts: &[&str]) -> Arg {
+pub(crate) fn engine_list(parts: &[&str]) -> Arg {
     const SHOWN: usize = 6;
     // Each kind with the first part of it and how many there are.
     let mut kinds: Vec<(&str, &str, usize)> = Vec::new();

@@ -711,6 +711,40 @@ pub fn drain_flow_lps(level: f32) -> f32 {
     0.14 * level.clamp(0.0, 1.0).sqrt()
 }
 
+/// A fastener slacker than this lets its joint leak.
+pub const LEAKS_BELOW: f32 = 0.65;
+
+/// What a slack fastener holds shut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Joint {
+    Drain,
+    Oil,
+    Coolant,
+    Pump,
+    TankLeft,
+    TankRight,
+}
+
+/// The joint this fastener holds, if fluid stands behind it.
+pub fn joint_of(bolt: &BoltSocket) -> Option<Joint> {
+    let named = |part: &str| bolt.name.contains(part);
+    Some(if named("DrainPlug") {
+        Joint::Drain
+    } else if named("OilPan") || named("OilFilter") {
+        Joint::Oil
+    } else if bolt.is_hose_clamp || named("_Rad_") {
+        Joint::Coolant
+    } else if named("FuelPump") {
+        Joint::Pump
+    } else if named("TankStrap_L") {
+        Joint::TankLeft
+    } else if named("TankStrap_R") {
+        Joint::TankRight
+    } else {
+        return None;
+    })
+}
+
 /// Litres per second lost as `[oil, coolant, left tank, right tank]` through slack fasteners, the
 /// drain hole and the openings of parts that are off the van. `oil_level` is the share of a full
 /// sump; what the fuel pump spills comes from the `drawn` tank; `off` is true for a part that was
@@ -724,21 +758,17 @@ fn leak_rates<'a>(
     let (mut oil, mut coolant, mut pump, mut left, mut right) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut drain = off("Part_UMZ417_DrainPlug");
     for b in bolts {
-        if b.tightness >= 0.65 {
+        if b.tightness >= LEAKS_BELOW {
             continue;
         }
-        if b.name.contains("DrainPlug") {
-            drain = true;
-        } else if b.name.contains("OilPan") || b.name.contains("OilFilter") {
-            oil += 1;
-        } else if b.is_hose_clamp || b.name.contains("_Rad_") {
-            coolant += 1;
-        } else if b.name.contains("FuelPump") {
-            pump += 1;
-        } else if b.name.contains("TankStrap_L") {
-            left += 1;
-        } else if b.name.contains("TankStrap_R") {
-            right += 1;
+        match joint_of(b) {
+            Some(Joint::Drain) => drain = true,
+            Some(Joint::Oil) => oil += 1,
+            Some(Joint::Coolant) => coolant += 1,
+            Some(Joint::Pump) => pump += 1,
+            Some(Joint::TankLeft) => left += 1,
+            Some(Joint::TankRight) => right += 1,
+            None => {}
         }
     }
     let open_hoses = ["Part_UMZ417_RadiatorHose_Upper", "Part_UMZ417_RadiatorHose_Lower"]

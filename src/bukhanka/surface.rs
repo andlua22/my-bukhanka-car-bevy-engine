@@ -185,7 +185,7 @@ const ICE_PATCHES: &[(f32, f32, f32)] = &[
 ];
 
 /// Road centre line, identical to `environment::terrain_height_at`.
-fn road_center_x(z: f32) -> f32 {
+pub fn road_center_x(z: f32) -> f32 {
     ((z - 12.0).max(0.0) * 0.055).sin() * 6.5
 }
 
