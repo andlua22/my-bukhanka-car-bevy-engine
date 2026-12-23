@@ -352,9 +352,12 @@ fn step_dynamic_suspension_and_tires(
     for (i, spec) in WHEEL_SPECS.iter().enumerate() {
         let wp = veh_pos + veh_rot * spec.mount_local;
         let surf = surface::sample(wp.x, wp.z, surf_state, mud);
-        let grip = tires.tires[i].grip_multiplier * tires.tires[i].compound.mu_mul(surf);
-        wheel_mu[i] = (surf.mu() * grip).clamp(0.05, 1.15);
-        wheel_roll[i] = surf.rolling_resistance();
+        let wetness = surf_state.wetness;
+        let compound = tires.tires[i].compound;
+        let grip = tires.tires[i].grip_multiplier
+            * compound.mu_mul(surf).lerp(compound.mu_mul(surf.soaked()), wetness);
+        wheel_mu[i] = (surf.mu_at(wetness) * grip).clamp(0.05, 1.15);
+        wheel_roll[i] = surf.rolling_resistance_at(wetness);
         wheel_fz[i] = if grounded[i] { normals[i].max(300.0) } else { 0.0 };
     }
     sim.surface = surface::sample(veh_pos.x, veh_pos.z, surf_state, mud);

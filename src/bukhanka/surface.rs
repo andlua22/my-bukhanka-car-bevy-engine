@@ -59,6 +59,36 @@ impl Surface {
         }
     }
 
+    /// What this surface behaves like once it is soaked. Snow, ice and mud are what they are.
+    pub fn soaked(self) -> Self {
+        match self {
+            Self::Asphalt => Self::WetAsphalt,
+            Self::Dirt => Self::Mud,
+            other => other,
+        }
+    }
+
+    /// Grip at `wetness` 0..1, falling steadily from dry to soaked.
+    pub fn mu_at(self, wetness: f32) -> f32 {
+        let soaked = match self {
+            // Wet grass has no kind of its own.
+            Self::Grass => 0.45,
+            other => other.soaked().mu(),
+        };
+        let dry = if self == Self::WetAsphalt { Self::Asphalt.mu() } else { self.mu() };
+        dry.lerp(soaked, wetness.clamp(0.0, 1.0))
+    }
+
+    /// Rolling resistance at `wetness` 0..1.
+    pub fn rolling_resistance_at(self, wetness: f32) -> f32 {
+        let soaked = match self {
+            Self::Grass => 1.9,
+            other => other.soaked().rolling_resistance(),
+        };
+        let dry = if self == Self::WetAsphalt { Self::Asphalt.rolling_resistance() } else { self.rolling_resistance() };
+        dry.lerp(soaked, wetness.clamp(0.0, 1.0))
+    }
+
     pub fn label_uk(self) -> &'static str {
         match self {
             Self::Asphalt => "асфальт",
@@ -179,33 +209,16 @@ pub fn sample(x: f32, z: f32, state: &SurfaceState, mud: &MudPatchZones) -> Surf
 
     let on_road = (x - road_center_x(z)).abs() < 2.4;
 
-    if state.snow_depth > 0.035 {
-        return if state.snow_depth > 0.10 {
-            Surface::DeepSnow
-        } else {
-            Surface::PackedSnow
-        };
-    }
-
-    if in_mud {
+    // Ten centimetres buries the mud; anything thinner it churns through.
+    if state.snow_depth >= 0.10 {
+        Surface::DeepSnow
+    } else if in_mud {
         Surface::Mud
+    } else if state.snow_depth > 0.035 {
+        Surface::PackedSnow
     } else if on_road {
-        if state.wetness > 0.5 {
-            Surface::WetAsphalt.max_dirt()
-        } else {
-            Surface::Dirt
-        }
+        Surface::Dirt
     } else {
         Surface::Grass
-    }
-}
-
-impl Surface {
-    /// The dirt track never behaves like wet asphalt; it just gets greasier.
-    fn max_dirt(self) -> Self {
-        match self {
-            Self::WetAsphalt => Self::Mud,
-            other => other,
-        }
     }
 }

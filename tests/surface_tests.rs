@@ -229,3 +229,34 @@ fn snow_builds_while_it_falls_melts_above_freezing_and_stays_below_it() {
     assert!(wet < dry && dry < 0.2, "rain washes snow away faster: {wet} vs {dry}");
     assert_eq!(run(0.2, 0.0, 0.0, 12.0, 600), 0.0);
 }
+
+#[test]
+fn mud_shows_through_snow_thinner_than_ten_centimetres() {
+    let mud = MudPatchZones { zones: vec![(Vec2::new(30.0, 40.0), 3.0)] };
+    let mut state = SurfaceState::default();
+    for (depth, expected) in [(0.0, Surface::Mud), (0.06, Surface::Mud), (0.099, Surface::Mud), (0.12, Surface::DeepSnow)] {
+        state.snow_depth = depth;
+        assert_eq!(sample(30.0, 40.0, &state, &mud), expected, "{depth} m of snow");
+    }
+}
+
+#[test]
+fn grip_falls_smoothly_as_the_ground_gets_wet() {
+    for surface in [Surface::Asphalt, Surface::Dirt, Surface::Grass] {
+        assert_eq!(surface.mu_at(0.0), surface.mu());
+        assert!(surface.mu_at(1.0) < surface.mu() * 0.8, "{surface:?} must lose grip when soaked");
+        assert!(surface.rolling_resistance_at(1.0) > surface.rolling_resistance());
+        for step in 0..50 {
+            let (a, b) = (step as f32 / 50.0, (step + 1) as f32 / 50.0);
+            let drop = surface.mu_at(a) - surface.mu_at(b);
+            assert!((0.0..0.01).contains(&drop), "{surface:?} jumps by {drop} at wetness {a}");
+        }
+    }
+    assert_eq!(Surface::Dirt.mu_at(1.0), Surface::Mud.mu(), "a soaked track is as greasy as mud");
+    for surface in [Surface::Mud, Surface::PackedSnow, Surface::DeepSnow, Surface::Ice] {
+        assert_eq!(surface.mu_at(1.0), surface.mu());
+    }
+    // The track stays a track: only its grip changes.
+    let wet = SurfaceState { wetness: 1.0, ..default() };
+    assert_eq!(sample(2.8, 20.0, &wet, &no_mud()), Surface::Dirt);
+}
