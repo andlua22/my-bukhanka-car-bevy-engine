@@ -75,6 +75,22 @@ pub fn spawn_cargo_bay(commands: &mut Commands, root: Entity) {
     };
     let (shell, doors) = bay_colliders();
     commands.spawn(solid("Shell", shell));
+    // Two plates for loose things only. The roof holds what is put on it, and is not there for the
+    // player, who stands taller than the van is inside. The cab floor stops what was let go against a
+    // wall or a seat, and so is never clear of the van, from dropping out through the floor.
+    let v = Vec3::new;
+    let plates = Collider::compound(vec![
+        slab(v(-0.96, BAY.1.y, -2.05), v(0.96, BAY.1.y + 0.11, 1.86)),
+        slab(v(BAY.0.x, FLOOR_Y - 0.05, BAY.1.z), v(BAY.1.x, FLOOR_Y, 1.86)),
+    ]);
+    commands.spawn((
+        Name::new("CargoBay_Plates"),
+        plates,
+        ColliderDensity(0.0),
+        CollisionLayers::new(SimLayer::CargoBay, [SimLayer::Item]),
+        Transform::IDENTITY,
+        ChildOf(root),
+    ));
     for (door, leaf) in doors {
         commands.spawn((solid(door, leaf), DoorwayCollider { door, when_open: false }, ColliderDisabled));
     }
@@ -287,6 +303,24 @@ mod tests {
         let in_van = app.world().get::<GlobalTransform>(van).unwrap().affine().inverse()
             * app.world().get::<GlobalTransform>(crate_).unwrap().affine();
         assert!(Vec3::from(in_van.translation).abs_diff_eq(locked.local.translation, 1e-3), "{in_van:?}");
+    }
+
+    #[test]
+    fn a_crate_put_on_the_roof_stays_there() {
+        let (mut app, _, crate_) = van_and_crate(Vec3::new(0.0, 2.6, -0.6));
+        run(&mut app, 180);
+        let height = app.world().get::<Position>(crate_).unwrap().0.y;
+        assert!((height - (BAY.1.y + 0.11 + 0.2)).abs() < 0.02, "crate at {height}");
+        assert!(app.world().get::<CargoLocked>(crate_).is_none());
+    }
+
+    #[test]
+    fn a_crate_let_go_against_the_nose_does_not_drop_through_the_cab_floor() {
+        let (mut app, _, crate_) = van_and_crate(Vec3::new(0.3, 1.2, 1.7));
+        run(&mut app, 180);
+        assert!(app.world().get::<ClearOfVehicle>(crate_).is_none(), "it still overlaps the nose");
+        let height = app.world().get::<Position>(crate_).unwrap().0.y;
+        assert!((height - (FLOOR_Y + 0.2)).abs() < 0.02, "crate at {height}");
     }
 
     #[test]
