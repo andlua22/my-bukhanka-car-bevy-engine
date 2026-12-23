@@ -522,7 +522,7 @@ fn animate_fp_body_and_hands(
             torso = Transform::from_translation(at(0.60, 1.17, 1.02)).with_rotation(turn);
             shoulders = [at(0.79, 1.30, 1.12), at(0.41, 1.30, 1.12)];
             for (leg, left) in legs.iter_mut().zip([true, false]) {
-                let hip = at(if left { 0.71 } else { 0.49 }, 1.07, 1.05);
+                let hip = at(if left { 0.71 } else { 0.51 }, 1.07, 0.90);
                 let pad = |name: &str, on: Vec3| w.fitted(&helper, name).map(|p| p.transform_point(on));
                 // The right foot goes from the gas to the brake; the left stands on the clutch
                 // while it is down and beside it otherwise.
@@ -535,8 +535,9 @@ fn animate_fp_body_and_hands(
                     let on = |p: Option<Vec3>| p.map_or(rest, |p| p + van.rotation() * Vec3::new(0.0, -0.02, -0.14));
                     on(pad("Part_Pedal_Gas", GAS_PAD)).lerp(on(pad("Part_Pedal_Brake", PEDAL_PAD)), mem.brake)
                 };
-                // Knees out to their own sides, round the wheel.
-                let pole = Vec3::new(if left { 0.5 } else { -0.5 }, 0.5, 0.0);
+                // Knees up and a little out, under the rim and clear of the door and the engine cover.
+                let out: f32 = if left { 0.31 } else { -0.485 };
+                let pole = Vec3::new(out, (1.0 - out * out).sqrt(), 0.0);
                 let (knee, ankle) = two_bone(hip, foot, van.rotation() * pole, THIGH_M, SHIN_M);
                 *leg = (hip, knee, ankle, turn * Quat::from_rotation_x(0.5));
             }
@@ -802,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seated_legs_pass_clear_of_the_wheel() {
+    fn the_seated_legs_stay_clear_of_wheel_door_and_engine_cover() {
         let (mut app, _) = standing(0.0);
         let root = app.world_mut().spawn((Transform::default(), Visibility::Visible)).id();
         // Where the model has them.
@@ -835,6 +836,9 @@ mod tests {
                         // The rim's tube ends 0.214 from the hub; the spokes are inside it.
                         let over = local.y.abs() < thick * 0.8 && Vec2::new(local.x, local.z).length() < 0.214 + thick * 0.8;
                         assert!(!over, "clutch {clutch}, brake {brake}: {segment:?} is in the wheel at {local}");
+                        // Inside the door's skin, and outside the engine cover.
+                        let room = if left { 0.935 - (at.x + thick * 0.8) } else { at.x - thick * 0.8 - 0.30 };
+                        assert!(room > 0.0, "clutch {clutch}, brake {brake}: {segment:?} sticks out at {at}");
                     }
                 }
             }
