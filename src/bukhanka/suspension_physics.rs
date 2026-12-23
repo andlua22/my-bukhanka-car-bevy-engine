@@ -16,9 +16,9 @@ use super::tire_physics::VehicleTiresState;
 pub use super::wheels::{WHEEL_SPECS, WheelSpec};
 
 // Tuned authentic soft Soviet UAZ-452 leaf-spring suspension (~1,880 kg curb weight, eq compression = 0.152 m).
-const SPRING_FREE_LEN: f32 = 0.500;
-const MAX_TRAVEL: f32 = 0.240;
-const BUMP_STOP_START: f32 = MAX_TRAVEL * 0.85; // final 15% of travel
+pub const SPRING_FREE_LEN: f32 = 0.500;
+pub const MAX_TRAVEL: f32 = 0.240;
+pub const BUMP_STOP_START: f32 = MAX_TRAVEL * 0.85; // final 15% of travel
 const FRONT_SPRING_K: f32 = 34_500.0; // N/m (slightly stiffer for UMZ-417 engine weight!)
 const REAR_SPRING_K: f32 = 28_500.0;
 const COMP_DAMPING: f32 = 3_400.0; // softer compression absorbs ruts smoothly
@@ -26,6 +26,51 @@ const REBOUND_DAMPING: f32 = 6_400.0; // stronger rebound (відбій) prevent
 const BUMP_STOP_K: f32 = 165_000.0;
 const FRONT_ARB_K: f32 = 7_500.0;
 const REAR_ARB_K: f32 = 4_800.0;
+/// What is left of the rate without the leaf spring, and of the damping without the shock.
+const MISSING_PART_SHARE: f32 = 0.15;
+
+/// One corner's spring and shock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringParams {
+    pub rate: f32,
+    pub comp_damping: f32,
+    pub rebound_damping: f32,
+}
+
+impl SpringParams {
+    pub fn corner(front: bool, leaf_fitted: bool, shock_fitted: bool) -> Self {
+        let share = |fitted: bool| if fitted { 1.0 } else { MISSING_PART_SHARE };
+        Self {
+            rate: share(leaf_fitted) * if front { FRONT_SPRING_K } else { REAR_SPRING_K },
+            comp_damping: share(shock_fitted) * COMP_DAMPING,
+            rebound_damping: share(shock_fitted) * REBOUND_DAMPING,
+        }
+    }
+}
+
+/// Upward force of one corner in N. `velocity` is the rate of change of `compression`, positive
+/// while the spring shortens.
+pub fn spring_force(compression: f32, velocity: f32, params: &SpringParams) -> f32 {
+    // Hooke's Law soft leaf spring + asymmetric hydraulic shock absorber (softer comp, firmer rebound!)
+    let damping = if velocity >= 0.0 { params.comp_damping } else { params.rebound_damping };
+    let mut force = compression * params.rate + velocity * damping;
+    // Progressive rubber bump-stop (відбійник) in final 15% of travel!
+    if compression > BUMP_STOP_START {
+        let excess = compression - BUMP_STOP_START;
+        force += excess * excess * BUMP_STOP_K * 14.0 + excess * BUMP_STOP_K * 0.45;
+    }
+    force.clamp(0.0, 24_000.0)
+}
+
+/// What the front and rear anti-roll bars add to each corner, `[FL, FR, RL, RR]`. A bar with a
+/// wheel in the air has nothing to push against.
+pub fn anti_roll(compression: [f32; 4], grounded: [bool; 4]) -> [f32; 4] {
+    let bar = |l: usize, r: usize, k: f32| {
+        if grounded[l] && grounded[r] { (compression[l] - compression[r]) * k } else { 0.0 }
+    };
+    let (front, rear) = (bar(0, 1, FRONT_ARB_K), bar(2, 3, REAR_ARB_K));
+    [front, -front, rear, -rear]
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WheelTelemetry {
@@ -209,8 +254,7 @@ fn step_dynamic_suspension_and_tires(
             continue;
         };
 
-        let rel = target_world_pt - veh_pos;
-        let vel_at_pt = lin_vel + ang_vel.cross(rel);
+        let vel_at_pt = forces.velocity_at_point(target_world_pt);
         // Base height above floor when rested on springs is ~0.34 m; lift raises it cleanly by `aj.lift_height`!
         let desired_y = 0.34 + aj.lift_height;
         let err_y = desired_y - target_world_pt.y;
@@ -290,22 +334,16 @@ fn step_dynamic_suspension_and_tires(
             ((compression - prev_c) / dt).clamp(-5.0, 5.0)
         };
 
-        // Hooke's Law soft leaf spring + asymmetric hydraulic shock absorber (softer comp, firmer rebound!)
-        let k_spring = if spec.is_front { FRONT_SPRING_K } else { REAR_SPRING_K };
-        let damper_c = if comp_vel >= 0.0 { COMP_DAMPING } else { REBOUND_DAMPING };
-        let mut f_vert = compression * k_spring + comp_vel * damper_c;
-
-        // Progressive rubber bump-stop (відбійник) in final 15% of travel!
-        if compression > BUMP_STOP_START {
-            let excess = compression - BUMP_STOP_START;
-            f_vert += excess * excess * BUMP_STOP_K * 14.0 + excess * BUMP_STOP_K * 0.45;
-            if comp_vel > 1.35 && susp.bump_sfx_cooldown <= 0.0 {
-                susp.bump_sfx_cooldown = 0.45;
-                hands.push_sfx(MechanicSfx::DoorSlam);
-            }
+        let fitted = |name: &str| {
+            let part = registry.parts_by_name.get(name).and_then(|e| parts_q.get(*e).ok());
+            part.is_none_or(|p| p.installed)
+        };
+        let params = SpringParams::corner(spec.is_front, fitted(spec.spring_part_name), fitted(spec.shock_part_name));
+        let f_vert = spring_force(compression, comp_vel, &params);
+        if compression > BUMP_STOP_START && comp_vel > 1.35 && susp.bump_sfx_cooldown <= 0.0 {
+            susp.bump_sfx_cooldown = 0.45;
+            hands.push_sfx(MechanicSfx::DoorSlam);
         }
-
-        let f_vert = f_vert.clamp(0.0, 24_000.0);
         let contact_pt = mount_w - up * hit.distance;
 
         comps[i] = compression;
@@ -325,9 +363,7 @@ fn step_dynamic_suspension_and_tires(
     }
 
     // Apply vertical spring forces + front/rear anti-roll bar!
-    let arb_f = (comps[0] - comps[1]) * FRONT_ARB_K;
-    let arb_r = (comps[2] - comps[3]) * REAR_ARB_K;
-    let arb_deltas = [arb_f, -arb_f, arb_r, -arb_r];
+    let arb_deltas = anti_roll(comps, grounded);
 
     for i in 0..4 {
         if !grounded[i] {
@@ -399,8 +435,7 @@ fn step_dynamic_suspension_and_tires(
         }
 
         let cp = hit_pts[i];
-        let r_arm = cp - veh_pos;
-        let pt_vel = lin_vel + ang_vel.cross(r_arm);
+        let pt_vel = forces.velocity_at_point(cp);
 
         let steer_q = if spec.is_front {
             Quat::from_axis_angle(up, sim.steer_angle)

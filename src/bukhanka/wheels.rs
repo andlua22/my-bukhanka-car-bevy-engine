@@ -18,6 +18,8 @@ pub struct WheelSpec {
     pub radius: f32,
     pub is_front: bool,
     pub rim_part_name: &'static str,
+    pub spring_part_name: &'static str,
+    pub shock_part_name: &'static str,
 }
 
 pub const WHEEL_SPECS: [WheelSpec; 4] = [
@@ -27,6 +29,8 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: true,
         rim_part_name: "Part_Wheel_Rim_FL",
+        spring_part_name: "Part_Susp_LeafSpring_FL",
+        shock_part_name: "Part_Susp_Shock_FL",
     },
     WheelSpec {
         corner: WheelCorner::FrontRight,
@@ -34,6 +38,8 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: true,
         rim_part_name: "Part_Wheel_Rim_FR",
+        spring_part_name: "Part_Susp_LeafSpring_FR",
+        shock_part_name: "Part_Susp_Shock_FR",
     },
     WheelSpec {
         corner: WheelCorner::RearLeft,
@@ -41,6 +47,8 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: false,
         rim_part_name: "Part_Wheel_Rim_RL",
+        spring_part_name: "Part_Susp_LeafSpring_RL",
+        shock_part_name: "Part_Susp_Shock_RL",
     },
     WheelSpec {
         corner: WheelCorner::RearRight,
@@ -48,6 +56,8 @@ pub const WHEEL_SPECS: [WheelSpec; 4] = [
         radius: 0.372,
         is_front: false,
         rim_part_name: "Part_Wheel_Rim_RR",
+        spring_part_name: "Part_Susp_LeafSpring_RR",
+        shock_part_name: "Part_Susp_Shock_RR",
     },
 ];
 

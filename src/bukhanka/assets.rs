@@ -538,6 +538,8 @@ fn spawn_bukhanka_modules(
                 NoAutoCenterOfMass,
                 NoAutoAngularInertia,
             ),
+            // Smooth between the 60 Hz steps on faster screens.
+            TransformInterpolation,
             LinearDamping(0.08),
             AngularDamping(0.35),
             SleepingDisabled,
