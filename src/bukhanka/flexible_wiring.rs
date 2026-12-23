@@ -179,8 +179,15 @@ impl Harness {
                     t if t.starts_with("Conn_Dist_") => power.spark,
                     "Conn_Battery_Pos" => power.battery,
                     "Conn_Alternator" => power.charging,
-                    // The fuse box feeds the coil with the key on and the lamps with their switch.
-                    "Conn_FuseBox" if CABLE_SPECS[cable].end_a == "Conn_Coil_Low" => power.ignition,
+                    // The fuse box feeds the coil and the fuel senders with the key on, and the
+                    // lamps with their switch.
+                    "Conn_FuseBox"
+                        if CABLE_SPECS[cable].end_a == "Conn_Coil_Low"
+                            || CABLE_SPECS[cable].end_b.starts_with("Conn_FuelSender")
+                            || CABLE_SPECS[cable].end_a.starts_with("Conn_FuelSender") =>
+                    {
+                        power.ignition
+                    }
                     "Conn_FuseBox" => power.lamps,
                     _ => false,
                 })
@@ -857,7 +864,7 @@ fn step_and_rebuild_cables(
             step_cable(&mut cable, pins[0], pins[1], harness.factory(i), floor, gravity, &shake);
         }
         let power = Power {
-            spark: sim.running || sim.starter_cranking,
+            spark: sim.running || (sim.starter_cranking && sim.starter_powered),
             battery: sim.battery_live,
             charging: sim.running && sim.has_v_belt,
             ignition: sim.ignition_on && sim.battery_live,
@@ -1060,6 +1067,20 @@ mod tests {
         h.plug(HeldEnd { cable: feed, end: CableEnd::B }, "Conn_Starter").unwrap();
         h.pull(HeldEnd { cable: feed, end: CableEnd::A }).unwrap();
         assert_eq!(h.hot_loose_end(feed, &battery), None);
+    }
+
+    #[test]
+    fn a_sender_wire_follows_the_key_and_a_lamp_wire_the_switch() {
+        let mut h = Harness::default();
+        for (name, keyed) in [("Wire_FuelSender_L", true), ("Wire_Lights_Front_L", false)] {
+            let wire = cable(name);
+            let end = if h.at(wire, CableEnd::A) == Some("Conn_FuseBox") { CableEnd::B } else { CableEnd::A };
+            h.pull(HeldEnd { cable: wire, end }).unwrap();
+            let key_on = Power { ignition: true, ..default() };
+            let lamps_on = Power { lamps: true, ..default() };
+            assert_eq!(h.hot_loose_end(wire, &key_on).is_some(), keyed, "{name}");
+            assert_eq!(h.hot_loose_end(wire, &lamps_on).is_some(), !keyed, "{name}");
+        }
     }
 
     #[test]

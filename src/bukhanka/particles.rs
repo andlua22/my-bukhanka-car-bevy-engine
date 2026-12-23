@@ -10,7 +10,7 @@ use super::assets::{BukhankaRegistry, DetachablePart};
 use super::drivetrain::DrivetrainState;
 use super::engine_heat::CRANK_PARTS;
 use super::engine_sim::EngineSimState;
-use super::environment::MudPatchZones;
+use super::environment::{MudPatchZones, on_garage_pad};
 use super::flexible_wiring::{FlexibleWiringState, GROUND, Harness};
 use super::fluids::VehicleFluids;
 use super::gearbox_sim::{GearboxState, PartCondition};
@@ -104,7 +104,7 @@ pub fn burns_oil(oil_l: f32, worst_piston: f32) -> bool {
 /// What a wheel on the ground throws up, and how many puffs of it at a time. `ground_v` is how fast
 /// the van moves, `tread_v` how fast the tread does, `slip_lat` how fast it slides sideways.
 pub fn spray(surface: Surface, wetness: f32, ground_v: f32, tread_v: f32, slip_lat: f32) -> Option<(Puff, u8)> {
-    let ground = if wetness > 0.5 { surface.soaked() } else { surface };
+    let ground = surface.churned(wetness);
     let slip = (tread_v - ground_v).abs() + slip_lat.abs();
     let moving = ground_v.abs().max(tread_v.abs());
     let wet_road = matches!(ground, Surface::Asphalt | Surface::WetAsphalt | Surface::Grass) && wetness > 0.3;
@@ -133,6 +133,7 @@ pub struct PuffParticle {
 #[derive(Component)]
 pub struct SparkLight {
     left: f32,
+    vel: Vec3,
 }
 
 #[derive(Resource)]
@@ -305,8 +306,10 @@ fn emit_particles(
     let room = MAX_PARTICLES.saturating_sub(alive.iter().count());
     let mut out = Spawner { commands, assets: &assets, room };
 
-    // Sparks: from every live end that hangs loose, each snapping in its own time.
-    let mut live = van.wiring.live_sparks.clone();
+    // Sparks: from every live end that hangs loose, each snapping in its own time. They ride with
+    // the van, and the wires' ends are those of the frame before.
+    let riding = root.rotation() * Vec3::Z * sim.veh_speed;
+    let mut live: Vec<Vec3> = van.wiring.live_sparks.iter().map(|&at| at + riding * dt).collect();
     let shorted = van.harness.made("Conn_Battery_Pos", "Conn_Battery_Neg") && sim.battery_volts > 1.0;
     let loose_clamp = sim.spark_wire_short
         && sim.starter_cranking
@@ -334,12 +337,12 @@ fn emit_particles(
         state.snap_in[i] = 0.21 + 0.09 * scatter(&mut state.seed);
         for _ in 0..3 {
             let vel = Vec3::new(scatter(&mut state.seed), 0.5 + scatter(&mut state.seed), scatter(&mut state.seed)) * 1.4;
-            out.spark(at, vel);
+            out.spark(at, riding + vel);
         }
         if burning < SPARK_LIGHTS_MAX {
             burning += 1;
             out.commands.spawn((
-                SparkLight { left: SPARK_LIGHT_S },
+                SparkLight { left: SPARK_LIGHT_S, vel: riding },
                 PointLight {
                     color: Color::srgb(1.0, 0.82, 0.35),
                     intensity: 30_000.0,
@@ -412,8 +415,13 @@ fn emit_particles(
         }
         let contact = root.transform_point(Vec3::new(spec.mount_local.x, wheel.hub_local_y - spec.radius, spec.mount_local.z));
         let tread = van.drive.wheels[i].omega * spec.radius;
-        let surface = sample(contact.x, contact.z, &van.ground, &van.mud);
-        let Some((kind, count)) = spray(surface, van.ground.wetness, sim.veh_speed, tread, wheel.slip_lat) else {
+        // The floor under the roof is dry whatever the weather does.
+        let (surface, wetness) = if on_garage_pad(contact.x, contact.z) {
+            (Surface::Asphalt, 0.0)
+        } else {
+            (sample(contact.x, contact.z, &van.ground, &van.mud), van.ground.wetness)
+        };
+        let Some((kind, count)) = spray(surface, wetness, sim.veh_speed, tread, wheel.slip_lat) else {
             continue;
         };
         let slip = (tread - sim.veh_speed).abs();
@@ -442,8 +450,12 @@ fn step_particles(
     time: Res<Time>,
     assets: Res<FxAssets>,
     mut particles: Query<(Entity, &mut PuffParticle, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut lights: Query<(&SparkLight, &mut Transform), Without<PuffParticle>>,
 ) {
     let dt = time.delta_secs();
+    for (light, mut tf) in &mut lights {
+        tf.translation += light.vel * dt;
+    }
     for (e, mut p, mut tf, mut material) in &mut particles {
         p.age += dt;
         if p.age >= p.max_age {
@@ -461,5 +473,18 @@ fn step_particles(
                 material.0 = assets.fade[kind as usize][step].clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two parameters of one system that clash only show when the system is built.
+    #[test]
+    fn the_particle_systems_can_be_built() {
+        let mut world = World::new();
+        IntoSystem::into_system(emit_particles).initialize(&mut world);
+        IntoSystem::into_system(step_particles).initialize(&mut world);
     }
 }

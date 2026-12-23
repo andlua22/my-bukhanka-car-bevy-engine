@@ -97,7 +97,8 @@ fn cake_the_van(
         for (i, spec) in WHEEL_SPECS.iter().enumerate() {
             let wheel = &suspension.wheels[i];
             let at = root.transform_point(spec.mount_local);
-            if wheel.grounded && wheel.installed && sample(at.x, at.z, &ground, &mud) == Surface::Mud {
+            let under = sample(at.x, at.z, &ground, &mud).churned(ground.wetness);
+            if wheel.grounded && wheel.installed && !on_garage_pad(at.x, at.z) && under == Surface::Mud {
                 path += (drive.wheels[i].omega * spec.radius).abs() * dt / WHEEL_SPECS.len() as f32;
             }
         }

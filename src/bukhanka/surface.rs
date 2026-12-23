@@ -60,6 +60,10 @@ impl Surface {
     }
 
     /// What this surface behaves like once it is soaked. Snow, ice and mud are what they are.
+    pub fn churned(self, wetness: f32) -> Self {
+        if wetness > 0.5 { self.soaked() } else { self }
+    }
+
     pub fn soaked(self) -> Self {
         match self {
             Self::Asphalt => Self::WetAsphalt,
