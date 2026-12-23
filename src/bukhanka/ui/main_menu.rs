@@ -1,0 +1,300 @@
+//! The main menu: a panel on the left third over the live world, while the camera goes round the van.
+
+use std::ffi::OsString;
+use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
+
+use bevy::input::ButtonState;
+use bevy::input::keyboard::KeyboardInput;
+use bevy::input_focus::{AutoFocus, InputFocusVisible};
+use bevy::picking::Pickable;
+use bevy::prelude::*;
+use bevy::transform::TransformSystems;
+use bevy::ui_widgets::Activate;
+
+use super::settings_panel;
+use super::theme::{Fonts, GAP, TEXT, button, disabled_button, header, panel, text};
+use crate::bukhanka::i18n::{Loc, LocKey};
+use crate::bukhanka::inventory::InteractionTarget;
+use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
+use crate::bukhanka::player_character::FpSegment;
+use crate::bukhanka::state::AppState;
+
+/// Where the saved game is, if there is a place for one.
+#[derive(Resource, Debug, Clone)]
+pub struct SaveSlot(pub Option<PathBuf>);
+
+impl Default for SaveSlot {
+    fn default() -> Self {
+        let var = |name| std::env::var_os(name);
+        Self(data_dir(var("XDG_DATA_HOME"), var("HOME"), var("APPDATA")).map(|dir| dir.join("slot.ron")))
+    }
+}
+
+impl SaveSlot {
+    pub fn exists(&self) -> bool {
+        self.0.as_deref().is_some_and(Path::is_file)
+    }
+}
+
+/// The game's own folder for what it keeps, from the values of the three environment variables.
+pub fn data_dir(xdg: Option<OsString>, home: Option<OsString>, appdata: Option<OsString>) -> Option<PathBuf> {
+    // A relative path in any of them is to be ignored.
+    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(windows) {
+        return absolute(appdata).map(|dir| dir.join("Bukhanka"));
+    }
+    absolute(xdg)
+        .or_else(|| absolute(home).map(|dir| dir.join(".local/share")))
+        .map(|dir| dir.join("bukhanka"))
+}
+
+/// How far round the van the camera is, radians from its nose.
+#[derive(Resource, Debug)]
+pub struct MenuOrbit(pub f32);
+
+const ORBIT_CENTRE: Vec3 = Vec3::new(0.0, 1.1, 0.0);
+const ORBIT_RADIUS: f32 = 5.2;
+const ORBIT_HEIGHT: f32 = 1.7;
+const ORBIT_RAD_PER_S: f32 = 6.0 * TAU / 360.0;
+/// How far the eye may go: to either side, back and front. The sides stop short of the parts shelf
+/// on the right and the lamp stand on the left, both of which are as tall as the eye.
+const BOUNDS: (f32, f32, f32) = (3.7, -4.9, 4.6);
+/// The gate leaves stand open into the garage: this far forward the eye stays between them.
+const GATE_FROM_Z: f32 = 2.6;
+const BETWEEN_GATES_X: f32 = 1.9;
+
+/// Where the menu's camera is at this angle: on its circle, or nearer where the garage is narrower.
+pub fn orbit_eye(angle: f32) -> Vec3 {
+    let (x, z) = angle.sin_cos();
+    let (side, back, front) = BOUNDS;
+    let to_side = side / x.abs();
+    let to_end = if z < 0.0 { back / z } else { front / z };
+    let past_gates = if z > 0.0 { (GATE_FROM_Z / z).max(BETWEEN_GATES_X / x.abs()) } else { f32::INFINITY };
+    let out = ORBIT_RADIUS.min(to_side).min(to_end).min(past_gates);
+    Vec3::new(x * out, ORBIT_HEIGHT, z * out)
+}
+
+/// What the panel shows, and which of the first screen's buttons to come back to.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+enum Screen {
+    #[default]
+    Start,
+    /// Asked before a new game where there is a saved one.
+    StartOver,
+    Settings,
+    /// The first screen again, on the button that led away from it.
+    BackFromStartOver,
+    BackFromSettings,
+}
+
+impl Screen {
+    fn back(self) -> Option<Self> {
+        match self {
+            Self::StartOver => Some(Self::BackFromStartOver),
+            Self::Settings => Some(Self::BackFromSettings),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Component)]
+struct MenuBody;
+
+pub struct MainMenuPlugin;
+
+impl Plugin for MainMenuPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SaveSlot>()
+            .init_resource::<Screen>()
+            .insert_resource(MenuOrbit(0.6))
+            .add_systems(OnEnter(AppState::MainMenu), (spawn_menu, step_out_of_the_world))
+            .add_systems(OnExit(AppState::MainMenu), give_the_eye_back)
+            .add_systems(Update, (go_back, fill_menu).chain().run_if(in_state(AppState::MainMenu)))
+            .add_systems(
+                PostUpdate,
+                orbit_camera
+                    .after(update_mouse_look_and_cab_cam)
+                    .before(TransformSystems::Propagate)
+                    .run_if(in_state(AppState::MainMenu)),
+            );
+    }
+}
+
+fn spawn_menu(mut commands: Commands, fonts: Res<Fonts>, mut screen: ResMut<Screen>, mut ring: ResMut<InputFocusVisible>) {
+    *screen = Screen::Start;
+    ring.0 = true;
+    commands.spawn((
+        Name::new("MainMenu"),
+        DespawnOnExit(AppState::MainMenu),
+        Node {
+            position_type: PositionType::Absolute,
+            width: percent(100.0 / 3.0),
+            height: percent(100),
+            padding: UiRect::all(px(24)),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        GlobalZIndex(10),
+        Pickable::IGNORE,
+        children![(
+            panel(Node { padding: UiRect::all(px(16)), flex_direction: FlexDirection::Column, row_gap: px(16), ..default() }),
+            children![
+                header(&fonts, LocKey::GameTitle, 24.0),
+                (
+                    MenuBody,
+                    Node { flex_direction: FlexDirection::Column, row_gap: px(GAP), ..default() },
+                    Pickable::IGNORE,
+                ),
+            ],
+        )],
+    ));
+}
+
+/// Nothing of the player shows or points at anything while the menu is up.
+fn step_out_of_the_world(
+    mut commands: Commands,
+    rig: Query<Entity, With<FpSegment>>,
+    mut target: ResMut<InteractionTarget>,
+) {
+    // The rig comes back with the game.
+    for part in &rig {
+        commands.entity(part).despawn();
+    }
+    target.set_if_neq(InteractionTarget::default());
+}
+
+fn fill_menu(
+    mut commands: Commands,
+    screen: Res<Screen>,
+    body: Query<(Entity, Ref<MenuBody>)>,
+    fonts: Res<Fonts>,
+    loc: Res<Loc>,
+    slot: Res<SaveSlot>,
+) {
+    let Ok((body, added)) = body.single() else { return };
+    if !(screen.is_changed() || added.is_added()) {
+        return;
+    }
+    commands.entity(body).despawn_related::<Children>().with_children(|menu| match *screen {
+        Screen::Start | Screen::BackFromStartOver | Screen::BackFromSettings => {
+            start_screen(menu, &fonts, *screen, slot.exists())
+        }
+        Screen::StartOver => start_over_screen(menu, &fonts),
+        Screen::Settings => {
+            menu.spawn(header(&fonts, LocKey::MenuSettings, 15.0));
+            settings_panel::spawn(menu, &fonts, loc.lang);
+            menu.spawn((button(&fonts, LocKey::MenuBack), AutoFocus))
+                .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromSettings);
+        }
+    });
+}
+
+fn play(_: On<Activate>, mut next: ResMut<NextState<AppState>>) {
+    next.set(AppState::InGame);
+}
+
+fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, saved: bool) {
+    // Phase 9 loads the slot here.
+    if saved {
+        menu.spawn(button(fonts, LocKey::MenuContinue)).observe(play);
+    } else {
+        menu.spawn(disabled_button(fonts, LocKey::MenuContinue));
+    }
+    let mut new_game = menu.spawn(button(fonts, LocKey::MenuNewGame));
+    if saved {
+        new_game.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::StartOver);
+    } else {
+        new_game.observe(play);
+    }
+    if screen != Screen::BackFromSettings {
+        new_game.insert(AutoFocus);
+    }
+    let mut settings = menu.spawn(button(fonts, LocKey::MenuSettings));
+    settings.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::Settings);
+    if screen == Screen::BackFromSettings {
+        settings.insert(AutoFocus);
+    }
+    menu.spawn(button(fonts, LocKey::MenuQuit))
+        .observe(|_: On<Activate>, mut exit: MessageWriter<AppExit>| {
+            exit.write(AppExit::Success);
+        });
+}
+
+fn start_over_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts) {
+    menu.spawn(text(fonts, LocKey::MenuStartOver, 14.0, TEXT));
+    menu.spawn(button(fonts, LocKey::MenuStartOverYes)).observe(play);
+    // The harmless answer is the one Enter finds.
+    menu.spawn((button(fonts, LocKey::MenuStartOverNo), AutoFocus))
+        .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromStartOver);
+}
+
+/// Esc and a pad's right button.
+fn go_back(mut keys: MessageReader<KeyboardInput>, pads: Query<&Gamepad>, mut screen: ResMut<Screen>) {
+    let esc = keys
+        .read()
+        .filter(|k| k.key_code == KeyCode::Escape && k.state == ButtonState::Pressed && !k.repeat)
+        .count()
+        > 0;
+    let east = pads.iter().any(|p| p.just_pressed(GamepadButton::East));
+    if (esc || east)
+        && let Some(back) = screen.back()
+    {
+        *screen = back;
+    }
+}
+
+/// The camera is the player's child, so its place in the world is put back into the player's frame.
+fn orbit_camera(
+    time: Res<Time<Real>>,
+    mut orbit: ResMut<MenuOrbit>,
+    player: Query<&Transform, (With<FirstPersonPlayer>, Without<PlayerCamera>)>,
+    mut camera: Query<&mut Transform, With<PlayerCamera>>,
+) {
+    let (Ok(body), Ok(mut eye)) = (player.single(), camera.single_mut()) else { return };
+    // A frame that hitched does not throw the view round.
+    orbit.0 = (orbit.0 + ORBIT_RAD_PER_S * time.delta_secs().min(0.1)) % TAU;
+    let view = Transform::from_translation(orbit_eye(orbit.0)).looking_at(ORBIT_CENTRE, Vec3::Y);
+    *eye = GlobalTransform::from(view).reparented_to(&GlobalTransform::from(*body));
+}
+
+/// The look system turns the camera every frame but only eases its height, so that is set at once.
+fn give_the_eye_back(mut camera: Query<&mut Transform, With<PlayerCamera>>) {
+    for mut eye in &mut camera {
+        eye.translation = Vec3::new(0.0, STAND_EYE_M, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_orbit_stays_inside_the_garage_and_on_its_bearing() {
+        for degrees in 0..360 {
+            let angle = (degrees as f32).to_radians();
+            let eye = orbit_eye(angle);
+            assert!(eye.x.abs() <= 3.701 && (-4.901..=4.601).contains(&eye.z), "{degrees}: {eye}");
+            assert!(eye.xz().length() <= ORBIT_RADIUS + 1e-4, "{degrees}: {eye}");
+            assert!(eye.z <= GATE_FROM_Z + 1e-3 || eye.x.abs() <= BETWEEN_GATES_X + 1e-3, "{degrees}: {eye}");
+            // Never up against the van.
+            assert!(eye.xz().length() > 3.0, "{degrees}: {eye}");
+            let off = eye.x.atan2(eye.z) - angle;
+            assert!(off.sin().abs() < 1e-4 && off.cos() > 0.0, "{degrees}: {eye}");
+        }
+        assert_eq!(orbit_eye(0.0), Vec3::new(0.0, ORBIT_HEIGHT, 4.6));
+    }
+
+    #[test]
+    fn the_data_folder_follows_the_environment() {
+        let some = |s: &str| Some(OsString::from(s));
+        if cfg!(windows) {
+            return;
+        }
+        assert_eq!(data_dir(some("/x"), some("/home/a"), None), Some("/x/bukhanka".into()));
+        assert_eq!(data_dir(None, some("/home/a"), None), Some("/home/a/.local/share/bukhanka".into()));
+        assert_eq!(data_dir(some("rel"), some("/home/a"), None), Some("/home/a/.local/share/bukhanka".into()));
+        assert_eq!(data_dir(None, None, None), None);
+    }
+}

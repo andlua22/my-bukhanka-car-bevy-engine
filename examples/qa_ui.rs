@@ -1,0 +1,619 @@
+//! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
+//! each in both languages at three sizes.
+//!
+//! `cargo run --example qa_ui -- OUT_DIR`
+//!
+//! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
+
+use std::collections::VecDeque;
+
+use bevy::input::ButtonState;
+use bevy::input::gamepad::{GamepadConnection, GamepadConnectionEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::mouse::MouseButtonInput;
+use bevy::input_focus::tab_navigation::TabIndex;
+use bevy::input_focus::InputFocus;
+use bevy::picking::hover::HoverMap;
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::ui::InteractionDisabled;
+use bevy::ui_widgets::{Activate, Button, Checkbox, Slider, ValueChange};
+use bevy::window::{CursorGrabMode, CursorMoved, CursorOptions, PresentMode, PrimaryWindow, WindowEvent};
+use my_golf_4_car::BukhankaGamePlugin;
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, LocKey};
+use my_golf_4_car::bukhanka::inventory::{InteractKind, InteractionTarget};
+use my_golf_4_car::bukhanka::orders::OrdersState;
+use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::player_character::FpSegment;
+use my_golf_4_car::bukhanka::state::AppState;
+use my_golf_4_car::bukhanka::ui::main_menu::{MenuOrbit, SaveSlot, orbit_eye};
+use my_golf_4_car::bukhanka::ui::theme::{Chosen, Tr};
+
+const SIZES: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
+/// Atmos makes its cloud noise for about 12 s after start.
+const WARMUP_S: f32 = 16.0;
+const WATCHDOG_S: f32 = 280.0;
+
+type Act = Box<dyn FnMut(&mut World) + Send + Sync>;
+type Ready = Box<dyn FnMut(&mut World) -> bool + Send + Sync>;
+
+enum Step {
+    Frames(u32),
+    Seconds(f32),
+    Do(Act),
+    Until(&'static str, f32, Ready),
+}
+
+#[derive(Resource, Default)]
+struct Probe {
+    script: VecDeque<Step>,
+    frames: u32,
+    since: Option<f32>,
+}
+
+#[derive(Resource)]
+struct Out(String);
+
+/// What the widgets said since it was last cleared, and what the probe is pointing at.
+#[derive(Resource, Default)]
+struct Log {
+    used: Vec<Entity>,
+    aim: Option<Entity>,
+    pad: Option<Entity>,
+    fails: u32,
+    /// The next click is on Quit, and the program is to end with it.
+    quitting: bool,
+}
+
+/// The loading screen is kept up for its pictures.
+#[derive(Resource)]
+struct HoldBoot(bool);
+
+fn main() {
+    let out = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
+    let mut probe = Probe::default();
+    probe.script = script(&out).into();
+    App::new()
+        .add_plugins(DefaultPlugins)
+        .add_plugins(BukhankaGamePlugin)
+        .insert_resource(probe)
+        .insert_resource(Out(out))
+        .init_resource::<Log>()
+        .insert_resource(HoldBoot(true))
+        // A window that is hidden gets no frame callbacks: do not wait for them.
+        .add_systems(Startup, |mut window: Query<&mut Window>| {
+            for mut w in &mut window {
+                w.present_mode = PresentMode::AutoNoVsync;
+                w.resolution.set_scale_factor_override(Some(1.0));
+            }
+        })
+        .add_observer(|used: On<Activate>, mut log: ResMut<Log>| log.used.push(used.entity))
+        .add_observer(|used: On<ValueChange<bool>>, mut log: ResMut<Log>| log.used.push(used.source))
+        .add_observer(|used: On<ValueChange<f32>>, mut log: ResMut<Log>| log.used.push(used.source))
+        .add_systems(Update, run)
+        .add_systems(PostUpdate, hold_boot)
+        .add_systems(Last, farewell)
+        .run();
+}
+
+fn hold_boot(hold: Res<HoldBoot>, mut next: ResMut<NextState<AppState>>) {
+    if hold.0 {
+        *next = NextState::Unchanged;
+    }
+}
+
+fn farewell(mut exit: MessageReader<AppExit>, log: Res<Log>, probe: Res<Probe>) {
+    if exit.read().count() == 0 {
+        return;
+    }
+    let mut fails = log.fails;
+    if log.quitting && log.aim.is_some_and(|quit| log.used.contains(&quit)) {
+        println!("QA ok the click on Quit ends the game");
+    } else {
+        println!("QA FAIL the game left with {} steps to go", probe.script.len());
+        fails += 1;
+    }
+    println!("QA done: {fails} failures");
+}
+
+fn run(world: &mut World) {
+    let now = world.resource::<Time<Real>>().elapsed_secs();
+    world.resource_scope(|world, mut probe: Mut<Probe>| {
+        if now > WATCHDOG_S {
+            println!("QA FAIL watchdog, {} steps to go", probe.script.len());
+            world.write_message(AppExit::error());
+            return;
+        }
+        loop {
+            let since = *probe.since.get_or_insert(now);
+            let Some(step) = probe.script.front_mut() else { return };
+            let done = match step {
+                Step::Frames(n) => {
+                    let n = *n;
+                    probe.frames += 1;
+                    probe.frames > n
+                }
+                Step::Seconds(s) => now - since >= *s,
+                Step::Do(act) => {
+                    act(world);
+                    true
+                }
+                Step::Until(what, limit, ready) => {
+                    let ok = ready(world);
+                    if !ok && now - since > *limit {
+                        fail(world, format!("waited in vain for {what}"));
+                        true
+                    } else {
+                        ok
+                    }
+                }
+            };
+            if !done {
+                return;
+            }
+            probe.script.pop_front();
+            probe.frames = 0;
+            probe.since = None;
+        }
+    });
+}
+
+fn fail(world: &mut World, what: String) {
+    println!("QA FAIL {what}");
+    world.resource_mut::<Log>().fails += 1;
+}
+
+fn check(world: &mut World, ok: bool, what: impl Into<String>) {
+    let what = what.into();
+    if ok {
+        println!("QA ok {what}");
+    } else {
+        fail(world, what);
+    }
+}
+
+fn act(f: impl FnMut(&mut World) + Send + Sync + 'static) -> Step {
+    Step::Do(Box::new(f))
+}
+
+fn window_of(world: &mut World) -> Entity {
+    world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).expect("a window")
+}
+
+fn state(world: &World) -> AppState {
+    *world.resource::<State<AppState>>().get()
+}
+
+/// The widget on screen that says this, or whose words these are.
+fn widget(world: &mut World, key: LocKey) -> Option<Entity> {
+    let texts: Vec<Entity> = world
+        .query::<(Entity, &Tr, &InheritedVisibility)>()
+        .iter(world)
+        .filter(|(_, tr, seen)| tr.0.key == key && seen.get())
+        .map(|(e, ..)| e)
+        .collect();
+    texts.into_iter().find_map(|mut at| {
+        loop {
+            let e = world.entity(at);
+            if e.contains::<Button>() || e.contains::<Checkbox>() || e.contains::<Slider>() {
+                return Some(at);
+            }
+            at = e.get::<ChildOf>()?.parent();
+        }
+    })
+}
+
+/// What the widget with the focus says.
+fn focused(world: &mut World) -> Option<LocKey> {
+    let mut stack = vec![world.resource::<InputFocus>().get()?];
+    while let Some(at) = stack.pop() {
+        let entity = world.get_entity(at).ok()?;
+        if entity.contains::<PrimaryWindow>() {
+            return None;
+        }
+        if let Some(tr) = entity.get::<Tr>() {
+            return Some(tr.0.key);
+        }
+        stack.extend(entity.get::<Children>().into_iter().flat_map(|c| c.iter()));
+    }
+    None
+}
+
+fn expect_focus(key: LocKey) -> Step {
+    act(move |world| {
+        let got = focused(world);
+        check(world, got == Some(key), format!("focus on {key:?} (got {got:?})"));
+    })
+}
+
+fn key(code: KeyCode) -> Vec<Step> {
+    let send = move |state: ButtonState| {
+        act(move |world: &mut World| {
+            let window = window_of(world);
+            let logical_key = match code {
+                KeyCode::Enter => Key::Enter,
+                KeyCode::Space => Key::Space,
+                KeyCode::Escape => Key::Escape,
+                KeyCode::Tab => Key::Tab,
+                KeyCode::ArrowUp => Key::ArrowUp,
+                KeyCode::ArrowDown => Key::ArrowDown,
+                KeyCode::ArrowLeft => Key::ArrowLeft,
+                _ => Key::ArrowRight,
+            };
+            world.write_message(KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window });
+        })
+    };
+    vec![send(ButtonState::Pressed), Step::Frames(3), send(ButtonState::Released), Step::Frames(3)]
+}
+
+fn pad(button: GamepadButton) -> Vec<Step> {
+    let send = move |value: f32| {
+        act(move |world: &mut World| {
+            let Some(pad) = world.resource::<Log>().pad else { return };
+            world.write_message(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, button, value)));
+        })
+    };
+    vec![send(1.0), Step::Frames(3), send(0.0), Step::Frames(3)]
+}
+
+fn connect_a_pad() -> Vec<Step> {
+    vec![
+        act(|world| {
+            let pad = world.spawn_empty().id();
+            let connection = GamepadConnection::Connected { name: "QA pad".to_owned(), vendor_id: None, product_id: None };
+            let event = GamepadConnectionEvent::new(pad, connection);
+            world.write_message(event.clone());
+            world.write_message(RawGamepadEvent::Connection(event));
+            world.resource_mut::<Log>().pad = Some(pad);
+        }),
+        Step::Frames(5),
+    ]
+}
+
+/// Moves the pointer to the middle of the widget, presses and lets go, and says whether it was that
+/// widget which was under the pointer and which answered.
+fn click(key: LocKey, answers: bool) -> Vec<Step> {
+    let button = |state: ButtonState| {
+        act(move |world: &mut World| {
+            let window = window_of(world);
+            world.write_message(WindowEvent::MouseButtonInput(MouseButtonInput { button: MouseButton::Left, state, window }));
+        })
+    };
+    vec![
+        act(move |world| {
+            let Some(target) = widget(world, key) else {
+                fail(world, format!("no widget says {key:?}"));
+                return;
+            };
+            world.resource_mut::<Log>().aim = Some(target);
+            let window = window_of(world);
+            let scale = world.get::<Window>(window).map_or(1.0, Window::scale_factor);
+            let at = world.get::<UiGlobalTransform>(target).map(|t| t.translation).unwrap_or_default() / scale;
+            world.write_message(WindowEvent::CursorMoved(CursorMoved { window, position: at, delta: None }));
+        }),
+        Step::Frames(4),
+        act(move |world| {
+            let Some(target) = world.resource::<Log>().aim else { return };
+            let mut hovered: Vec<Entity> =
+                world.resource::<HoverMap>().0.values().flat_map(|hits| hits.keys().copied()).collect();
+            // A hit on its words is a hit on it.
+            let on_it = hovered.drain(..).any(|mut at| {
+                loop {
+                    if at == target {
+                        return true;
+                    }
+                    match world.get::<ChildOf>(at) {
+                        Some(parent) => at = parent.parent(),
+                        None => return false,
+                    }
+                }
+            });
+            check(world, on_it, format!("pointer is over {key:?}"));
+            world.resource_mut::<Log>().used.clear();
+        }),
+        button(ButtonState::Pressed),
+        Step::Frames(4),
+        button(ButtonState::Released),
+        Step::Frames(4),
+        act(move |world| {
+            let log = world.resource::<Log>();
+            let answered = log.aim.is_some_and(|t| log.used.contains(&t));
+            let heard = log.used.len();
+            check(world, answered == answers && (answers || heard == 0), format!("click on {key:?}: answered {answered}"));
+        }),
+    ]
+}
+
+fn resize(width: u32, height: u32) -> Step {
+    act(move |world| {
+        let window = window_of(world);
+        if let Some(mut w) = world.get_mut::<Window>(window) {
+            w.resolution.set(width as f32, height as f32);
+        }
+    })
+}
+
+fn speak(lang: Lang) -> Step {
+    act(move |world| world.resource_mut::<Loc>().lang = lang)
+}
+
+fn shot(name: String) -> Vec<Step> {
+    vec![
+        act(move |world| {
+            let window = window_of(world);
+            let size = world.get::<Window>(window).map(|w| (w.physical_width(), w.physical_height()));
+            let path = format!("{}/{name}.png", world.resource::<Out>().0);
+            world.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+            println!("QA shot {name} at {size:?}");
+        }),
+        Step::Frames(4),
+    ]
+}
+
+/// The screen as it is, in both languages at the three sizes; left in Ukrainian at 1280x720.
+fn pictures(name: &str) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for (width, height) in SIZES {
+        for (lang, tag) in [(Lang::Uk, "uk"), (Lang::En, "en")] {
+            steps.extend([resize(width, height), speak(lang), Step::Seconds(0.7)]);
+            steps.extend(shot(format!("{name}_{tag}_{width}")));
+        }
+    }
+    steps.extend([resize(1280, 720), speak(Lang::Uk), Step::Seconds(0.7)]);
+    steps
+}
+
+fn until_state(want: AppState) -> Step {
+    Step::Until("the state", 120.0, Box::new(move |world| state(world) == want))
+}
+
+/// What must hold while the main menu is up.
+fn menu_is_quiet() -> Step {
+    act(|world| {
+        check(world, state(world) == AppState::MainMenu, "in the main menu");
+        let window = window_of(world);
+        let free = world.get::<CursorOptions>(window).is_some_and(|c| c.visible && c.grab_mode == CursorGrabMode::None);
+        check(world, free, "the cursor is free");
+        let rig = world.query::<&FpSegment>().iter(world).count();
+        check(world, rig == 0, format!("no body behind the menu ({rig} segments)"));
+        let hud: Vec<(String, Display)> = world
+            .query::<(&Name, &Node)>()
+            .iter(world)
+            .filter(|(name, _)| name.as_str().starts_with("Hud_"))
+            .map(|(name, node)| (name.to_string(), node.display))
+            .collect();
+        let hidden = !hud.is_empty() && hud.iter().all(|(_, d)| *d == Display::None);
+        check(world, hidden, format!("the HUD is hidden ({} roots)", hud.len()));
+        let target = world.resource::<InteractionTarget>().kind;
+        check(world, target == InteractKind::None, "nothing is targeted");
+        let panel = world
+            .query::<(&Name, &Visibility)>()
+            .iter(world)
+            .any(|(name, seen)| name.as_str() == "Menu_NavOverlay" && *seen != Visibility::Hidden);
+        check(world, !panel, "the in-game panel is shut");
+        let orders = world.resource::<OrdersState>();
+        let (none, wait) = (orders.active.is_none(), orders.next_job_in);
+        println!("QA orders in the menu: none active {none}, next job in {wait:.2} s");
+    })
+}
+
+fn expect_panel(open: bool) -> Step {
+    act(move |world| {
+        let seen = world
+            .query::<(&Name, &Visibility)>()
+            .iter(world)
+            .any(|(name, seen)| name.as_str() == "Menu_NavOverlay" && *seen != Visibility::Hidden);
+        check(world, seen == open, format!("the in-game panel is open: {seen}"));
+    })
+}
+
+/// And once a game is on.
+fn game_is_on() -> Step {
+    act(|world| {
+        check(world, state(world) == AppState::InGame, "in the game");
+        let capture = world.resource::<LookCaptureState>();
+        let taken = capture.captured && !capture.menu_open;
+        check(world, taken, "the look is captured");
+        let window = window_of(world);
+        let locked = world.get::<CursorOptions>(window).is_some_and(|c| !c.visible && c.grab_mode == CursorGrabMode::Locked);
+        check(world, locked, "the cursor is taken");
+        let eye = world.query_filtered::<&Transform, With<PlayerCamera>>().single(world).map(|t| t.translation).ok();
+        let over_the_body = eye.is_some_and(|e| e.x.abs() < 0.05 && (e.y - 0.68).abs() < 0.08 && e.z.abs() < 0.05);
+        check(world, over_the_body, format!("the eye is back on the body ({eye:?})"));
+        let rig = world.query::<&FpSegment>().iter(world).count();
+        check(world, rig > 0, format!("the body is there ({rig} segments)"));
+        let shown = world
+            .query::<(&Name, &Node)>()
+            .iter(world)
+            .filter(|(name, _)| name.as_str().starts_with("Hud_"))
+            .all(|(_, node)| node.display == Display::Flex);
+        check(world, shown, "the HUD is shown");
+    })
+}
+
+fn back_to_the_menu() -> Vec<Step> {
+    vec![
+        act(|world| world.resource_mut::<NextState<AppState>>().set(AppState::MainMenu)),
+        until_state(AppState::MainMenu),
+        Step::Seconds(1.0),
+    ]
+}
+
+fn expect_screen(present: LocKey, what: &'static str) -> Step {
+    act(move |world| {
+        let there = widget(world, present).is_some();
+        check(world, there, what);
+    })
+}
+
+fn expect_lang(lang: Lang) -> Step {
+    act(move |world| {
+        let now = world.resource::<Loc>().lang;
+        check(world, now == lang, format!("the language is {lang:?} (got {now:?})"));
+        for (choice, key) in [(Lang::Uk, LocKey::LanguageUkrainian), (Lang::En, LocKey::LanguageEnglish)] {
+            let chosen = widget(world, key).and_then(|e| world.get::<Chosen>(e)).map(|c| c.0);
+            check(world, chosen == Some(choice == lang), format!("{choice:?} is marked {chosen:?}"));
+        }
+        let window = window_of(world);
+        let title = world.get::<Window>(window).map(|w| w.title.clone()).unwrap_or_default();
+        let want = world.resource::<Loc>().text(LocKey::WindowTitle).to_owned();
+        check(world, title == want, format!("the window is called {title:?}"));
+    })
+}
+
+fn script(out: &str) -> Vec<Step> {
+    use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space};
+    let slot = format!("{out}/slot.ron");
+    let mut s = vec![Step::Seconds(1.5)];
+    s.extend(pictures("loading"));
+    s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+    s.push(Step::Seconds(WARMUP_S));
+    s.extend([menu_is_quiet(), expect_focus(LocKey::MenuNewGame)]);
+    s.push(act(|world| {
+        let continue_ = widget(world, LocKey::MenuContinue);
+        let off = continue_.is_some_and(|e| {
+            world.get::<InteractionDisabled>(e).is_some() && world.get::<TabIndex>(e).is_none()
+        });
+        check(world, off, "Continue is disabled and takes no focus without a save");
+    }));
+    s.extend(pictures("menu"));
+
+    // The orbit: its speed, its place, and a look from four sides.
+    s.extend([
+        act(|world| {
+            let at = world.resource::<MenuOrbit>().0;
+            world.insert_resource(Turned(at, world.resource::<Time<Real>>().elapsed_secs()));
+        }),
+        Step::Seconds(2.0),
+        act(|world| {
+            let Turned(from, since) = *world.resource::<Turned>();
+            let seconds = world.resource::<Time<Real>>().elapsed_secs() - since;
+            let rate = (world.resource::<MenuOrbit>().0 - from).rem_euclid(std::f32::consts::TAU).to_degrees() / seconds;
+            check(world, (rate - 6.0).abs() < 0.6, format!("the camera goes round at {rate:.2} deg/s"));
+        }),
+    ]);
+    for degrees in [0.0_f32, 35.0, 60.0, 90.0, 120.0, 150.0, 180.0, 215.0, 240.0, 270.0, 300.0, 330.0] {
+        s.extend([act(move |world| world.resource_mut::<MenuOrbit>().0 = degrees.to_radians()), Step::Seconds(0.8)]);
+        s.push(act(move |world| {
+            let want = orbit_eye(world.resource::<MenuOrbit>().0);
+            let got = world.query_filtered::<&GlobalTransform, With<PlayerCamera>>().single(world).map(|t| t.translation()).ok();
+            let near = got.is_some_and(|g| g.distance(want) < 0.05);
+            check(world, near, format!("eye at {degrees:.0} deg is {got:.2?}, wanted {want:.2}"));
+        }));
+        s.extend(shot(format!("orbit_{degrees:03.0}")));
+    }
+    s.push(act(|world| world.resource_mut::<MenuOrbit>().0 = 0.6));
+
+    // Keys.
+    s.extend(key(ArrowDown));
+    s.push(expect_focus(LocKey::MenuSettings));
+    s.extend(key(ArrowUp));
+    s.push(expect_focus(LocKey::MenuNewGame));
+    s.extend(key(ArrowUp));
+    s.push(expect_focus(LocKey::MenuNewGame));
+    s.extend(key(ArrowDown));
+    s.extend(key(ArrowDown));
+    s.push(expect_focus(LocKey::MenuQuit));
+    s.extend(key(ArrowUp));
+    s.extend(key(Enter));
+    s.extend([expect_screen(LocKey::MenuBack, "Enter on Settings opens them"), expect_focus(LocKey::MenuBack)]);
+    s.extend(shot("settings_focus".to_owned()));
+    s.extend(pictures("settings"));
+    s.extend(key(ArrowUp));
+    s.push(act(|world| {
+        let got = focused(world);
+        let on_a_language = matches!(got, Some(LocKey::LanguageUkrainian | LocKey::LanguageEnglish));
+        check(world, on_a_language, format!("up from Back reaches the languages ({got:?})"));
+    }));
+    s.extend(key(ArrowRight));
+    s.push(expect_focus(LocKey::LanguageEnglish));
+    // Nothing is to the right of the last one.
+    s.extend(key(ArrowRight));
+    s.push(expect_focus(LocKey::LanguageEnglish));
+    s.extend(key(Enter));
+    s.push(expect_lang(Lang::En));
+    s.extend(key(ArrowLeft));
+    s.extend(key(Space));
+    s.push(expect_lang(Lang::Uk));
+    s.extend(key(Escape));
+    s.extend([expect_screen(LocKey::MenuNewGame, "Esc goes back"), expect_focus(LocKey::MenuSettings)]);
+
+    // A pad.
+    s.extend(connect_a_pad());
+    s.extend(pad(GamepadButton::DPadUp));
+    s.push(expect_focus(LocKey::MenuNewGame));
+    s.extend(pad(GamepadButton::DPadDown));
+    s.push(expect_focus(LocKey::MenuSettings));
+    s.extend(pad(GamepadButton::South));
+    s.push(expect_screen(LocKey::MenuBack, "the pad's lower button opens Settings"));
+    s.extend(pad(GamepadButton::East));
+    s.extend([expect_screen(LocKey::MenuNewGame, "the pad's right button goes back"), expect_focus(LocKey::MenuSettings)]);
+
+    // The pointer, on every button.
+    s.extend(click(LocKey::MenuContinue, false));
+    s.push(menu_is_quiet());
+    s.extend(click(LocKey::MenuSettings, true));
+    s.extend(click(LocKey::LanguageEnglish, true));
+    s.push(expect_lang(Lang::En));
+    s.extend(click(LocKey::LanguageUkrainian, true));
+    s.push(expect_lang(Lang::Uk));
+    s.extend(click(LocKey::MenuBack, true));
+    s.push(expect_screen(LocKey::MenuNewGame, "Back leads to the first screen"));
+    s.extend(click(LocKey::MenuNewGame, true));
+    s.extend([until_state(AppState::InGame), Step::Seconds(3.0), game_is_on()]);
+    s.extend(shot("game_after_new".to_owned()));
+    // Tab still opens the in-game panel, which the main menu must not.
+    s.extend(key(KeyCode::Tab));
+    s.extend([Step::Frames(4), expect_panel(true)]);
+    s.extend(key(KeyCode::Tab));
+    s.extend([Step::Frames(4), expect_panel(false), game_is_on()]);
+
+    // With a saved game.
+    s.push(act(move |world| {
+        std::fs::write(&slot, "()").expect("a slot in the output folder");
+        world.insert_resource(SaveSlot(Some(slot.clone().into())));
+    }));
+    s.extend(back_to_the_menu());
+    s.extend([menu_is_quiet(), expect_focus(LocKey::MenuNewGame)]);
+    s.extend(shot("menu_saved_uk_1280".to_owned()));
+    s.extend(key(ArrowUp));
+    s.push(expect_focus(LocKey::MenuContinue));
+    s.extend(key(ArrowDown));
+    s.extend(key(Enter));
+    s.extend([
+        expect_screen(LocKey::MenuStartOverNo, "New game asks first"),
+        expect_focus(LocKey::MenuStartOverNo),
+    ]);
+    s.extend(pictures("start_over"));
+    s.extend(key(Enter));
+    s.extend([expect_screen(LocKey::MenuContinue, "Enter cancels"), expect_focus(LocKey::MenuNewGame)]);
+    s.extend(click(LocKey::MenuNewGame, true));
+    s.extend(key(Escape));
+    s.push(expect_screen(LocKey::MenuContinue, "Esc cancels"));
+    s.extend(click(LocKey::MenuNewGame, true));
+    s.extend(click(LocKey::MenuStartOverNo, true));
+    s.push(expect_screen(LocKey::MenuContinue, "Cancel cancels"));
+    s.extend(click(LocKey::MenuNewGame, true));
+    s.extend(click(LocKey::MenuStartOverYes, true));
+    s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
+    s.extend(back_to_the_menu());
+    s.extend(click(LocKey::MenuContinue, true));
+    s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
+    s.extend(back_to_the_menu());
+
+    let slot = format!("{out}/slot.ron");
+    s.push(act(move |_| {
+        let _ = std::fs::remove_file(&slot);
+    }));
+    // Quit ends the program: its click is the last thing seen.
+    s.push(act(|world| world.resource_mut::<Log>().quitting = true));
+    s.extend(click(LocKey::MenuQuit, true));
+    s.extend([Step::Seconds(5.0), act(|world| {
+        fail(world, "Quit did not end the game".to_owned());
+        world.write_message(AppExit::error());
+    })]);
+    s
+}
+
+#[derive(Resource, Clone, Copy)]
+struct Turned(f32, f32);

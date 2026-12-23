@@ -137,6 +137,8 @@ impl Plugin for PlayerCharacterPlugin {
             PostUpdate,
             (spawn_fp_character_rig, animate_fp_body_and_hands)
                 .chain()
+                // No body stands behind the main menu.
+                .in_set(super::state::InWorld)
                 // After whatever moves the eye and the tool this frame, before anything is drawn.
                 .after(super::player::update_mouse_look_and_cab_cam)
                 .after(super::wrench::work_the_tool)

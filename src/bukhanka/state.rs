@@ -46,6 +46,7 @@ impl Plugin for AppStatePlugin {
         app.init_state::<AppState>()
             .add_sub_state::<PlayState>()
             .configure_sets(Update, InWorld.run_if(in_state(AppState::InGame)))
+            .configure_sets(PostUpdate, InWorld.run_if(in_state(AppState::InGame)))
             .add_systems(
                 PreUpdate,
                 (
@@ -56,6 +57,7 @@ impl Plugin for AppStatePlugin {
                     .after(InputSystems),
             )
             .add_systems(Update, leave_boot.run_if(in_state(AppState::Boot)))
+            .add_systems(OnEnter(AppState::MainMenu), free_the_cursor)
             .add_systems(OnEnter(PlayState::Running), take_the_cursor)
             .add_systems(OnExit(PlayState::Running), free_the_cursor)
             .add_systems(OnEnter(PlayState::Overlay), stop_the_world)
@@ -70,9 +72,7 @@ fn leave_boot(
     mut next: ResMut<NextState<AppState>>,
 ) {
     if registry.vehicle_ready && registry.tools_ready && time.elapsed_secs() > BOOT_MIN_S {
-        // There is no main menu to go to yet.
-        let _ = skip;
-        next.set(AppState::InGame);
+        next.set(if skip.is_some() { AppState::InGame } else { AppState::MainMenu });
     }
 }
 

@@ -1,3 +1,12 @@
+mod loading;
+pub mod main_menu;
+pub mod settings_panel;
+pub mod theme;
+
+#[cfg(test)]
+pub(crate) use loading::loading_status;
+
+use bevy::picking::Pickable;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontSource};
@@ -15,7 +24,7 @@ use super::fluids::VehicleFluids;
 use super::i18n::{Loc, LocKey};
 use super::inventory::{HandsState, InteractKind, InteractionTarget, PhysicalItem, StorageContainer, ToolReq, item_name};
 use super::player::{FirstPersonPlayer, LookCaptureState};
-use super::state::PlayState;
+use super::state::{AppState, PlayState};
 use super::tire_physics::VehicleTiresState;
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,20 +141,15 @@ struct MapCoordText;
 #[derive(Component)]
 struct SettingsStatusText;
 
+/// The roots of the screen furniture of a game: not shown outside one.
+#[derive(Component)]
+struct HudRoot;
+
 #[derive(Component)]
 struct FrostOverlay;
 
 #[derive(Component)]
 struct FrostEdge;
-
-#[derive(Component)]
-struct LoadingOverlay;
-
-#[derive(Component)]
-struct LoadingBarFill;
-
-#[derive(Component)]
-struct LoadingStatusText;
 
 #[derive(Component, Clone, Copy)]
 enum MenuAction {
@@ -166,6 +170,12 @@ pub struct GameUiPlugin;
 
 impl Plugin for GameUiPlugin {
     fn build(&self, app: &mut App) {
+        app.add_plugins((
+            theme::ThemePlugin,
+            loading::LoadingPlugin,
+            main_menu::MainMenuPlugin,
+            settings_panel::SettingsPanelPlugin,
+        ));
         app.init_resource::<MenuTab>()
             .add_systems(Startup, setup_ui)
             .add_systems(
@@ -173,7 +183,8 @@ impl Plugin for GameUiPlugin {
                 (
                     scale_hud_to_window,
                     update_frost_overlay,
-                    update_loading_screen,
+                    show_hud_in_a_game,
+                    translate_window_title,
                     update_compass_strip,
                     update_crosshair_prompt,
                     update_hand_and_backpack_hud,
@@ -337,6 +348,7 @@ fn setup_ui(
     // === 1. TOP-CENTER COMPASS STRIP ===
     commands.spawn((
         Name::new("Hud_CompassStrip"),
+        HudRoot,
         Node {
             position_type: PositionType::Absolute,
             top: px(12),
@@ -372,6 +384,7 @@ fn setup_ui(
     // === 2. TOP FEEDBACK TOAST (below compass) ===
     commands.spawn((
         Name::new("Hud_Toast_Row"),
+        HudRoot,
         Node {
             position_type: PositionType::Absolute,
             top: px(60),
@@ -403,6 +416,7 @@ fn setup_ui(
     // === 3. CLEAN CENTER CROSSHAIR ===
     commands.spawn((
         Name::new("Hud_Crosshair"),
+        HudRoot,
         CrosshairReticle,
         Node {
             position_type: PositionType::Absolute,
@@ -420,6 +434,7 @@ fn setup_ui(
     // === 4. CONTEXTUAL INTERACTION CARD (Tool Badge + Progress Bar) ===
     commands.spawn((
         Name::new("Hud_Prompt_Row"),
+        HudRoot,
         Node {
             position_type: PositionType::Absolute,
             bottom: px(54),
@@ -510,6 +525,7 @@ fn setup_ui(
     // === 5. BOTTOM-LEFT DISCREET HAND / BACKPACK PILL ===
     commands.spawn((
         Name::new("Hud_HandBadge"),
+        HudRoot,
         HandBadgePanel,
         Node {
             position_type: PositionType::Absolute,
@@ -574,6 +590,7 @@ fn setup_ui(
     // === 6. BOTTOM-RIGHT DRIVING CLUSTER (ONLY visible when driving!) ===
     commands.spawn((
         Name::new("Hud_DriveCluster"),
+        HudRoot,
         DriveClusterPanel,
         Node {
             position_type: PositionType::Absolute,
@@ -1158,7 +1175,9 @@ fn setup_ui(
     // === 7b. WINDSCREEN FROST / FOG VEIL (creeps in from the frame edges) ===
     commands.spawn((
         Name::new("Hud_FrostOverlay"),
+        HudRoot,
         FrostOverlay,
+        Pickable::IGNORE,
         Node {
             position_type: PositionType::Absolute,
             left: px(0),
@@ -1170,6 +1189,7 @@ fn setup_ui(
         BackgroundColor(Color::srgba(0.88, 0.93, 0.98, 0.0)),
         children![(
             FrostEdge,
+            Pickable::IGNORE,
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0),
@@ -1182,80 +1202,6 @@ fn setup_ui(
             BorderColor::all(Color::srgba(0.94, 0.97, 1.0, 0.0)),
         )],
         Visibility::Visible,
-    ));
-
-    // === 8. BOOT / LOADING SCREEN (last child = drawn on top of everything) ===
-    commands.spawn((
-        Name::new("Hud_LoadingScreen"),
-        LoadingOverlay,
-        Node {
-            position_type: PositionType::Absolute,
-            left: px(0),
-            top: px(0),
-            width: percent(100),
-            height: percent(100),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.035, 0.042, 0.038, 0.98)),
-        children![(
-            Node {
-                width: px(520),
-                padding: UiRect::axes(px(28), px(26)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(10)),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                row_gap: px(12),
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.075, 0.09, 0.078, 0.98)),
-            BorderColor::all(COL_BORDER),
-            children![
-                (
-                    Text::new("UAZ-452  BUKHANKA"),
-                    TextFont { font: font_bold.clone(), font_size: FontSize::Px(30.0), ..default() },
-                    TextColor(COL_AMBER),
-                ),
-                (
-                    Text::new("MECHANIC & 4x4 SIMULATOR"),
-                    TextFont { font: font_mono.clone(), font_size: FontSize::Px(11.5), ..default() },
-                    TextColor(COL_MUTED),
-                ),
-                (
-                    Node {
-                        width: percent(100),
-                        height: px(8),
-                        margin: UiRect::top(px(8)),
-                        border_radius: BorderRadius::all(px(4)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.16, 0.18, 0.16, 0.95)),
-                    children![(
-                        LoadingBarFill,
-                        Node {
-                            width: percent(4),
-                            height: percent(100),
-                            border_radius: BorderRadius::all(px(4)),
-                            ..default()
-                        },
-                        BackgroundColor(COL_AMBER),
-                    )],
-                ),
-                (
-                    LoadingStatusText,
-                    Text::new("Готуємо гараж…"),
-                    TextFont { font: font_mono.clone(), font_size: FontSize::Px(11.0), ..default() },
-                    TextColor(COL_TEXT),
-                ),
-                (
-                    Text::new("Модулі: рамa, двигун, трансмісія, кузов, проводка, інструмент"),
-                    TextFont { font: font_reg.clone(), font_size: FontSize::Px(10.0), ..default() },
-                    TextColor(COL_MUTED),
-                ),
-            ],
-        )],
     ));
 }
 
@@ -1274,60 +1220,21 @@ fn update_frost_overlay(
     }
 }
 
-/// Status line of the loading screen. A file that failed is named: without it the screen would wait forever.
-pub(crate) fn loading_status(registry: &BukhankaRegistry, pct: f32) -> String {
-    if registry.vehicle_ready {
-        "Готово. Сідай у кабіну та заведи UMZ-4178.".to_owned()
-    } else if !registry.failed_files.is_empty() {
-        format!(
-            "Не вдалося завантажити {}. Перевірте файл у папці assets і перезапустіть гру.",
-            registry.failed_files.join(", ")
-        )
-    } else {
-        format!(
-            "Завантаження модулів {}/9 · деталей {} · {:.0}%",
-            registry.modules_loaded, registry.parts_count, pct
-        )
+/// `Display` rather than `Visibility`: the panels inside show and hide themselves.
+fn show_hud_in_a_game(state: Option<Res<State<AppState>>>, mut roots: Query<&mut Node, With<HudRoot>>) {
+    let want = if state.is_none_or(|s| *s.get() == AppState::InGame) { Display::Flex } else { Display::None };
+    for mut node in &mut roots {
+        if node.display != want {
+            node.display = want;
+        }
     }
 }
 
-/// Full-screen boot screen: the GLB modules are parsed asynchronously (a few seconds on a cold
-/// cache) and until now the player stared at an empty garage with the HUD already live.
-fn update_loading_screen(
-    time: Res<Time>,
-    registry: Res<BukhankaRegistry>,
-    mut overlay_q: Query<&mut Visibility, With<LoadingOverlay>>,
-    mut fill_q: Query<&mut Node, With<LoadingBarFill>>,
-    mut status_q: Query<(&mut Text, &mut TextColor), With<LoadingStatusText>>,
-    mut finished: Local<bool>,
-) {
-    if *finished {
-        return;
-    }
-    let modules = registry.modules_loaded.min(9) as f32;
-    let parts = (registry.parts_count as f32 / 420.0).clamp(0.0, 1.0);
-    let pct = if registry.vehicle_ready {
-        100.0
-    } else {
-        (modules / 9.0 * 70.0 + parts * 30.0).clamp(4.0, 96.0)
-    };
-
-    if let Ok(mut fill) = fill_q.single_mut() {
-        fill.width = percent(pct);
-    }
-    if let Ok((mut text, mut color)) = status_q.single_mut() {
-        **text = loading_status(&registry, pct);
-        if !registry.failed_files.is_empty() {
-            color.0 = COL_ALERT;
-        }
-    }
-
-    // Hold the card for a beat even on a warm cache so it reads as a boot screen, not a flash.
-    if registry.vehicle_ready && time.elapsed_secs() > 2.5 {
-        if let Ok(mut vis) = overlay_q.single_mut() {
-            *vis = Visibility::Hidden;
-        }
-        *finished = true;
+fn translate_window_title(loc: Res<Loc>, mut window: Query<&mut Window, With<PrimaryWindow>>) {
+    if loc.is_changed()
+        && let Ok(mut window) = window.single_mut()
+    {
+        window.title = loc.text(LocKey::WindowTitle).to_owned();
     }
 }
 
@@ -1623,6 +1530,7 @@ fn update_drive_cluster(
 
 fn update_nav_menu_visibility(
     capture: Res<LookCaptureState>,
+    play: Option<Res<State<PlayState>>>,
     active_tab: Res<MenuTab>,
     atmos: Res<AtmosControlState>,
     loc: Res<Loc>,
@@ -1631,7 +1539,8 @@ fn update_nav_menu_visibility(
     mut tab_btns: Query<(&TabHeaderBtn, &mut BorderColor, &mut BackgroundColor)>,
     mut st_q: Query<&mut Text, With<SettingsStatusText>>,
 ) {
-    let open = capture.menu_open;
+    // The main menu frees the cursor too, and is not this one.
+    let open = play.is_some_and(|p| *p.get() == PlayState::Overlay);
     if let Ok(mut vis) = menu_q.single_mut() {
         *vis = if open { Visibility::Visible } else { Visibility::Hidden };
     }

@@ -121,7 +121,7 @@ const CROUCH_LENGTH_M: f32 = 0.36;
 const BODY_RADIUS_M: f32 = 0.30;
 /// How far over the floor the eye is when crouched, and over the middle of the body when standing.
 const CROUCH_EYE_M: f32 = 1.04;
-const STAND_EYE_M: f32 = 0.68;
+pub(crate) const STAND_EYE_M: f32 = 0.68;
 
 pub fn player_walk_config() -> PlayerControlSchemeConfig {
     PlayerControlSchemeConfig {

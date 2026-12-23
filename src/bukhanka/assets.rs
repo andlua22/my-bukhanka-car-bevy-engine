@@ -1670,7 +1670,8 @@ mod tests {
         failed.sort_unstable();
         assert_eq!(failed, ["models/04_body_bukhanka.glb", "models/05_wiring_electrical.glb"]);
         assert!(!reg.vehicle_ready);
-        let text = crate::bukhanka::ui::loading_status(reg, 50.0);
+        let status = crate::bukhanka::ui::loading_status(reg, 50.0);
+        let text = crate::bukhanka::i18n::Loc::default().format(&status);
         assert!(failed.iter().all(|f| text.contains(f)), "{text}");
     }
 
