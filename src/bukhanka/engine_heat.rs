@@ -1,4 +1,4 @@
-//! The UMZ-4178's oil pressure and bearings, as plain arithmetic.
+//! The UMZ-4178's oil pressure, bearings and cooling, as plain arithmetic.
 
 use super::wear::oil_pressure_factor;
 
@@ -48,3 +48,37 @@ pub const CRANK_PARTS: [&str; 8] = [
     "Part_UMZ417_ConRod_3",
     "Part_UMZ417_ConRod_4",
 ];
+
+/// What the coolant temperature depends on.
+#[derive(Debug, Clone, Copy)]
+pub struct Cooling {
+    pub ambient_c: f32,
+    pub rpm: f32,
+    pub throttle: f32,
+    pub speed_mps: f32,
+    /// Coolant in the system, share of full.
+    pub coolant_fill: f32,
+    /// The belt turns the fan and the water pump.
+    pub belt: bool,
+    pub running: bool,
+    /// The bearings run without oil.
+    pub dry: bool,
+}
+
+/// The coolant temperature `dt` seconds later, °C. The thermostat opens to the radiator between 80
+/// and 88 °C; the fan draws harder with engine speed, and road speed adds its own air.
+pub fn coolant_step(temp_c: f32, c: &Cooling, dt: f32) -> f32 {
+    let above = temp_c - c.ambient_c;
+    // The block gives a little to the air whatever happens.
+    let (mut heat, mut loss) = (0.0, 0.003 * above);
+    if c.running {
+        heat = 0.35 + c.rpm / 3500.0 * 1.65 + c.throttle * 0.6 + if c.dry { 1.5 } else { 0.0 };
+        let x = ((temp_c - 80.0) / 8.0).clamp(0.0, 1.0);
+        let open = x * x * (3.0 - 2.0 * x);
+        let fan = if c.belt { 0.012 + 0.028 * c.rpm / 3500.0 } else { 0.006 };
+        // Down to a fifth there is nothing left to pump round.
+        let water = ((c.coolant_fill - 0.2) / 0.6).clamp(0.05, 1.0);
+        loss += open * (fan + c.speed_mps.abs() * 0.0015) * water * above;
+    }
+    (temp_c + (heat - loss) * dt).min(140.0)
+}

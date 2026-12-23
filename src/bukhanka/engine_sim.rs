@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use super::engine_heat::{CRANK_PARTS, bearing_wear_per_s, oil_pressure_bar, seized};
+use super::engine_heat::{CRANK_PARTS, Cooling, bearing_wear_per_s, coolant_step, oil_pressure_bar, seized};
 use super::assets::{
     AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
     BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind,
@@ -605,20 +605,26 @@ fn step_umz417_engine(
                 }
             }
 
-            // Coolant thermal simulation (overheats >105°C without coolant or V-belt!).
-            let cooling_eff = (fluids.coolant_liters / fluids.coolant_max_liters).clamp(0.05, 1.0)
-                * if sim.has_v_belt { 1.0 } else { 0.14 };
-            let heat_in = 0.55 + (sim.rpm / 4000.0) * 2.1 + if sim.oil_knocking { 2.8 } else { 0.0 };
-            let heat_out = ((sim.coolant_temp_c - 22.0) / 72.0).max(0.0) * (1.45 * cooling_eff + sim.veh_speed.abs() * 0.06);
-            sim.coolant_temp_c = (sim.coolant_temp_c + (heat_in - heat_out) * dt).clamp(20.0, 138.0);
-            sim.overheating = sim.coolant_temp_c > 105.0;
         }
     } else {
         sim.oil_pressure_bar = sim.oil_pressure_bar.lerp(0.0, dt * 2.5);
-        sim.coolant_temp_c = sim.coolant_temp_c.lerp(22.0, dt * 0.03);
-        sim.overheating = sim.coolant_temp_c > 105.0;
         sim.oil_knocking = false;
     }
+
+    // Heat, running or not. The garage is warmer than the weather outside it.
+    let air = if in_garage { super::climate::GARAGE_CABIN_TARGET_C } else { climate.ambient_c };
+    let cooling = Cooling {
+        ambient_c: air,
+        rpm: sim.rpm,
+        throttle: sim.throttle,
+        speed_mps: sim.veh_speed,
+        coolant_fill: fluids.coolant_liters / fluids.coolant_max_liters,
+        belt: sim.has_v_belt,
+        running: sim.running,
+        dry: sim.running && sim.oil_knocking,
+    };
+    sim.coolant_temp_c = coolant_step(sim.coolant_temp_c, &cooling, dt);
+    sim.overheating = sim.coolant_temp_c > 105.0;
 }
 
 fn step_4x4_vehicle_physics(

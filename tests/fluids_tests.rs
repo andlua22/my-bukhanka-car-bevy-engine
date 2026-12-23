@@ -4,7 +4,7 @@ use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, VehicleModule};
-use my_golf_4_car::bukhanka::engine_heat::{bearing_wear_per_s, oil_pressure_bar, seized};
+use my_golf_4_car::bukhanka::engine_heat::{Cooling, bearing_wear_per_s, coolant_step, oil_pressure_bar, seized};
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
     DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps,
@@ -253,4 +253,52 @@ fn a_seized_engine_needs_all_its_pistons_and_rods_made_good() {
     assert!(!seized(true, new));
     // One simply taken out of a sound engine does not seize it.
     assert!(!seized(false, out));
+}
+
+// ---- heat ----
+
+fn parked(ambient_c: f32, rpm: f32) -> Cooling {
+    Cooling {
+        ambient_c,
+        rpm,
+        throttle: if rpm > 1000.0 { 0.3 } else { 0.0 },
+        speed_mps: 0.0,
+        coolant_fill: 10.6 / 12.0,
+        belt: true,
+        running: true,
+        dry: false,
+    }
+}
+
+fn after(mut temp: f32, c: &Cooling, seconds: f32) -> f32 {
+    for _ in 0..(seconds / DT) as u32 {
+        temp = coolant_step(temp, c, DT);
+    }
+    temp
+}
+
+#[test]
+fn a_healthy_engine_parked_stays_between_78_and_95() {
+    for rpm in [730.0, 2500.0, 3500.0] {
+        for ambient in [-6.0, 8.0, 12.0] {
+            let c = parked(ambient, rpm);
+            let warm = after(ambient, &c, 1200.0);
+            assert!((78.0..=95.0).contains(&warm), "{warm} °C at {rpm} rpm in {ambient} °C");
+            let later = after(warm, &c, 60.0);
+            assert!((later - warm).abs() < 0.5, "still moving at {rpm} rpm: {warm} -> {later}");
+        }
+    }
+}
+
+#[test]
+fn a_broken_belt_or_an_empty_radiator_boils() {
+    for c in [
+        Cooling { belt: false, ..parked(12.0, 2500.0) },
+        Cooling { coolant_fill: 0.1, ..parked(12.0, 2500.0) },
+    ] {
+        assert!(after(85.0, &c, 180.0) > 125.0, "{c:?}");
+    }
+    // And a stopped one cools to the air around it.
+    let off = Cooling { running: false, rpm: 0.0, ..parked(-6.0, 0.0) };
+    assert!(after(90.0, &off, 1800.0) < 0.0);
 }
