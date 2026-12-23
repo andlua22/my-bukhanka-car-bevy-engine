@@ -423,14 +423,16 @@ const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
     ("Part_UMZ417_DistributorRotor", &["Part_UMZ417_DistributorCap"]),
 ];
 
-/// Switches off the proxy of a mounted part while what encloses it is mounted too, so that gearbox
-/// and engine internals are not picked through their housing. A part off the van keeps its proxy.
+/// Switches off the proxy and bolt sockets of a mounted part while what encloses it is mounted too,
+/// so that gearbox and engine internals are not picked through their housing. A part off the van
+/// keeps its proxy, and its sockets stay as `detach` left them.
 pub(crate) fn shut_enclosed_proxies(
     mut commands: Commands,
     registry: Res<BukhankaRegistry>,
     parts_q: Query<&DetachablePart>,
     children_q: Query<&Children>,
     proxies_q: Query<Has<ColliderDisabled>, With<ParsedColliderProxy>>,
+    sockets_q: Query<Has<ColliderDisabled>, With<BoltSocket>>,
     tucked_q: Query<(), With<super::storage::Tucked>>,
 ) {
     let part = |name: &str| registry.parts_by_name.get(name).copied();
@@ -443,6 +445,20 @@ pub(crate) fn shut_enclosed_proxies(
     const CASE: &str = "Part_Drive_Gearbox_4Spd";
     let state = |n: &str| part(n).and_then(|e| parts_q.get(e).ok()).map(|p| p.installed);
     let case = (CASE, mounted(CASE) && !meant_by_a_bare_hand(CASE, state, |_| true));
+    for (name, shut) in inside.clone() {
+        let Some(fitted) = part(name).and_then(|e| parts_q.get(e).ok()).filter(|p| p.installed) else {
+            continue;
+        };
+        for &socket in &fitted.required_bolts {
+            if sockets_q.get(socket).is_ok_and(|disabled| disabled != shut) {
+                if shut {
+                    commands.entity(socket).insert(ColliderDisabled);
+                } else {
+                    commands.entity(socket).remove::<ColliderDisabled>();
+                }
+            }
+        }
+    }
     for (name, shut) in inside.chain([case]) {
         // A part that is packed away stays off altogether.
         let Some(children) = part(name).filter(|&e| !tucked_q.contains(e)).and_then(|e| children_q.get(e).ok()) else {
@@ -1570,6 +1586,34 @@ mod tests {
             let side = if anchor.ends_with("_L") { 1.0 } else { -1.0 };
             assert!(at.x * side > 0.4 && at.z > 1.9, "{anchor} beam starts at {at}");
         }
+    }
+
+    /// The flywheel's bolts are inside the bellhousing: they take no crosshair until it is off.
+    #[test]
+    fn bolts_of_a_shut_in_part_are_shut_in_with_it() {
+        let mut app = loader_app(ASSETS);
+        app.add_systems(Update, shut_enclosed_proxies);
+        let started = std::time::Instant::now();
+        while !app.world().resource::<BukhankaRegistry>().vehicle_ready {
+            app.update();
+            std::thread::yield_now();
+            assert!(started.elapsed().as_secs() < 60, "the van did not load");
+        }
+        app.update();
+        app.update();
+        let part = |app: &App, name: &str| app.world().resource::<BukhankaRegistry>().parts_by_name[name];
+        let (flywheel, housing) = (part(&app, "Part_UMZ417_Flywheel"), part(&app, "Part_Drive_Bellhousing"));
+        let shut = |app: &App, of: Entity| {
+            let sockets = &app.world().get::<DetachablePart>(of).unwrap().required_bolts;
+            assert!(!sockets.is_empty());
+            sockets.iter().filter(|&&s| app.world().get::<ColliderDisabled>(s).is_some()).count()
+        };
+        let bolts = app.world().get::<DetachablePart>(flywheel).unwrap().required_bolts.len();
+        assert_eq!((shut(&app, flywheel), shut(&app, housing)), (bolts, 0));
+        app.world_mut().get_mut::<DetachablePart>(housing).unwrap().installed = false;
+        app.update();
+        app.update();
+        assert_eq!(shut(&app, flywheel), 0);
     }
 
     /// One vehicle file missing and one that is not a GLB: both are named and the van is not ready.

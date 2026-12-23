@@ -405,7 +405,13 @@ pub fn check_removal_interlock(
             .collect();
         left.sort_unstable();
         if !left.is_empty() {
-            return Err(format!("Still on the engine ({}): {}.", left.len(), engine_list(&left)));
+            // Nothing of the flywheel shows to say so while the housing is over it.
+            let hidden = if left.contains(&"Part_UMZ417_Flywheel") && installed("Part_Drive_Bellhousing") {
+                " The flywheel is inside the bellhousing."
+            } else {
+                ""
+            };
+            return Err(format!("Still on the engine ({}): {}.{hidden}", left.len(), engine_list(&left)));
         }
         let tight: usize = BLOCK_BOLTS.iter().map(|&b| bolts_tight(b)).sum();
         if tight > 0 {
