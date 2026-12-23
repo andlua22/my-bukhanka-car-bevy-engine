@@ -24,6 +24,7 @@ use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
+use super::hands::{CarryClass, can_jump, carry, look_factor, move_factor};
 use super::gearbox_sim::{PartAssemblySocket, PartCondition, case_bolt_prefix, meant_by_a_bare_hand};
 use super::shelf_items::ShopDisplay;
 use super::wear::fits_socket;
@@ -239,8 +240,7 @@ fn update_mouse_look_and_cab_cam(
     mut cursor_moved: MessageReader<CursorMoved>,
     mut prev_cursor_pos: Local<Option<Vec2>>,
     sim: Res<EngineSimState>,
-    registry: Res<BukhankaRegistry>,
-    gtf_q: Query<&GlobalTransform>,
+    hands: Res<HandsState>,
     mut player_q: Query<
         (
             Entity,
@@ -329,13 +329,14 @@ fn update_mouse_look_and_cab_cam(
             look_delta = cursor_delta;
         }
         if look_delta != Vec2::ZERO {
-            let sens = if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
+            let load = if sim.driving_mode { 1.0 } else { look_factor(hands.held_kg, hands.dragging.is_some()) };
+            let sens = load * if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
             player.yaw -= look_delta.x * sens;
             player.pitch = (player.pitch - look_delta.y * sens).clamp(-1.42, 1.42);
         }
         // Smooth keyboard look fallback when on foot.
         if !sim.driving_mode {
-            let ks = 1.9 * dt;
+            let ks = 1.9 * dt * look_factor(hands.held_kg, hands.dragging.is_some());
             if keys.pressed(KeyCode::ArrowLeft) {
                 player.yaw += ks;
             }
@@ -379,7 +380,6 @@ fn update_mouse_look_and_cab_cam(
         cam_tf.translation = Vec3::new(0.0, 0.68, 0.0);
         return;
     }
-    let _ = (registry, gtf_q);
 
     // On-foot head-bob proportional to walk speed + smooth crouch eye height.
     let horiz_speed = Vec2::new(vel.0.x, vel.0.z).length();
@@ -450,15 +450,14 @@ fn update_player_controls(
         local_move.x += 1.0;
     }
 
-    // Realistic carry-weight slowdown (carrying a 20L jerrycan or engine block weighs you down!).
-    let weight_penalty = (1.0 - (hands.carried_weight_kg / 55.0) * 0.55).clamp(0.45, 1.0);
-    let speed_mul = if keys.pressed(KeyCode::ShiftLeft) && !player.crouching {
-        1.50
-    } else if player.crouching {
-        0.54
-    } else {
-        1.0
-    } * weight_penalty;
+    let dragging = hands.dragging.is_some();
+    let speed_mul = move_factor(
+        hands.held_kg,
+        hands.carried_weight_kg,
+        dragging,
+        keys.pressed(KeyCode::ShiftLeft),
+        player.crouching,
+    );
 
     let rot = Quat::from_rotation_y(player.yaw);
     let desired_motion = (rot * local_move).normalize_or_zero() * speed_mul;
@@ -468,7 +467,7 @@ fn update_player_controls(
         desired_forward: None,
     };
 
-    if keys.pressed(KeyCode::Space) && !player.crouching {
+    if keys.pressed(KeyCode::Space) && !player.crouching && can_jump(hands.held_kg, dragging) {
         controller.action(PlayerControlScheme::Jump(Default::default()));
     }
 }
@@ -557,7 +556,7 @@ fn update_interaction_raycast(
     if let Ok(pe) = player_q.single() {
         excluded.push(pe);
     }
-    if let Some(held) = hands.main_hand {
+    if let Some(held) = hands.carried() {
         // Exclude the held part AND all its child collider/socket sensors so they never steal the crosshair ray!
         let mut stack = vec![held];
         while let Some(e) = stack.pop() {
@@ -581,13 +580,13 @@ fn update_interaction_raycast(
         held == a.part_entity || rq.names_q.get(held).is_ok_and(|n| fits_socket(n, &a.part_name))
     };
     let holding_part = hands
-        .main_hand
+        .carried()
         .and_then(|e| rq.items_q.get(e).ok())
         .is_some_and(|(p, _, _)| p.kind == WorkshopKind::VehiclePart);
     // Re-install sockets are ONLY interactable (and visible) while a part is actually in the hands,
     // and to a thing off the shelf only those that take it.
     all_hits.retain(|h| {
-        rq.asm_q.get(h.entity).map_or(true, |a| holding_part || hands.main_hand.is_some_and(|held| fits(held, a)))
+        rq.asm_q.get(h.entity).map_or(true, |a| holding_part || hands.carried().is_some_and(|held| fits(held, a)))
     });
     // The part a hit belongs to. A `Col_*` proxy is a node with a primitive child, both of them
     // sensors, so the part can be two levels up.
@@ -602,7 +601,7 @@ fn update_interaction_raycast(
     };
     // The held part's own socket wins over the others its sphere overlaps: the gears sit 4 cm
     // apart under the larger socket of the top cover.
-    let own_socket = |e: Entity| rq.asm_q.get(e).is_ok_and(|a| hands.main_hand.is_some_and(|h| fits(h, a)));
+    let own_socket = |e: Entity| rq.asm_q.get(e).is_ok_and(|a| hands.carried().is_some_and(|h| fits(h, a)));
     if all_hits.iter().any(|h| own_socket(h.entity)) {
         all_hits.retain(|h| own_socket(h.entity) || rq.asm_q.get(h.entity).is_err());
     }
@@ -1066,7 +1065,7 @@ fn update_interaction_raycast(
             return;
         }
         if let Ok(asm) = rq.asm_q.get(cur)
-            && (holding_part || hands.main_hand.is_some_and(|held| fits(held, asm)))
+            && (holding_part || hands.carried().is_some_and(|held| fits(held, asm)))
         {
             let title = socket_hint
                 .label
@@ -1257,7 +1256,8 @@ fn update_interaction_raycast(
             return;
         }
         if let Ok((item, fc_opt, sc_opt)) = rq.items_q.get(cur) {
-            let mut sub = format!("{:.1} kg  |  E: Pick up", item.weight_kg);
+            let lift = if carry(item.weight_kg) == CarryClass::Drag { "Drag" } else { "Pick up" };
+            let mut sub = format!("{:.1} kg  |  E: {lift}", item.weight_kg);
             if let Some(fc) = fc_opt {
                 sub = format!("{:.1}/{:.1} L {}  |  E: Pick up", fc.liters, fc.max_liters, fc.kind.label());
             } else if let Some(sc) = sc_opt {
@@ -3057,6 +3057,87 @@ mod tests {
         r.run(60);
         assert_eq!(r.hand(), None);
         assert!(nearest(&r) > face - 0.02, "put through the wall: {} past {face}", nearest(&r));
+    }
+
+    #[test]
+    fn a_thing_too_heavy_to_lift_is_dragged_along_the_floor() {
+        let mut r = Rig::new();
+        let origin = r.app.world_mut().spawn(Transform::IDENTITY).id();
+        r.app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(30.0, 1.0, 30.0),
+            Transform::from_xyz(-20.0, -0.5, 0.0),
+        ));
+        // An axle's weight, lying on the floor well clear of the van.
+        let at = Vec3::new(-20.0, 0.15, 0.0);
+        let axle = r
+            .app
+            .world_mut()
+            .spawn((
+                PhysicalItem {
+                    label: "Axle".to_owned(),
+                    kind: WorkshopKind::VehiclePart,
+                    weight_kg: 82.0,
+                    volume_l: 30.0,
+                    size: ItemSizeClass::Heavy,
+                    stowed_in: None,
+                    hung_on: None,
+                },
+                RigidBody::Dynamic,
+                Collider::cuboid(1.2, 0.3, 0.3),
+                Mass(82.0),
+                loose_layers(),
+                Transform::from_translation(at),
+                Visibility::default(),
+            ))
+            .id();
+        r.run(3);
+        let eye = at + Vec3::new(0.0, 1.4, 1.2);
+        let t = r.aim(origin, eye, at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(axle)), "{t:?}");
+        assert!(t.subtitle.contains("Drag"), "{t:?}");
+        r.click();
+        let hands = r.app.world().resource::<HandsState>();
+        assert_eq!((hands.main_hand, hands.dragging), (None, Some(axle)));
+        assert_eq!(*r.app.world().get::<RigidBody>(axle).unwrap(), RigidBody::Dynamic);
+
+        // The player steps a metre back: it follows, no faster than a thing is dragged.
+        r.aim(origin, eye + Vec3::Z, at + Vec3::Z);
+        let mut fastest: f32 = 0.0;
+        for _ in 0..45 {
+            r.run(1);
+            fastest = fastest.max(r.app.world().get::<LinearVelocity>(axle).unwrap().0.xz().length());
+        }
+        assert!(fastest > 0.6 && fastest < 0.82, "dragged at {fastest} m/s");
+        r.run(120);
+        let came = r.global(axle).translation.z - at.z;
+        assert!(came > 0.8, "came {came} m of 1.0");
+
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        r.run(3);
+        assert_eq!(r.app.world().resource::<HandsState>().dragging, None);
+        assert!(r.app.world().get::<crate::bukhanka::hands::Dragged>(axle).is_none());
+    }
+
+    #[test]
+    fn a_dragged_part_goes_into_its_socket() {
+        let mut r = Rig::new();
+        let mirror = r.part("Part_Body_Mirror_L");
+        let (root, at) = (r.root, DOOR + MIRROR);
+        r.loosen(mirror);
+        r.aim(root, at + OUT, at);
+        r.click();
+        assert_eq!(r.hand(), Some(mirror));
+        // As if it were too heavy for the hands.
+        r.app.world_mut().entity_mut(mirror).insert(crate::bukhanka::hands::Dragged);
+        let mut hands = r.app.world_mut().resource_mut::<HandsState>();
+        (hands.main_hand, hands.dragging, hands.drag_distance) = (None, Some(mirror), 1.4);
+        let t = r.aim(root, at + OUT, at);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.installed(mirror));
+        assert_eq!(r.app.world().resource::<HandsState>().dragging, None);
+        assert!(r.app.world().get::<crate::bukhanka::hands::Dragged>(mirror).is_none());
     }
 }
 

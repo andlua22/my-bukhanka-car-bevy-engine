@@ -990,11 +990,11 @@ fn update_socket_ghost_visuals(
     let t = time.elapsed_secs();
     let pulse = 0.99 + (t * 5.0).sin() * 0.025;
     let held_part_name = hands
-        .main_hand
+        .carried()
         .and_then(|e| parts_q.get(e).ok().map(|p| p.name.clone()));
-    let held_node = hands.main_hand.and_then(|e| gcq.names_q.get(e).ok()).map(Name::as_str);
+    let held_node = hands.carried().and_then(|e| gcq.names_q.get(e).ok()).map(Name::as_str);
     let holding_any_part = hands
-        .main_hand
+        .carried()
         .and_then(|e| items_q.get(e).ok())
         .is_some_and(|p| p.kind == WorkshopKind::VehiclePart);
 

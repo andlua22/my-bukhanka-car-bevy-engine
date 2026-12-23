@@ -31,6 +31,7 @@ use super::detach::{
     ClearOfVehicle, SOLID_LAYERS, item_material, let_go, loose_layers, pulled_back, stops_items,
 };
 use super::body_layout::DoorwayCollider;
+use super::hands::{CarryClass, Dragged, carry, drag_heavy, let_go_of_drag, start_drag};
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
@@ -252,6 +253,12 @@ impl JackState {
 pub struct HandsState {
     pub main_hand: Option<Entity>,
     pub worn_backpack: Option<Entity>,
+    /// A thing too heavy to lift that the hands pull along, and how far ahead of the player.
+    pub dragging: Option<Entity>,
+    pub drag_distance: f32,
+    /// What the hands hold, with whatever is inside it.
+    pub held_kg: f32,
+    /// The hands and the worn backpack together.
     pub carried_weight_kg: f32,
     pub use_anim_timer: f32,
     pub bolt_repeat_timer: f32,
@@ -280,6 +287,11 @@ pub enum MechanicSfx {
 }
 
 impl HandsState {
+    /// What the hands are busy with: the thing held, or the one being dragged.
+    pub fn carried(&self) -> Option<Entity> {
+        self.main_hand.or(self.dragging)
+    }
+
     pub fn notify(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
         self.toast_timer = 2.6;
@@ -354,7 +366,7 @@ impl Plugin for PhysicalInventoryPlugin {
                 )
                     .chain(),
             )
-            .add_systems(FixedUpdate, (guard_released_items, lock_resting_cargo, spill_cargo).chain())
+            .add_systems(FixedUpdate, (guard_released_items, drag_heavy, lock_resting_cargo, spill_cargo).chain())
             // Lock held item transform + Avian3D Position/Rotation AFTER PhysicsSystems::Writeback
             // and BEFORE Transform propagation so physics writeback NEVER snaps held parts back to (0,0,0)!
             .add_systems(
@@ -1417,6 +1429,16 @@ fn handle_mechanic_interactions(
         || (!engine.driving_mode && keys.just_pressed(KeyCode::KeyE));
     let interact_hold = !engine.driving_mode && (keys.pressed(KeyCode::KeyR) || mouse.pressed(MouseButton::Left));
 
+    // Both hands are on what is dragged: a click is for its socket, or lets it go.
+    if hands.dragging.is_some() && (engine.driving_mode || target.kind != InteractKind::AssemblySocket) {
+        fluids.pouring_active = false;
+        if interact_tap {
+            let_go_of_drag(&mut commands, &mut hands);
+            hands.notify("Let go.");
+        }
+        return;
+    }
+
     // With a wire in the hand, a click anywhere but on a terminal lets go of it.
     if !engine.driving_mode
         && interact_tap
@@ -1524,6 +1546,12 @@ fn handle_mechanic_interactions(
     }
 
     // Pump (`G`) or lower (`Shift+G`) the nearest placed hydraulic jack (2T Bottle, 5T Bottle, or Trolley Floor Jack)!
+    // No tool is worked with a load in both hands.
+    if keys.just_pressed(KeyCode::KeyG) && carry(hands.held_kg) != CarryClass::OneHand {
+        hands.notify("Both hands are full: set it down first.");
+        hands.push_sfx(MechanicSfx::ErrorBuzz);
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyG)
         && let Ok(cam_gtf) = cam_q.single()
     {
@@ -1768,7 +1796,7 @@ fn handle_mechanic_interactions(
                 hands.push_sfx(MechanicSfx::SwitchClick);
                 return;
             }
-            if hands.main_hand.is_some() {
+            if hands.carried().is_some() {
                 hands.notify("Hands full! Drop (Q) or pack (F) current item first.");
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
@@ -1789,6 +1817,18 @@ fn handle_mechanic_interactions(
                 }
                 if let Ok((locked, at)) = mq.cargo_q.get(t_ent) {
                     unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
+                }
+                if carry(item.weight_kg) == CarryClass::Drag {
+                    let kg = item.weight_kg;
+                    let middle = mq.coms_q.get(t_ent).map_or(Vec3::ZERO, |com| com.0);
+                    let distance = match (cam_q.single(), mq.globals_q.get(t_ent)) {
+                        (Ok(cam), Ok(at)) => cam.translation().xz().distance(at.transform_point(middle).xz()),
+                        _ => 1.4,
+                    };
+                    start_drag(&mut commands, &mut hands, t_ent, distance);
+                    hands.push_sfx(MechanicSfx::MetalDrop);
+                    hands.notify(format!("Too heavy to lift ({kg:.0} kg): walk to drag it, click or Q lets go."));
+                    return;
                 }
                 // Make held item a non-colliding Sensor AND disable sleeping so physics holds it strictly in hand!
                 commands.entity(t_ent).insert((
@@ -1977,7 +2017,7 @@ fn handle_mechanic_interactions(
                 held != asm.part_entity
                     && mq.names_q.get(held).is_ok_and(|n| interchangeable(n, &asm.part_name))
             });
-            if stand_in.is_none() && other_tyre.is_none() && spare.is_none() && hands.main_hand != Some(asm.part_entity) {
+            if stand_in.is_none() && other_tyre.is_none() && spare.is_none() && hands.carried() != Some(asm.part_entity) {
                 hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
@@ -1997,7 +2037,10 @@ fn handle_mechanic_interactions(
                 .or(spare)
                 .and_then(|_| mq.globals_q.get(part_ent).ok())
                 .map(|g| g.compute_transform());
-            commands.entity(part_ent).remove::<(CargoLocked, LooseComponents)>();
+            commands.entity(part_ent).remove::<(CargoLocked, LooseComponents, Dragged)>();
+            if hands.dragging == Some(part_ent) {
+                hands.dragging = None;
+            }
             commands.entity(part_ent).insert((
                 mount_tf,
                 Visibility::Inherited,
@@ -2545,6 +2588,12 @@ fn handle_drop_pack_backpack_keys(
         }
     }
 
+    if hands.dragging.is_some() && (keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::KeyF)) {
+        let_go_of_drag(&mut commands, &mut hands);
+        hands.notify("Let go.");
+        return;
+    }
+
     // No room where the ghost stands red: it stays in the hand.
     if keys.just_pressed(KeyCode::KeyQ)
         && !keys.pressed(KeyCode::ShiftLeft)
@@ -2854,7 +2903,10 @@ fn update_carried_weight(
 ) {
     let hand_kg = hands
         .main_hand
-        .and_then(|e| items_q.get(e).ok().map(|p| p.weight_kg))
+        .and_then(|e| {
+            let inside = conts_q.get(e).map_or(0.0, |c| c.current_kg(&items_q));
+            items_q.get(e).ok().map(|p| p.weight_kg + inside)
+        })
         .unwrap_or(0.0);
     let bag_kg = hands
         .worn_backpack
@@ -2864,5 +2916,6 @@ fn update_carried_weight(
             Some(base + inside)
         })
         .unwrap_or(0.0);
+    hands.held_kg = hand_kg;
     hands.carried_weight_kg = hand_kg + bag_kg;
 }

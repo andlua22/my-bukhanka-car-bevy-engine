@@ -12,6 +12,7 @@ pub mod engine_sim;
 pub mod environment;
 pub mod flexible_wiring;
 pub mod fluids;
+pub mod hands;
 pub mod impact_audio;
 pub mod gearbox_sim;
 pub mod inventory;

@@ -7,6 +7,7 @@ use bevy::prelude::*;
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart, HingePart};
 use super::body_layout::{CARGO_DOORWAY_Z, DoorwayCollider, FLOOR_Y};
 use super::detach::{ClearOfVehicle, Released, loose_layers};
+use super::hands::Dragged;
 use super::inventory::{PhysicalItem, SimLayer};
 use super::vehicle_mass::VehicleMassReadout;
 
@@ -125,7 +126,7 @@ pub fn lock_resting_cargo(
             &AngularInertia,
             Option<&mut Settling>,
         ),
-        Without<BukhankaRoot>,
+        (Without<BukhankaRoot>, Without<Dragged>),
     >,
 ) {
     let Some(root) = registry.root else { return };

@@ -2,6 +2,7 @@ use avian3d::prelude::LinearVelocity;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
+use super::hands::{CarryClass, carry};
 use super::assets::BukhankaRegistry;
 use super::engine_sim::EngineSimState;
 use super::flexible_wiring::HeldCable;
@@ -340,7 +341,7 @@ fn animate_fp_body_and_hands(
             }
             (pos, rot)
         } else if let Some(item) = held_item {
-            let is_heavy = item.size == ItemSizeClass::Heavy || item.weight_kg >= 8.0;
+            let is_heavy = item.size == ItemSizeClass::Heavy || carry(item.weight_kg) != CarryClass::OneHand;
             let is_pour = matches!(
                 item.kind,
                 WorkshopKind::Jerrycan20L | WorkshopKind::MotorOil5L | WorkshopKind::Coolant5L
