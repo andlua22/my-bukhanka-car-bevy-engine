@@ -1743,13 +1743,26 @@ fn handle_mechanic_interactions(
             let Ok((_, asm)) = mq.asm_q.get(t_ent) else {
                 return;
             };
-            // The spare goes on an unbolted hub in place of the wheel that was there: that wheel is
-            // put back with a fresh tyre and the spare is used up.
-            let spare = hands.main_hand.filter(|&held| {
-                asm.part_name.starts_with("Part_Wheel_Rim_")
-                    && mq.parts_q.get(held).is_ok_and(|p| p.name == "Part_Wheel_Spare")
+            // Any wheel goes where a wheel is missing. All five are alike, so what moves is the
+            // tyre's condition: the wheel of this place goes back on with what was in the hand, and
+            // the hand's wheel is left where that one lay, with its tyre.
+            let stand_in = hands.main_hand.filter(|&held| {
+                held != asm.part_entity
+                    && is_wheel(&asm.part_name)
+                    && mq.parts_q.get(held).is_ok_and(|p| is_wheel(&p.name))
             });
-            if spare.is_none() && hands.main_hand != Some(asm.part_entity) {
+            if let Some(held) = stand_in {
+                let tyred = |wheel: &str| {
+                    let tyre = registry.parts_by_name.get(&tyre_of(wheel)).and_then(|&e| mq.parts_q.get(e).ok());
+                    tyre.is_none_or(|p| p.installed)
+                };
+                if !tyred(&asm.part_name) || !mq.parts_q.get(held).is_ok_and(|p| tyred(&p.name)) {
+                    hands.notify("Both wheels need their tyres on before one can stand in for the other.");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+            }
+            if stand_in.is_none() && hands.main_hand != Some(asm.part_entity) {
                 hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
@@ -1763,7 +1776,11 @@ fn handle_mechanic_interactions(
             if let Ok(req_bolts) = mq.parts_q.get(part_ent).map(|p| p.required_bolts.clone()) {
                 cur_child_bolts = req_bolts;
             }
-            commands.entity(part_ent).remove::<LooseComponents>();
+            // Where the wheel of this place lies now is where the stand-in will be left.
+            let left_at = stand_in
+                .and_then(|_| mq.globals_q.get(part_ent).ok())
+                .map(|g| g.compute_transform());
+            commands.entity(part_ent).remove::<(CargoLocked, LooseComponents)>();
             commands.entity(part_ent).insert((
                 mount_tf,
                 Visibility::Inherited,
@@ -1806,18 +1823,14 @@ fn handle_mechanic_interactions(
             commands.entity(t_ent).despawn();
             hands.main_hand = None;
             hands.push_sfx(MechanicSfx::MetalDrop);
-            if let Some(spare) = spare {
-                if let Ok(mut t) = mq.tires_q.get_mut(part_ent) {
-                    t.punctured = false;
-                    t.leak_rate_bar_s = 0.0;
-                    t.pressure_bar = t.target_bar;
-                    t.tread_wear = 0.02;
-                    t.recompute_grip();
+            if let (Some(held), Some(at)) = (stand_in, left_at) {
+                if let Ok([mut on, mut off]) = mq.tires_q.get_many_mut([part_ent, held]) {
+                    let (was, is) = (on.tyre(), off.tyre());
+                    on.set_tyre(is);
+                    off.set_tyre(was);
                 }
-                // Out of sight and out of reach, with its tyre.
-                commands.entity(spare).insert(Visibility::Hidden);
-                commands.entity(spare).insert_recursive::<Children>(ColliderDisabled);
-                hands.notify("Swapped in Spare Wheel (2.2 bar fresh tire)! Bolt 5 lug nuts.");
+                let_go(&mut commands, held, at);
+                hands.notify("Wheel on. Bolt its nuts; the one you took off lies where it was.");
                 return;
             }
             let next = if sealed_glass { "Its rubber seal holds it." } else { "Tighten its bolts." };

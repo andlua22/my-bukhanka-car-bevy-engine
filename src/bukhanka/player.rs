@@ -2156,6 +2156,8 @@ mod tests {
         put_down(&mut r);
         assert_eq!(r.app.world().get::<Visibility>(nut), Some(&Visibility::Hidden));
         // Aimed at its tyre, far outside the rim.
+        r.app.world_mut().entity_mut(spare).insert(TireState { installed: false, ..default() });
+        r.app.world_mut().entity_mut(hub).insert(TireState { punctured: true, pressure_bar: 0.0, ..default() });
         let at = SPARE + Vec3::new(0.0, 0.0, 0.30);
         let t = r.aim(root, at + ABOVE, at);
         assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(spare)), "{t:?}");
@@ -2163,6 +2165,7 @@ mod tests {
         assert_eq!(r.hand(), Some(spare));
         assert!(r.installed(tyre));
         assert_eq!(r.app.world().get::<ChildOf>(tyre).unwrap().parent(), spare);
+        let lay = r.global(hub).translation;
         let t = r.aim(root, HUB + SIDE, HUB);
         assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
         r.click();
@@ -2171,14 +2174,12 @@ mod tests {
         assert!(r.app.world().get::<PhysicalItem>(hub).is_none(), "the wheel on the hub is no loose item");
         assert_eq!(r.app.world().get::<BoltSocket>(nut).unwrap().tightness, 0.0);
         assert_eq!(r.app.world().get::<Visibility>(nut), Some(&Visibility::Inherited));
-        assert_eq!(r.app.world().get::<Visibility>(spare), Some(&Visibility::Hidden));
-        let mut gone = vec![spare];
-        while let Some(e) = gone.pop() {
-            if r.app.world().get::<Collider>(e).is_some() {
-                assert!(r.app.world().get::<ColliderDisabled>(e).is_some(), "the used spare can still be picked");
-            }
-            gone.extend(r.app.world().get::<Children>(e).into_iter().flat_map(|c| c.iter()));
-        }
+        // The flat one is not mended: it lies where the good one's rim lay, as the new spare.
+        let state = |e| r.app.world().get::<TireState>(e).unwrap().clone();
+        assert!(!state(hub).punctured && state(hub).pressure_bar == 2.2);
+        assert!(state(spare).punctured && state(spare).pressure_bar == 0.0);
+        assert!(r.app.world().get::<PhysicalItem>(spare).is_some());
+        assert!(r.global(spare).translation.xz().distance(lay.xz()) < 0.2, "{} {lay}", r.global(spare).translation);
     }
 
     #[test]

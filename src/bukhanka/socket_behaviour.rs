@@ -1042,7 +1042,8 @@ fn update_socket_ghost_visuals(
         let dist = cam_pos.distance(sgtf.translation());
         let is_aimed = target.entity == Some(se);
         let is_match = held_part_name.as_deref() == Some(asm.part_name.as_str())
-            || (asm.part_name.starts_with("Part_Wheel_Rim_") && held_part_name.as_deref() == Some("Part_Wheel_Spare"));
+            || (super::wheels::is_wheel(&asm.part_name)
+                && held_part_name.as_deref().is_some_and(super::wheels::is_wheel));
 
         // Check prerequisite blocking reinstall!
         let blocker = if asm.part_name == "Part_UMZ417_AirFilter_Element" && installed("Part_UMZ417_AirFilter_Lid") {

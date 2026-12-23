@@ -99,7 +99,34 @@ impl Default for TireState {
     }
 }
 
+/// What makes one tyre different from another: it goes where the tyre goes.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Tyre {
+    pub compound: TireCompound,
+    pub pressure_bar: f32,
+    pub punctured: bool,
+    pub leak_rate_bar_s: f32,
+    pub tread_wear: f32,
+}
+
 impl TireState {
+    pub fn tyre(&self) -> Tyre {
+        Tyre {
+            compound: self.compound,
+            pressure_bar: self.pressure_bar,
+            punctured: self.punctured,
+            leak_rate_bar_s: self.leak_rate_bar_s,
+            tread_wear: self.tread_wear,
+        }
+    }
+
+    pub fn set_tyre(&mut self, tyre: Tyre) {
+        let Tyre { compound, pressure_bar, punctured, leak_rate_bar_s, tread_wear } = tyre;
+        (self.compound, self.pressure_bar, self.tread_wear) = (compound, pressure_bar, tread_wear);
+        (self.punctured, self.leak_rate_bar_s) = (punctured, leak_rate_bar_s);
+        self.recompute_grip();
+    }
+
     pub fn flatness(&self) -> f32 {
         (1.0 - (self.pressure_bar / self.target_bar).clamp(0.0, 1.0)).clamp(0.0, 1.0)
     }
@@ -322,6 +349,10 @@ fn attach_tire_components(
             });
             attached += 1;
         }
+    }
+    // The spare carries a tyre of its own; it is under no corner.
+    if let Some(&spare) = registry.parts_by_name.get("Part_Wheel_Spare") {
+        commands.entity(spare).insert(TireState { installed: false, ..default() });
     }
     if attached > 0 {
         state.attached_entities = true;
