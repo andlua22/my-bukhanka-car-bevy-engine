@@ -1189,6 +1189,17 @@ fn sync_held_item_transform(
     }
 }
 
+/// Opens or shuts the panel clicked, or says what holds it.
+fn click_hinge(h: &mut HingePart, cab: &CabControlsState, hands: &mut HandsState) {
+    match super::cab_controls::work_hinge(h, cab) {
+        Ok(()) => hands.push_sfx(MechanicSfx::DoorSlam),
+        Err(rem) => {
+            hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
+        }
+    }
+}
+
 /// Vertical lift of the unlatched engine doghouse cover (it is lifted straight up, not tilted).
 const ENGINE_DOGHOUSE_LIFT_M: f32 = 0.40;
 
@@ -1686,14 +1697,7 @@ fn handle_mechanic_interactions(
                 }
                 InteractKind::Hinge => {
                     if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
-                        if h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched() {
-                            let rem = cab.latched_count();
-                            hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
-                            hands.push_sfx(MechanicSfx::ErrorBuzz);
-                        } else {
-                            h.is_open = !h.is_open;
-                            hands.push_sfx(MechanicSfx::DoorSlam);
-                        }
+                        click_hinge(&mut h, &cab, &mut hands);
                     }
                 }
                 _ => {}
@@ -2265,8 +2269,12 @@ fn handle_mechanic_interactions(
 
             if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
                 // Aiming at or clicking a bolted door/doghouse/glovebox ALWAYS lights up its hinge
-                // fasteners: a panel that silently refuses to come off is unusable in a sim.
-                if let Ok(p) = mq.parts_q.get(t_ent)
+                // fasteners: a panel that silently refuses to come off is unusable in a sim. One the
+                // latches still hold says that first.
+                let latched_down =
+                    h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched();
+                if !latched_down
+                    && let Ok(p) = mq.parts_q.get(t_ent)
                     && p.installed
                     && !p.required_bolts.is_empty()
                 {
@@ -2289,23 +2297,9 @@ fn handle_mechanic_interactions(
                             "{rem}/{tot} hinge fasteners still tight — {mm}mm wrench (glowing amber). Unbolt them all, then E to lift the panel off!"
                         ));
                         hands.push_sfx(MechanicSfx::RatchetClick);
-                        // A lid and the table have no handle: the same click shuts them again.
-                        let swings_back = matches!(h.kind, HingeKind::GloveboxLid | HingeKind::FoldingTable);
-                        if !h.is_open || swings_back {
-                            h.is_open = !h.is_open;
-                            hands.push_sfx(MechanicSfx::DoorSlam);
-                        }
-                        return;
                     }
                 }
-                if h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched() {
-                    let rem = cab.latched_count();
-                    hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
-                    hands.push_sfx(MechanicSfx::ErrorBuzz);
-                } else {
-                    h.is_open = !h.is_open;
-                    hands.push_sfx(MechanicSfx::DoorSlam);
-                }
+                click_hinge(&mut h, &cab, &mut hands);
             }
         }
         InteractKind::CabControl => {

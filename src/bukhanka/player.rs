@@ -1300,6 +1300,13 @@ fn update_interaction_raycast(
                 format!("E / Click: {fold}  |  {tight_cnt}/{total_cnt} bolts tight ({bolt_mm}mm)")
             } else if is_table {
                 format!("E / Click: {fold}")
+            } else if is_doghouse {
+                let bolts = format!("{tight_cnt}/{total_cnt} base bolts tight ({bolt_mm}mm)");
+                if hinge.is_open {
+                    format!("E / Click: Close  |  {bolts}")
+                } else {
+                    format!("Unlatch 4 clips & E: Open  |  {bolts}")
+                }
             } else if tight_cnt > 0 {
                 format!(
                     "{tight_cnt}/{total_cnt} fasteners still tight ({bolt_mm}mm) — glowing bolts · E: open/close"
@@ -1309,12 +1316,6 @@ fn update_interaction_raycast(
                     "Click Handle/E: Close".to_owned()
                 } else {
                     "Click Handle/E: Open".to_owned()
-                }
-            } else if is_doghouse {
-                if hinge.is_open {
-                    "E / Click: Close  |  Unbolt 4 base bolts to remove cover".to_owned()
-                } else {
-                    "Unlatch 4 clips & E: Open  |  Unbolt 4 base bolts to remove".to_owned()
                 }
             } else if hinge.is_open {
                 "E / Click: Close".to_owned()

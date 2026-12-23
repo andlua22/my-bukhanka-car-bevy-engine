@@ -243,6 +243,15 @@ impl Plugin for CabControlsPlugin {
     }
 }
 
+/// A click on the body of a hinged panel opens or shuts it. `Err(n)`: `n` latches still hold it.
+pub fn work_hinge(h: &mut HingePart, cab: &CabControlsState) -> Result<(), usize> {
+    if h.kind == HingeKind::EngineDoghouse && !h.is_open && !cab.all_doghouse_unlatched() {
+        return Err(cab.latched_count());
+    }
+    h.is_open = !h.is_open;
+    Ok(())
+}
+
 /// Crank turns that take a door window from closed to fully down.
 pub const WINDOW_CRANK_TURNS: f32 = 5.0;
 
@@ -541,7 +550,8 @@ pub(crate) fn animate_cab_controls_and_wipers(
     fluids: Res<VehicleFluids>,
     mut ctrl_q: Query<(&CabControl, &mut Transform)>,
     mut wiper_q: Query<(&AnimWiper, &mut Transform), (Without<CabControl>, Without<PhysicalItem>)>,
-    mut hinge_q: Query<(&mut HingePart, &Transform), (Without<CabControl>, Without<AnimWiper>)>,
+    // A cover lying loose is not held down by the latches left on the van.
+    mut hinge_q: Query<(&mut HingePart, &Transform), (Without<CabControl>, Without<AnimWiper>, Without<PhysicalItem>)>,
 ) {
     let dt = time.delta_secs();
     let powered = sim.battery_volts > 9.0 && cab.ignition_pos != IgnitionPos::Off;
@@ -825,5 +835,37 @@ mod wiper_tests {
         cab.wiper_mode = WiperMode::Off;
         let (starts, _) = run(&mut cab, 3.0);
         assert!(starts.is_empty() && cab.wiper_phase == 0.0 && cab.wiper_angle < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod hinge_tests {
+    use super::*;
+
+    fn panel(kind: HingeKind) -> HingePart {
+        HingePart {
+            kind,
+            progress: 0.0,
+            is_open: false,
+            axis: Vec3::X,
+            open_angle_rad: 1.0,
+            closed_rotation: Quat::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn a_click_shuts_what_it_opened_and_latches_hold_the_cover() {
+        let mut cab = CabControlsState { doghouse_latched: [true; 4], ..default() };
+        let mut cover = panel(HingeKind::EngineDoghouse);
+        assert_eq!(work_hinge(&mut cover, &cab), Err(4));
+        assert!(!cover.is_open);
+        cab.doghouse_latched = [false; 4];
+        for kind in [HingeKind::EngineDoghouse, HingeKind::DoorFL, HingeKind::GloveboxLid] {
+            let mut h = panel(kind);
+            assert_eq!(work_hinge(&mut h, &cab), Ok(()));
+            assert!(h.is_open);
+            assert_eq!(work_hinge(&mut h, &cab), Ok(()));
+            assert!(!h.is_open);
+        }
     }
 }
