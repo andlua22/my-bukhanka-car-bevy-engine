@@ -1,6 +1,6 @@
 use avian3d::prelude::*;
 use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{
     CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight, NotShadowCaster,
     PointLightShadowMap, VolumetricLight,
@@ -222,12 +222,68 @@ fn fbm_tile(u: f32, v: f32, seed: u32) -> f32 {
         + vnoise_tile(u, v, 32, seed + 91) * 0.08
 }
 
-fn make_image(size: u32, data: Vec<u8>, srgb: bool) -> Image {
-    let fmt = if srgb {
+/// Size of the concrete, dirt and brick tiles. `normal_strength` is given for a 256 px tile.
+const TILE_PX: u32 = 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+enum MapKind {
+    Colour,
+    Normal,
+    Data,
+}
+
+/// The half-size level of a square RGBA8 map. Colour is averaged as light, not as sRGB bytes, and
+/// normals are renormalised, so distant ground keeps its brightness and its lighting.
+fn half_level(size: usize, src: &[u8], kind: MapKind, to_linear: &[f32; 256]) -> Vec<u8> {
+    let half = size / 2;
+    let mut out = Vec::with_capacity(half * half * 4);
+    for y in 0..half {
+        for x in 0..half {
+            let at = |dx: usize, dy: usize| &src[((y * 2 + dy) * size + x * 2 + dx) * 4..][..4];
+            let quad = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+            let mean = |c: usize| quad.iter().map(|p| p[c] as f32).sum::<f32>() * 0.25;
+            let rgb = match kind {
+                MapKind::Data => [mean(0), mean(1), mean(2)],
+                MapKind::Colour => std::array::from_fn(|c| {
+                    let light = quad.iter().map(|p| to_linear[p[c] as usize]).sum::<f32>() * 0.25;
+                    let srgb = if light <= 0.003_130_8 {
+                        light * 12.92
+                    } else {
+                        1.055 * light.powf(1.0 / 2.4) - 0.055
+                    };
+                    srgb * 255.0
+                }),
+                MapKind::Normal => {
+                    let n = Vec3::from_array(std::array::from_fn(|c| mean(c) / 127.5 - 1.0)).normalize_or(Vec3::Z);
+                    ((n + Vec3::ONE) * 127.5).to_array()
+                }
+            };
+            out.extend(rgb.map(|c| c.round().clamp(0.0, 255.0) as u8));
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// A repeating map with its whole mip chain, sampled with 8x anisotropy.
+fn make_image(size: u32, data: Vec<u8>, kind: MapKind) -> Image {
+    let fmt = if kind == MapKind::Colour {
         TextureFormat::Rgba8UnormSrgb
     } else {
         TextureFormat::Rgba8Unorm
     };
+    let to_linear: [f32; 256] = std::array::from_fn(|i| {
+        let c = i as f32 / 255.0;
+        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    });
+    let mut level = data.clone();
+    let mut chain = Vec::new();
+    let mut side = size as usize;
+    while side > 1 {
+        level = half_level(side, &level, kind, &to_linear);
+        chain.extend_from_slice(&level);
+        side /= 2;
+    }
     let mut img = Image::new(
         Extent3d {
             width: size,
@@ -239,9 +295,15 @@ fn make_image(size: u32, data: Vec<u8>, srgb: bool) -> Image {
         fmt,
         RenderAssetUsages::RENDER_WORLD,
     );
+    img.texture_descriptor.mip_level_count = size.ilog2() + 1;
+    img.data.as_mut().expect("just made from bytes").append(&mut chain);
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 8,
         ..default()
     });
     img
@@ -252,28 +314,40 @@ fn make_pbr_tiles(
     size: u32,
     seed: u32,
     normal_strength: f32,
-    mut sample_fn: impl FnMut(f32, f32) -> ([f32; 3], f32, f32),
+    sample_fn: impl Fn(f32, f32) -> ([f32; 3], f32, f32) + Sync,
 ) -> PbrTileSet {
     let n = size as usize;
+    // Heights change less from one texel to the next on a finer tile.
+    let normal_strength = normal_strength * size as f32 / 256.0;
     let mut albedo_buf = Vec::with_capacity(n * n * 4);
     let mut rough_buf = Vec::with_capacity(n * n * 4);
     let mut heights = vec![0.0_f32; n * n];
 
-    for y in 0..size {
-        for x in 0..size {
-            let u = x as f32 / size as f32;
-            let v = y as f32 / size as f32;
-            let (rgb, rough, h) = sample_fn(u, v);
-            heights[y as usize * n + x as usize] = h;
-            albedo_buf.extend_from_slice(&[
-                (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
-                (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
-                255,
-            ]);
-            let rv = (rough.clamp(0.04, 1.0) * 255.0) as u8;
-            rough_buf.extend_from_slice(&[255, rv, 0, 255]); // glTF metallic-roughness channel G = roughness
+    // Rows are independent, and a 1024 px tile on one core costs over a second at startup.
+    let mut samples = vec![([0.0_f32; 3], 0.0_f32, 0.0_f32); n * n];
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let rows = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk, out) in samples.chunks_mut(rows * n).enumerate() {
+            let sample_fn = &sample_fn;
+            scope.spawn(move || {
+                for (i, sample) in out.iter_mut().enumerate() {
+                    let (x, y) = (i % n, chunk * rows + i / n);
+                    *sample = sample_fn(x as f32 / size as f32, y as f32 / size as f32);
+                }
+            });
         }
+    });
+    for (i, (rgb, rough, h)) in samples.into_iter().enumerate() {
+        heights[i] = h;
+        albedo_buf.extend_from_slice(&[
+            (rgb[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgb[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgb[2].clamp(0.0, 1.0) * 255.0) as u8,
+            255,
+        ]);
+        let rv = (rough.clamp(0.04, 1.0) * 255.0) as u8;
+        rough_buf.extend_from_slice(&[255, rv, 0, 255]); // glTF metallic-roughness channel G = roughness
     }
 
     let mut norm_buf = Vec::with_capacity(n * n * 4);
@@ -297,9 +371,9 @@ fn make_pbr_tiles(
 
     let _ = seed;
     PbrTileSet {
-        albedo: images.add(make_image(size, albedo_buf, true)),
-        normal: images.add(make_image(size, norm_buf, false)),
-        roughness: images.add(make_image(size, rough_buf, false)),
+        albedo: images.add(make_image(size, albedo_buf, MapKind::Colour)),
+        normal: images.add(make_image(size, norm_buf, MapKind::Normal)),
+        roughness: images.add(make_image(size, rough_buf, MapKind::Data)),
     }
 }
 
@@ -402,8 +476,9 @@ fn setup_garage_and_yard(
     ));
 
     // Procedural tileable PBR maps (albedo + normal + roughness).
-    let concrete_tiles = make_pbr_tiles(&mut images, 256, 101, 2.2, |u, v| {
-        let base = fbm_tile(u, v, 101);
+    let concrete_tiles = make_pbr_tiles(&mut images, TILE_PX, 101, 2.2, |u, v| {
+        let grain = vnoise_tile(u, v, 256, 1201) - 0.5;
+        let base = fbm_tile(u, v, 101) + grain * 0.10;
         let crack = (vnoise_tile(u, v, 12, 511) - 0.5).abs();
         let crack_dark = if crack < 0.022 { 0.48 } else { 1.0 };
         let oil_blotch = ((fbm_tile(u + 0.17, v + 0.31, 709) - 0.62) * 3.8).clamp(0.0, 1.0);
@@ -411,7 +486,7 @@ fn setup_garage_and_yard(
         let rough = (0.86 - oil_blotch * 0.42 + (1.0 - crack_dark) * 0.12).clamp(0.22, 0.96);
         ([g, g * 0.98, g * 0.94], rough, base * crack_dark)
     });
-    let brick_tiles = make_pbr_tiles(&mut images, 256, 202, 3.6, |u, v| {
+    let brick_tiles = make_pbr_tiles(&mut images, TILE_PX, 202, 3.6, |u, v| {
         let rows = 8.0;
         let cols = 4.0;
         let ry = (v * rows).floor();
@@ -419,7 +494,7 @@ fn setup_garage_and_yard(
         let offset = if (ry as i32) % 2 == 0 { 0.0 } else { 0.5 };
         let fx = (u * cols + offset).fract();
         let mortar = fx < 0.045 || fy < 0.095;
-        let n = fbm_tile(u, v, 202);
+        let n = fbm_tile(u, v, 202) + (vnoise_tile(u, v, 256, 1202) - 0.5) * 0.10;
         if mortar {
             ([0.42 + n * 0.08, 0.40 + n * 0.07, 0.37 + n * 0.06], 0.95, 0.15)
         } else {
@@ -427,8 +502,8 @@ fn setup_garage_and_yard(
             ([0.45 + brick_var + n * 0.08, 0.28 + brick_var * 0.55 + n * 0.06, 0.21 + brick_var * 0.4], 0.88, 0.82 + n * 0.18)
         }
     });
-    let dirt_tiles = make_pbr_tiles(&mut images, 256, 303, 3.1, |u, v| {
-        let n = fbm_tile(u, v, 303);
+    let dirt_tiles = make_pbr_tiles(&mut images, TILE_PX, 303, 3.1, |u, v| {
+        let n = fbm_tile(u, v, 303) + (vnoise_tile(u, v, 256, 1303) - 0.5) * 0.12;
         let pebble = vnoise_tile(u, v, 40, 887);
         let h = n * 0.72 + pebble * 0.28;
         let r = 0.62 + h * 0.22;
@@ -1167,6 +1242,35 @@ mod tests {
             .add_systems(Startup, setup_garage_and_yard);
         app.update();
         app
+    }
+
+    #[test]
+    fn ground_and_wall_tiles_are_1024_px_with_mips_and_anisotropy() {
+        let app = built_yard();
+        let images = app.world().resource::<Assets<Image>>();
+        let large: Vec<&Image> = images.iter().map(|(_, i)| i).filter(|i| i.width() == 1024).collect();
+        assert_eq!(large.len(), 9, "albedo, normal and roughness for concrete, dirt and brick");
+        let chain_bytes: usize = (0..11).map(|level| (1024usize >> level).pow(2) * 4).sum();
+        for image in large {
+            assert_eq!(image.texture_descriptor.mip_level_count, 11);
+            assert_eq!(image.data.as_ref().unwrap().len(), chain_bytes);
+            let ImageSampler::Descriptor(sampler) = &image.sampler else { panic!("default sampler") };
+            assert_eq!(sampler.anisotropy_clamp, 8);
+        }
+    }
+
+    #[test]
+    fn mips_average_light_and_keep_normals_unit_length() {
+        let lut: [f32; 256] = std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        let checker = [[0, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255], [0, 0, 0, 255]].concat();
+        // Half black, half white is half the light, which is 188 in sRGB and not 128.
+        assert_eq!(half_level(2, &checker, MapKind::Colour, &lut)[..3], [188, 188, 188]);
+        let tilted = [[218, 128, 218, 255], [38, 128, 218, 255]].concat().repeat(2);
+        let n = half_level(2, &tilted, MapKind::Normal, &lut);
+        assert_eq!(n[..3], [128, 128, 255]);
     }
 
     #[test]
