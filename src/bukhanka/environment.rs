@@ -82,11 +82,15 @@ pub struct MudPatchZones {
     pub zones: Vec<(Vec2, f32)>,
 }
 
+/// The garage and the concrete apron in front of it: flat, and counted as sheltered.
+pub fn on_garage_pad(x: f32, z: f32) -> bool {
+    x.abs() < 6.4 && z > -6.6 && z < 12.2
+}
+
 /// Exact world-space height query matching the uneven outdoor terrain & pit cutout.
 pub fn terrain_height_at(x: f32, z: f32) -> f32 {
     // Keep the garage interior, inspection pit apron, and driveway completely flat.
-    let in_garage_pad = x.abs() < 6.4 && z > -6.6 && z < 12.2;
-    if in_garage_pad {
+    if on_garage_pad(x, z) {
         return 0.0;
     }
 

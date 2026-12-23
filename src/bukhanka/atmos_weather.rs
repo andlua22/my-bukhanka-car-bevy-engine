@@ -3,6 +3,9 @@ use bevy::prelude::*;
 use bevy_atmos::weather::Weather;
 use bevy_atmos::{AtmosCamera, AtmosPlugin, LookSet, knobs};
 
+use super::engine_sim::EngineSimState;
+use super::environment::on_garage_pad;
+
 /// The player camera's volumetric settings.
 pub fn camera_volumetrics() -> VolumetricFog {
     VolumetricFog {
@@ -79,6 +82,30 @@ impl Default for AtmosControlState {
     }
 }
 
+/// How wet the van's paint is, 0..1. The weather's own wetness is that of the open ground, which
+/// would soak a van standing under the garage roof.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct VanWetness(pub f32);
+
+/// A minute of rain soaks the paint; it takes three to dry. Nothing falls on the garage pad.
+pub fn van_wetness_step(wet: f32, rain: f32, position: Vec3, dt: f32) -> f32 {
+    let rained_on = rain > 0.05 && !on_garage_pad(position.x, position.z);
+    let rate = if rained_on { 1.0 / 60.0 } else { -1.0 / 180.0 };
+    (wet + rate * dt).clamp(0.0, 1.0)
+}
+
+fn soak_the_van(
+    time: Res<Time>,
+    weather: Res<Weather>,
+    sim: Res<EngineSimState>,
+    mut van: ResMut<VanWetness>,
+) {
+    let next = van_wetness_step(van.0, weather.rain, sim.veh_pos, time.delta_secs());
+    if next != van.0 {
+        van.0 = next;
+    }
+}
+
 /// Stores original dry roughness/color on Bukhanka exterior materials so rain wets them smoothly.
 #[derive(Component, Clone, Copy)]
 pub struct RainReactiveSurface {
@@ -94,6 +121,7 @@ pub struct AtmosWeatherPlugin;
 impl Plugin for AtmosWeatherPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AtmosControlState>()
+            .init_resource::<VanWetness>()
             .add_plugins(AtmosPlugin::new("bukhanka_yard", "looks"))
             .add_systems(Startup, seed_atmos_knobs)
             .add_systems(
@@ -102,7 +130,7 @@ impl Plugin for AtmosWeatherPlugin {
                     sync_controls_to_atmos.before(LookSet),
                     release_clock.after(LookSet),
                     apply_fog_toggle.after(LookSet),
-                    sync_rain_gloss_on_bukhanka,
+                    (soak_the_van, sync_rain_gloss_on_bukhanka).chain(),
                     apply_graphics_toggles,
                 ),
             );
@@ -264,13 +292,17 @@ fn apply_fog_toggle(
 }
 
 fn sync_rain_gloss_on_bukhanka(
-    weather: Res<Weather>,
+    van: Res<VanWetness>,
     mut last_w: Local<f32>,
+    added: Query<(), Added<RainReactiveSurface>>,
     reactive_q: Query<(&RainReactiveSurface, &MeshMaterial3d<StandardMaterial>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let w = weather.wetness.clamp(0.0, 1.0);
-    if (w - *last_w).abs() < 0.008 {
+    let w = van.0;
+    // Small steps are not worth re-uploading materials, except to finish dry or fully wet, and a
+    // surface that has just appeared needs the current value.
+    let settled = (w == 0.0 || w == 1.0) && w != *last_w;
+    if added.is_empty() && !settled && (w - *last_w).abs() < 0.008 {
         return;
     }
     *last_w = w;
@@ -330,6 +362,49 @@ mod tests {
         app.update();
         assert!(knobs::is_set("time.hour"), "a stopped clock keeps its hour");
         knobs::set("time.hour", None);
+    }
+
+    #[test]
+    fn the_van_soaks_outdoors_and_stays_dry_on_the_garage_pad() {
+        let inside = Vec3::new(0.0, 0.0, 8.0);
+        let outside = Vec3::new(0.0, 0.0, 20.0);
+        let after = |mut wet: f32, rain: f32, at: Vec3, seconds: u32| {
+            for _ in 0..seconds * 10 {
+                wet = van_wetness_step(wet, rain, at, 0.1);
+            }
+            wet
+        };
+        assert!((after(0.0, 0.88, outside, 30) - 0.5).abs() < 0.01);
+        assert_eq!(after(0.0, 0.88, outside, 61), 1.0);
+        assert_eq!(after(0.0, 0.88, inside, 120), 0.0);
+        assert!((after(1.0, 0.88, inside, 90) - 0.5).abs() < 0.01, "it dries under the roof");
+        assert!((after(1.0, 0.0, outside, 90) - 0.5).abs() < 0.01, "it dries when the rain stops");
+    }
+
+    #[test]
+    fn a_surface_added_while_the_van_is_wet_is_wet() {
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<StandardMaterial>()
+            .insert_resource(VanWetness(1.0))
+            .add_systems(Update, sync_rain_gloss_on_bukhanka);
+        app.update();
+        let material = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            perceptual_roughness: 0.5,
+            ..default()
+        });
+        app.world_mut().spawn((
+            MeshMaterial3d(material.clone()),
+            RainReactiveSurface {
+                base_roughness: 0.5,
+                base_clearcoat: 0.4,
+                base_clearcoat_rough: 0.2,
+                base_color: LinearRgba::WHITE,
+            },
+        ));
+        app.update();
+        let materials = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(materials.get(&material).unwrap().perceptual_roughness < 0.2);
     }
 
     #[test]
