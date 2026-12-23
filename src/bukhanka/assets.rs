@@ -132,7 +132,6 @@ impl BoltSocket {
 pub struct WiringConnector {
     pub name: String,
     pub circuit: &'static str,
-    pub connected: bool,
 }
 
 /// Wire harness bundle parsed from `Harness_*`.
@@ -898,7 +897,6 @@ pub(crate) fn on_module_scene_ready(
                 WiringConnector {
                     name: n.to_owned(),
                     circuit: classify_circuit(n),
-                    connected: true,
                 },
                 Sensor,
                 CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),

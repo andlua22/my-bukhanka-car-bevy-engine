@@ -22,6 +22,7 @@ use super::body_layout as layout;
 use super::cab_controls::CabControl;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
+use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
 use super::gearbox_sim::{PartAssemblySocket, PartCondition};
 use super::inventory::{
@@ -474,6 +475,9 @@ struct RaycastWorldQueries<'w, 's> {
     tires_q: Query<'w, 's, &'static super::tire_physics::TireState>,
     bolts_q: Query<'w, 's, &'static BoltSocket>,
     conns_q: Query<'w, 's, &'static WiringConnector>,
+    plugs_q: Query<'w, 's, &'static CablePlug>,
+    harness: Res<'w, Harness>,
+    held_cable: Res<'w, HeldCable>,
     items_q: Query<'w, 's, (&'static PhysicalItem, Option<&'static FluidContainer>, Option<&'static StorageContainer>)>,
     hinges_q: Query<'w, 's, &'static HingePart>,
     ctrls_q: Query<'w, 's, &'static CabControl>,
@@ -679,6 +683,9 @@ fn update_interaction_raycast(
         .filter(|_| !sim.driving_mode)
         .and_then(|inv| layout::partition_in_view(cam_local, inv.transform_vector3(*dir).normalize_or_zero()));
     all_hits.retain(|h| wall.is_none_or(|w| h.distance <= w));
+    // An empty terminal is only there for a wire in the hand: otherwise what it sits on is meant.
+    let holding_wire = rq.held_cable.held.is_some();
+    all_hits.retain(|h| holding_wire || rq.conns_q.get(h.entity).map_or(true, |c| rq.harness.occupied(&c.name)));
     let doghouse_accessible = rq.registry.doghouse.is_none_or(|de| {
         let open = rq.hinges_q.get(de).is_ok_and(|h| h.progress > 0.35);
         let removed = rq.parts_q.get(de).is_ok_and(|(p, _)| !p.installed);
@@ -746,6 +753,8 @@ fn update_interaction_raycast(
     let mut first_hard_prio: Option<(Entity, f32)> = None;
     let mut first_soft_prio: Option<(Entity, f32)> = None;
     let mut best_bolt: Option<(Entity, f32, f32, f32)> = None; // (ent, score, perp_dist, ray_t)
+    // Terminals crowd together: of those under the crosshair, the one nearest its middle.
+    let mut best_wire: Option<(Entity, f32)> = None; // (ent, perp_dist)
     for h in &all_hits {
         if occlude && solid_blocked {
             break;
@@ -769,6 +778,10 @@ fn update_interaction_raycast(
                     if can_reach_name(&conn.name) {
                         kind_prio = Some((c, 1, true));
                     }
+                    break;
+                }
+                if rq.plugs_q.contains(c) {
+                    kind_prio = Some((c, 1, true));
                     break;
                 }
                 if rq.fpts_q.get(c).is_ok() {
@@ -800,6 +813,14 @@ fn update_interaction_raycast(
                         }
                     }
                     1 => {
+                        let wire = rq.conns_q.contains(ent) || rq.plugs_q.contains(ent);
+                        if wire && let Ok(at) = rq.gtf_q.get(ent) {
+                            let delta = at.translation() - origin;
+                            let perp = (delta - *dir * delta.dot(*dir)).length();
+                            if best_wire.is_none_or(|(_, best)| perp < best) {
+                                best_wire = Some((ent, perp));
+                            }
+                        }
                         if first_soft_prio.is_none() {
                             first_soft_prio = Some((ent, h.distance));
                         }
@@ -844,6 +865,13 @@ fn update_interaction_raycast(
             // Real solid collider (garage wall, floor, workbench, dropped item) — nothing behind it is reachable.
             solid_blocked = true;
         }
+    }
+
+    if let Some((first, d)) = first_soft_prio
+        && let Some((wire, _)) = best_wire
+        && (rq.conns_q.contains(first) || rq.plugs_q.contains(first))
+    {
+        first_soft_prio = Some((wire, d));
     }
 
     let prioritized = if let Some((hard_ent, hard_d)) = first_hard_prio {
@@ -1184,14 +1212,32 @@ fn update_interaction_raycast(
             };
             return;
         }
+        if let Ok(plug) = rq.plugs_q.get(cur) {
+            *target = InteractionTarget {
+                entity: Some(cur),
+                title: format!("{} wire", cable_label(plug.cable)),
+                subtitle: "Hanging loose | E: Pick up".to_owned(),
+                kind: InteractKind::Connector,
+            };
+            return;
+        }
         if let Ok(conn) = rq.conns_q.get(cur) {
-            if !can_reach_name(&conn.name) {
+            let bare = rq.held_cable.held.is_none() && !rq.harness.occupied(&conn.name);
+            if bare || !can_reach_name(&conn.name) {
                 continue;
             }
+            let action = if let Some(end) = rq.held_cable.held {
+                format!("E: Push the {} wire on here", cable_label(end.cable))
+            } else {
+                match rq.harness.ends_at(&conn.name).count() {
+                    1 => "E: Pull the wire off".to_owned(),
+                    n => format!("{n} wires | E: Pull off the one you look along"),
+                }
+            };
             *target = InteractionTarget {
                 entity: Some(cur),
                 title: short_label(&conn.name),
-                subtitle: format!("{} | {}", conn.circuit, if conn.connected { "Connected (E: Unplug)" } else { "DISCONNECTED (E: Connect)" }),
+                subtitle: format!("{} | {action}", conn.circuit),
                 kind: InteractKind::Connector,
             };
             return;
@@ -2568,5 +2614,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_wire_end_is_pulled_off_and_pushed_onto_another_terminal() {
+        use crate::bukhanka::flexible_wiring::{Harness, HeldCable};
+        let mut r = Rig::new();
+        let names = ["Conn_Dist_1", "Conn_SparkPlug_1", "Conn_SparkPlug_2"];
+        let spots = [0.0, 0.5, 1.0].map(|z| Vec3::new(-8.0, 1.0, z));
+        let [dist, one, two] = std::array::from_fn(|i| {
+            let conn = r
+                .app
+                .world_mut()
+                .spawn((
+                    WiringConnector { name: names[i].to_owned(), circuit: "Ignition" },
+                    Transform::from_translation(spots[i]),
+                    Visibility::default(),
+                    Sensor,
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                    Collider::sphere(0.055),
+                    ChildOf(r.root),
+                ))
+                .id();
+            r.app.world_mut().resource_mut::<BukhankaRegistry>().connectors_by_name.insert(names[i].to_owned(), conn);
+            conn
+        });
+        r.run(3);
+        let look = |r: &mut Rig, i: usize| r.aim(r.root, spots[i] + Vec3::new(-0.8, 0.0, 0.0), spots[i]);
+        let harness = |r: &Rig| r.app.world().resource::<Harness>().clone();
+        let holding = |r: &Rig| r.app.world().resource::<HeldCable>().held.is_some();
+
+        let t = look(&mut r, 1);
+        assert_eq!((t.kind, t.entity), (InteractKind::Connector, Some(one)), "{t:?}");
+        r.click();
+        assert!(holding(&r) && !harness(&r).made("Conn_Dist_1", "Conn_SparkPlug_1"));
+
+        // Another lead sits on the second plug: the held one is refused and stays in the hand.
+        let t = look(&mut r, 2);
+        assert_eq!(t.entity, Some(two), "{t:?}");
+        r.click();
+        assert!(holding(&r));
+
+        // A click on nothing lets go, and the bare terminal is then nothing to aim at.
+        r.aim(r.root, Vec3::new(-9.0, 1.5, -6.0), Vec3::new(-12.0, 1.5, -6.0));
+        r.click();
+        assert!(!holding(&r));
+        assert_eq!(harness(&r).loose_count(), 1);
+        let t = look(&mut r, 1);
+        assert_ne!(t.kind, InteractKind::Connector, "{t:?}");
+
+        // Lead 2 comes off its plug and goes onto the bare one.
+        look(&mut r, 2);
+        r.click();
+        assert!(holding(&r), "nothing pulled off plug 2");
+        let t = look(&mut r, 1);
+        assert_eq!(t.entity, Some(one), "{t:?}");
+        r.click();
+        assert!(!holding(&r));
+        assert!(!harness(&r).made("Conn_Dist_2", "Conn_SparkPlug_2"));
+        // The distributor end of lead 2 is not in this rig, so ask by the plug it is on now.
+        assert_eq!(harness(&r).ends_at("Conn_SparkPlug_1").count(), 1);
+        assert_eq!(look(&mut r, 0).entity, Some(dist));
     }
 }

@@ -472,6 +472,7 @@ fn emit_engine_and_tire_particles(
     sim: Res<EngineSimState>,
     fluids: Res<VehicleFluids>,
     registry: Res<BukhankaRegistry>,
+    wiring: Res<super::flexible_wiring::FlexibleWiringState>,
     gtf_q: Query<&GlobalTransform>,
     assets: Res<EffectsAssets>,
     mut acc: Local<f32>,
@@ -527,6 +528,24 @@ fn emit_engine_and_tire_particles(
             MeshMaterial3d(assets.smoke_white.clone()),
             Transform::from_translation(steam_pos).with_scale(Vec3::splat(0.95)),
         ));
+    }
+
+    // A live lead hanging off the engine snaps a spark from its end.
+    for &sp in &wiring.live_sparks {
+        for k in 0..2 {
+            let ang = t * 13.0 + k as f32 * 3.1;
+            commands.spawn((
+                PuffParticle {
+                    vel: Vec3::new(ang.cos() * 0.5, 0.25, ang.sin() * 0.5),
+                    age: 0.0,
+                    max_age: 0.12,
+                    grow: -2.0,
+                },
+                Mesh3d(assets.spark_mesh.clone()),
+                MeshMaterial3d(assets.spark_mat.clone()),
+                Transform::from_translation(sp).with_scale(Vec3::splat(0.6)),
+            ));
+        }
     }
 
     if sim.spark_wire_short && sim.starter_cranking {

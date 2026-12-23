@@ -2,10 +2,11 @@ use bevy::prelude::*;
 
 use super::assets::{
     AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
-    BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind, WiringConnector,
+    BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind,
 };
 use super::environment::{MudPatchZones, is_in_mud};
-use super::fluids::VehicleFluids;
+use super::fluids::{FuelTankSelect, VehicleFluids};
+use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +72,8 @@ pub struct EngineSimState {
     // Diagnostic blocker text if engine fails to start.
     pub missing_reason: String,
     pub has_v_belt: bool,
+    /// The alternator turns and its cable reaches the battery.
+    pub charging: bool,
     pub spark_wire_short: bool,
     pub cab_toggle_cooldown: f32,
     pub air_filter_ok: f32,
@@ -125,6 +128,7 @@ impl Default for EngineSimState {
 
             missing_reason: String::new(),
             has_v_belt: true,
+            charging: true,
             spark_wire_short: false,
             cab_toggle_cooldown: 0.0,
             air_filter_ok: 1.0,
@@ -150,7 +154,7 @@ pub struct EngineSimPlugin;
 
 impl Plugin for EngineSimPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<EngineSimState>().add_systems(
+        app.init_resource::<EngineSimState>().init_resource::<Harness>().add_systems(
             Update,
             (
                 handle_driving_inputs,
@@ -179,11 +183,11 @@ pub fn needle_rotation(rest: Quat, value: f32) -> Quat {
 }
 
 /// Current through the ammeter, A. Positive charges the battery.
-pub fn ammeter_amps(ignition_on: bool, cranking: bool, running: bool, has_v_belt: bool) -> f32 {
+pub fn ammeter_amps(ignition_on: bool, cranking: bool, running: bool, charging: bool) -> f32 {
     if cranking {
         -25.0
     } else if running {
-        if has_v_belt { 10.0 } else { -10.0 }
+        if charging { 10.0 } else { -10.0 }
     } else if ignition_on {
         -5.0
     } else {
@@ -202,7 +206,7 @@ pub fn gauge_value(kind: GaugeKind, sim: &EngineSimState, fuel: f32) -> f32 {
         GaugeKind::Oil => on(sim.oil_pressure_bar / 6.0),
         GaugeKind::Fuel => on(fuel),
         GaugeKind::Ammeter => {
-            let amps = ammeter_amps(sim.ignition_on, sim.starter_cranking, sim.running, sim.has_v_belt);
+            let amps = ammeter_amps(sim.ignition_on, sim.starter_cranking, sim.running, sim.charging);
             (amps + 30.0) / 60.0
         }
     };
@@ -316,7 +320,7 @@ fn step_umz417_engine(
     mut fluids: ResMut<VehicleFluids>,
     registry: Res<BukhankaRegistry>,
     mut parts_q: Query<(&DetachablePart, Option<&mut PartCondition>)>,
-    conns_q: Query<&WiringConnector>,
+    harness: Res<Harness>,
     bolts_q: Query<&BoltSocket>,
 ) {
     let dt = time.delta_secs().min(0.05);
@@ -336,17 +340,15 @@ fn step_umz417_engine(
             .and_then(|e| parts_q.get(*e).ok())
             .and_then(|(p, c)| if p.installed { Some(c.as_ref().map(|x| x.condition).unwrap_or(1.0)) } else { None })
     };
-    let conn_ok = |name: &str| {
-        registry
-            .connectors_by_name
-            .get(name)
-            .and_then(|e| conns_q.get(*e).ok())
-            .is_none_or(|c| c.connected)
-    };
-
-    let has_battery = part_ok("Part_Elec_Battery_12V") && conn_ok("Conn_Battery_Pos") && conn_ok("Conn_Battery_Neg");
+    let has_battery = part_ok("Part_Elec_Battery_12V")
+        && harness.made("Conn_Battery_Pos", "Conn_Starter")
+        && harness.made("Conn_Battery_Neg", GROUND);
+    let reversed = harness.made("Conn_Battery_Neg", "Conn_Starter") && harness.made("Conn_Battery_Pos", GROUND);
+    let shorted = harness.made("Conn_Battery_Pos", "Conn_Battery_Neg");
     let has_starter = part_ok("Part_UMZ417_Starter");
-    let has_coil = part_ok("Part_UMZ417_IgnitionCoil") && conn_ok("Conn_Coil_HV");
+    let has_coil = part_ok("Part_UMZ417_IgnitionCoil")
+        && harness.made("Conn_Coil_HV", "Conn_Dist_Center")
+        && harness.made("Conn_Coil_Low", "Conn_FuseBox");
     let has_dist_body = part_ok("Part_UMZ417_Distributor");
     let has_dist_cap = part_ok("Part_UMZ417_DistributorCap");
     let dist_rotor_cond = part_cond("Part_UMZ417_DistributorRotor");
@@ -362,22 +364,26 @@ fn step_umz417_engine(
     let mut missing_sparks = 0u8;
     for i in 1..=4 {
         let plug_cond = part_cond(&format!("Part_UMZ417_SparkPlug_{i}"));
-        if plug_cond.is_none_or(|c| c < 0.15) || !conn_ok(&format!("Conn_SparkPlug_{i}")) {
+        let lead = harness.made(&format!("Conn_Dist_{i}"), &format!("Conn_SparkPlug_{i}"));
+        if plug_cond.is_none_or(|c| c < 0.15) || !lead {
             missing_sparks += 1;
         }
     }
     sim.misfire_count = missing_sparks;
-    sim.spark_wire_short = !conn_ok("Conn_Battery_Pos")
+    sim.charging = sim.has_v_belt && harness.made("Conn_Alternator", "Conn_Battery_Pos");
+    sim.spark_wire_short = shorted
         || bolts_q.iter().any(|b| b.name.contains("Battery") && b.tightness < 0.35);
 
     sim.missing_reason = if sim.seized {
         "ENGINE SEIZED (Zero oil overheat)!".to_owned()
+    } else if reversed {
+        "Battery is connected backwards!".to_owned()
     } else if !has_battery {
         "Check 12V Battery & cables!".to_owned()
     } else if !has_starter {
         "Missing Starter motor!".to_owned()
     } else if !has_coil {
-        "Missing Ignition Coil / HV wire!".to_owned()
+        "Missing Ignition Coil or its wires!".to_owned()
     } else if !has_dist_body || !has_dist_cap {
         "Missing Distributor or Distributor Cap!".to_owned()
     } else if dist_rotor_cond.is_none_or(|c| c < 0.08) {
@@ -426,6 +432,10 @@ fn step_umz417_engine(
     });
     sim.cabin_temp_c = climate.cabin_c;
     sim.windshield_frost = climate.windshield_frost;
+
+    if shorted {
+        sim.battery_volts = (sim.battery_volts - dt * 2.0).max(0.0);
+    }
 
     if sim.starter_cranking && has_battery && has_starter && !sim.seized {
         // A cold battery sags harder and recovers slower.
@@ -477,7 +487,7 @@ fn step_umz417_engine(
             }
 
             // Charging system if V-belt installed.
-            sim.battery_volts = sim.battery_volts.lerp(if sim.has_v_belt { 13.8 } else { 11.7 }, dt * 0.8);
+            sim.battery_volts = sim.battery_volts.lerp(if sim.charging { 13.8 } else { 11.7 }, dt * 0.8);
 
             // Live oil pressure (bar): drops to zero when oil pan is dry or oil filter severely clogged!
             let oil_ratio = (fluids.oil_liters / 3.5).clamp(0.0, 1.0);
@@ -560,6 +570,7 @@ fn animate_vehicle_mechanisms(
     mut levers_q: Query<(&AnimLever, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
     mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<super::inventory::PhysicalItem>)>,
     registry: Res<BukhankaRegistry>,
+    harness: Res<Harness>,
     mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
 ) {
     let dt = time.delta_secs().min(0.05);
@@ -608,7 +619,13 @@ fn animate_vehicle_mechanisms(
     }
 
     // Dashboard gauge needles.
-    let fuel = fluids.active_fuel_liters() / fluids.fuel_tank_max;
+    let sender = match fluids.fuel_valve {
+        FuelTankSelect::Left => Some("Conn_FuelSender_L_Plug"),
+        FuelTankSelect::Right => Some("Conn_FuelSender_R_Plug"),
+        FuelTankSelect::Off => None,
+    };
+    let wired = sender.is_some_and(|s| harness.made("Conn_FuseBox", s));
+    let fuel = if wired { fluids.active_fuel_liters() / fluids.fuel_tank_max } else { 0.0 };
     for (mut n, mut tf) in &mut needles_q {
         let target = gauge_value(n.kind, &sim, fuel);
         n.shown += (target - n.shown) * (dt * GAUGE_SMOOTHING_PER_S).min(1.0);

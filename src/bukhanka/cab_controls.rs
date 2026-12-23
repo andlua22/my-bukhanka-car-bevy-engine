@@ -4,6 +4,7 @@ use super::assets::{
     BukhankaRegistry, BukhankaRoot, DetachablePart, HingeKind, HingePart, VehicleHeadlightSpot,
 };
 use super::engine_sim::EngineSimState;
+use super::flexible_wiring::Harness;
 use super::fluids::VehicleFluids;
 use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
 
@@ -182,7 +183,7 @@ pub struct CabControlsPlugin;
 
 impl Plugin for CabControlsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CabControlsState>().add_systems(
+        app.init_resource::<CabControlsState>().init_resource::<Harness>().add_systems(
             Update,
             (
                 spawn_cab_and_rear_lights,
@@ -647,10 +648,11 @@ fn animate_pedals(
 fn sync_cab_and_tail_lights(
     cab: Res<CabControlsState>,
     sim: Res<EngineSimState>,
+    harness: Res<Harness>,
     mut cabin_q: Query<&mut PointLight, (With<CabinCeilingLight>, Without<DashBacklightLight>, Without<VehicleTaillightPoint>)>,
     mut dash_q: Query<&mut PointLight, (With<DashBacklightLight>, Without<CabinCeilingLight>, Without<VehicleTaillightPoint>)>,
-    mut tail_q: Query<&mut PointLight, (With<VehicleTaillightPoint>, Without<CabinCeilingLight>, Without<DashBacklightLight>)>,
-    mut spots_q: Query<&mut SpotLight, With<VehicleHeadlightSpot>>,
+    mut tail_q: Query<(&mut PointLight, &Transform), (With<VehicleTaillightPoint>, Without<CabinCeilingLight>, Without<DashBacklightLight>)>,
+    mut spots_q: Query<(&mut SpotLight, &Transform), With<VehicleHeadlightSpot>>,
 ) {
     let has_12v = sim.battery_volts > 9.2;
     let cabin_on = has_12v && cab.cabin_light_on && (cab.ignition_pos != IgnitionPos::Off || true);
@@ -670,12 +672,17 @@ fn sync_cab_and_tail_lights(
             0.0
         };
     }
-    for mut l in &mut tail_q {
-        l.intensity = if lights_on { 55_000.0 } else { 0.0 };
+    // A lamp burns when the wire of its own side reaches it: the headlight wire "L" runs to +X,
+    // the tail lamp wire "L" to -X.
+    let wired = |plug: &str| harness.made("Conn_FuseBox", plug);
+    for (mut l, at) in &mut tail_q {
+        let plug = if at.translation.x < 0.0 { "Conn_Taillight_L" } else { "Conn_Taillight_R" };
+        l.intensity = if lights_on && wired(plug) { 55_000.0 } else { 0.0 };
     }
     // Keep SpotLight synced cleanly when battery voltage sags or ignition cuts out.
-    for mut s in &mut spots_q {
-        s.intensity = if lights_on { 420_000.0 } else { 0.0 };
+    for (mut s, at) in &mut spots_q {
+        let plug = if at.translation.x > 0.0 { "Conn_Headlight_L" } else { "Conn_Headlight_R" };
+        s.intensity = if lights_on && wired(plug) { 420_000.0 } else { 0.0 };
     }
 }
 

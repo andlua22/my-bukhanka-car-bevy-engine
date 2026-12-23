@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use super::assets::BukhankaRegistry;
 use super::engine_sim::EngineSimState;
-use super::flexible_wiring::FlexibleWiringState;
+use super::flexible_wiring::HeldCable;
 use super::inventory::{HandsState, ItemSizeClass, PhysicalItem, WorkshopKind};
 use super::player::{FirstPersonPlayer, PlayerCamera};
 
@@ -240,7 +240,7 @@ fn animate_fp_body_and_hands(
     time: Res<Time>,
     sim: Res<EngineSimState>,
     hands: Res<HandsState>,
-    wiring: Res<FlexibleWiringState>,
+    held_cable: Res<HeldCable>,
     registry: Res<BukhankaRegistry>,
     _unused: Local<f32>,
     items_q: Query<&PhysicalItem>,
@@ -380,7 +380,7 @@ fn animate_fp_body_and_hands(
                 let rot = Quat::from_euler(EulerRot::XYZ, -0.35, 0.25, 0.10);
                 (pos, rot)
             }
-        } else if wiring.disconnected_count > 0 && !arm.is_left {
+        } else if held_cable.held.is_some() && !arm.is_left {
             // Right hand reaches slightly forward while holding/routing an unplugged wire!
             let pos = Vec3::new(0.24 + breath_x, -0.24 + breath_y, -0.52);
             let rot = Quat::from_euler(EulerRot::XYZ, -0.05, -0.22, 0.0);

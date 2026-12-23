@@ -12,6 +12,10 @@ use super::bolts::{LooseFastener, pullable, spawn_fastener};
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
+use super::flexible_wiring::{
+    CableEnd, CablePlug, DynamicWireCable, FlexibleWiringState, Harness, HeldCable, HeldEnd, cable_label,
+    nearest_end, terminal_name,
+};
 use super::impact_audio::QuietFor;
 use super::fluids::{
     FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
@@ -325,6 +329,8 @@ impl Plugin for PhysicalInventoryPlugin {
             .init_resource::<JackState>()
             .init_resource::<InteractionTarget>()
             .init_resource::<super::vehicle_mass::VehicleMassReadout>()
+            .init_resource::<Harness>()
+            .init_resource::<HeldCable>()
             .add_systems(
                 Update,
                 (
@@ -1030,7 +1036,12 @@ struct MechQueries<'w, 's> {
     items_q: Query<'w, 's, (&'static mut PhysicalItem, Option<&'static mut FluidContainer>, Option<&'static mut Visibility>, Option<&'static mut Transform>)>,
     bolts_q: Query<'w, 's, (&'static mut BoltSocket, Option<&'static Children>)>,
     bolt_tf_q: Query<'w, 's, &'static mut Transform, (Without<PhysicalItem>, Without<SpillDecal>)>,
-    conns_q: Query<'w, 's, &'static mut WiringConnector>,
+    conns_q: Query<'w, 's, &'static WiringConnector>,
+    harness: ResMut<'w, Harness>,
+    held_cable: ResMut<'w, HeldCable>,
+    wiring: Option<Res<'w, FlexibleWiringState>>,
+    cables_q: Query<'w, 's, &'static DynamicWireCable>,
+    plugs_q: Query<'w, 's, &'static CablePlug>,
     hinges_q: Query<'w, 's, &'static mut HingePart>,
     gates_q: Query<'w, 's, &'static mut GarageGate>,
     hooks_q: Query<'w, 's, (&'static mut WorkLampHook, &'static GlobalTransform)>,
@@ -1050,6 +1061,84 @@ struct MechQueries<'w, 's> {
     library: Res<'w, FastenerLibrary>,
     meshes: Res<'w, Assets<Mesh>>,
     globals_q: Query<'w, 's, &'static GlobalTransform>,
+}
+
+/// A click on a terminal or on a hanging plug: pull one wire end off, take up a loose one, or
+/// push the held one on.
+fn handle_wire_click(
+    target: Entity,
+    mq: &mut MechQueries,
+    hands: &mut HandsState,
+    registry: &BukhankaRegistry,
+    camera: Option<&GlobalTransform>,
+) {
+    let terminal = mq.conns_q.get(target).ok().and_then(|c| terminal_name(&c.name));
+    let short = |t: &str| t.trim_start_matches("Conn_").replace('_', " ");
+    if let Some(end) = mq.held_cable.held {
+        let Some(terminal) = terminal else {
+            return;
+        };
+        // How far apart the two terminals would be, whatever way the van stands.
+        let world = |t: &str| {
+            let node = registry.connectors_by_name.get(t)?;
+            Some(mq.globals_q.get(*node).ok()?.translation())
+        };
+        let span = mq
+            .harness
+            .at(end.cable, if end.end == CableEnd::A { CableEnd::B } else { CableEnd::A })
+            .and_then(|other| Some(world(other)?.distance(world(terminal)?)));
+        let reach = mq.wiring.as_ref().map_or(f32::INFINITY, |w| w.reach(end.cable));
+        let result = if span.is_some_and(|d| d > reach) {
+            Err("The wire is too short to reach there.")
+        } else {
+            mq.harness.plug(end, terminal)
+        };
+        match result {
+            Ok(()) => {
+                mq.held_cable.held = None;
+                hands.notify(format!("{} wire pushed onto {}.", cable_label(end.cable), short(terminal)));
+                hands.push_sfx(MechanicSfx::SwitchClick);
+            }
+            Err(why) => {
+                hands.notify(why);
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+            }
+        }
+        return;
+    }
+    if hands.main_hand.is_some() {
+        hands.notify("Hands full! Put the item down (Q) to handle a wire.");
+        hands.push_sfx(MechanicSfx::ErrorBuzz);
+        return;
+    }
+    let end = match mq.plugs_q.get(target) {
+        Ok(plug) => Some(HeldEnd { cable: plug.cable, end: plug.end }),
+        Err(_) => terminal.and_then(|t| {
+            let into_van = registry.root.and_then(|r| mq.globals_q.get(r).ok()).map(|g| g.affine().inverse());
+            let (origin, dir) = match (camera, into_van) {
+                (Some(cam), Some(into_van)) => (
+                    into_van.transform_point3(cam.translation()),
+                    into_van.transform_vector3(cam.forward().as_vec3()).normalize_or_zero(),
+                ),
+                _ => (Vec3::ZERO, Vec3::ZERO),
+            };
+            nearest_end(mq.harness.ends_at(t), mq.cables_q.iter(), origin, dir)
+        }),
+    };
+    let Some(end) = end else {
+        return;
+    };
+    match mq.harness.pull(end) {
+        Ok(()) => {
+            mq.held_cable.held = Some(end);
+            hands.notify(format!("Holding the {} wire. Aim at a terminal to push it on.", cable_label(end.cable)));
+            hands.push_sfx(MechanicSfx::SwitchClick);
+        }
+        Err(why) => {
+            hands.notify(why);
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
+        }
+    }
 }
 
 /// Chains in the hand go over a tyred wheel; Shift with empty hands takes them off again. True when
@@ -1278,6 +1367,16 @@ fn handle_mechanic_interactions(
     let interact_tap = mouse.just_pressed(MouseButton::Left)
         || (!engine.driving_mode && keys.just_pressed(KeyCode::KeyE));
     let interact_hold = !engine.driving_mode && (keys.pressed(KeyCode::KeyR) || mouse.pressed(MouseButton::Left));
+
+    // With a wire in the hand, a click anywhere but on a terminal lets go of it.
+    if !engine.driving_mode
+        && interact_tap
+        && target.kind != InteractKind::Connector
+        && mq.held_cable.held.take().is_some()
+    {
+        hands.notify("Let go of the wire.");
+        return;
+    }
 
     // Allow clicking CabControls, Hinges & FuelValve while seated in the driver seat!
     if engine.driving_mode {
@@ -1983,17 +2082,7 @@ fn handle_mechanic_interactions(
         InteractKind::Bolt => {
             // Handled above with continuous hold-to-turn & thread extraction.
         }
-        InteractKind::Connector => {
-            if let Ok(mut conn) = mq.conns_q.get_mut(t_ent) {
-                conn.connected = !conn.connected;
-                hands.push_sfx(MechanicSfx::SwitchClick);
-                hands.notify(format!(
-                    "{}: {}",
-                    conn.name.trim_start_matches("Conn_"),
-                    if conn.connected { "Connected" } else { "Disconnected" }
-                ));
-            }
-        }
+        InteractKind::Connector => handle_wire_click(t_ent, &mut mq, &mut hands, &registry, cam_q.single().ok()),
         InteractKind::FluidPoint => {
             if target.title.contains("Drain Plug") {
                 if held_kind == Some(WorkshopKind::Wrench(17)) || held_kind == Some(WorkshopKind::Wrench(19)) {
@@ -2270,9 +2359,13 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
-    (rest_q, cargo_q): (Query<&RestPose>, Query<(&CargoLocked, &GlobalTransform)>),
+    (rest_q, cargo_q, mut held_cable): (Query<&RestPose>, Query<(&CargoLocked, &GlobalTransform)>, ResMut<HeldCable>),
 ) {
     if !capture.captured || engine.driving_mode {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyQ) && held_cable.held.take().is_some() {
+        hands.notify("Let go of the wire.");
         return;
     }
 
