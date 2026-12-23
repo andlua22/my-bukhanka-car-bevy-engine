@@ -782,7 +782,7 @@ fn update_jack_placement_preview(
     preview.active = true;
     preview.valid = valid;
     preview.world_pos = world_pt + Vec3::new(0.0, 0.015, 0.0);
-    preview.world_rot = Quat::from_rotation_y(yaw);
+    preview.world_rot = super::jacks::standing(hit.normal, yaw);
     preview.corner = corner;
     preview.lift_axle_pair = pair;
     preview.zone_label = if slope_ok { zlabel } else { "Steep Slope" };

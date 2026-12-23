@@ -1495,8 +1495,10 @@ fn handle_mechanic_interactions(
             hands.push_sfx(MechanicSfx::ErrorBuzz);
             return;
         }
+        // A stood jack is fixed where it was put until it is picked up: as a free body, any
+        // overlap with the ground threw the long trolley jack out from under the van.
         commands.entity(held_ent).remove::<Sensor>().insert((
-            RigidBody::Dynamic,
+            RigidBody::Static,
             Position(mq.jack_preview.world_pos),
             Rotation(mq.jack_preview.world_rot),
             loose_layers(),

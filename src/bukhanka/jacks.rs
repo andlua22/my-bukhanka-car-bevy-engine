@@ -31,6 +31,12 @@ fn stiffness(kind: JackKind) -> (f32, f32) {
     }
 }
 
+/// How a jack stands on ground with this normal: flat on it. Stood level on a slope the long
+/// trolley jack starts half buried, and the solver throws it out.
+pub fn standing(normal: Vec3, yaw: f32) -> Quat {
+    Quat::from_rotation_arc(Vec3::Y, normal) * Quat::from_rotation_y(yaw)
+}
+
 /// Which wheel a jack standing at `local`, in the van's frame, lifts: one corner, or for the
 /// trolley jack under a differential the whole axle (`Some(true)` is the front one).
 pub fn under(local: Vec3, kind: JackKind) -> Option<(Option<WheelCorner>, Option<bool>)> {
@@ -54,6 +60,7 @@ pub fn step_jacks(
     mut jacks: ResMut<JackState>,
     mut hands: ResMut<HandsState>,
     jack_tf: Query<&Transform, Without<BukhankaRoot>>,
+    mut commands: Commands,
     mut body_q: Query<(&Position, &Rotation, Forces), With<BukhankaRoot>>,
 ) {
     let Some(root) = registry.root else { return };
@@ -84,6 +91,8 @@ pub fn step_jacks(
         let point = pos + rot * saddle;
         if Vec2::new(point.x - at.x, point.z - at.z).length() > SLIDE_OFF_M {
             jack.release();
+            // Nothing stands on it any more: it can be knocked over again.
+            commands.entity(jack.entity).insert(RigidBody::Dynamic);
             hands.notify("The van slid off the jack!");
             hands.push_sfx(MechanicSfx::DoorSlam);
             continue;
