@@ -327,6 +327,13 @@ pub struct FluidDroplet {
     pub age: f32,
 }
 
+/// When a drop last reached a slick, seconds since start.
+#[derive(Component)]
+struct LastFed(f32);
+
+/// A slick fed this lately has a leak over it and is not folded into another.
+const PUDDLE_FRESH_S: f32 = 5.0;
+
 /// Organic feathered glossy wet puddle decal grown by falling droplets (cleanable with `Item_Rag`).
 #[derive(Component, Debug, Clone)]
 pub struct SpillDecal {
@@ -1002,13 +1009,14 @@ fn simulate_droplets_and_puddles(
     time: Res<Time>,
     mut drops: Query<(Entity, &mut FluidDroplet, &mut Transform)>,
     mut pans: Query<(Entity, &GlobalTransform, &mut FluidContainer), With<OilDrainPanMarker>>,
-    mut puddles: Query<(Entity, &mut SpillDecal, &mut Transform), Without<FluidDroplet>>,
+    mut puddles: Query<(Entity, &mut SpillDecal, &mut Transform, Option<&mut LastFed>), Without<FluidDroplet>>,
     assets: Res<FluidAssets>,
     mut puddle_counter: Local<u32>,
-    // Litres in each pan of something other than what it is named for.
-    mut odd: Local<HashMap<Entity, f32>>,
+    // Litres in each pan of something other than what it is named for, and what it held in all
+    // when that was counted.
+    mut odd: Local<HashMap<Entity, (f32, f32)>>,
 ) {
-    let dt = time.delta_secs();
+    let (dt, now) = (time.delta_secs(), time.elapsed_secs());
     // What reaches the floor this frame, run together before any slick is looked for: one spawned
     // now is not in the query until the next.
     let mut landed: Vec<(FluidKind, Vec3, f32)> = Vec::new();
@@ -1042,7 +1050,11 @@ fn simulate_droplets_and_puddles(
             if horiz < 0.25 && at.y <= pp.y + 0.14 && above >= pp.y - 0.06 {
                 let take = drop.volume_l.min(pan.max_liters - pan.liters).max(0.0);
                 if take > 0.0 {
-                    let other = odd.entry(pan_ent).or_default();
+                    let (other, held) = odd.entry(pan_ent).or_default();
+                    // What was poured off since took its share of each with it.
+                    if pan.liters < *held {
+                        *other *= pan.liters / *held;
+                    }
                     if pan.liters <= 0.001 {
                         (pan.kind, *other) = (drop.kind, 0.0);
                     } else if pan.kind != drop.kind {
@@ -1052,6 +1064,7 @@ fn simulate_droplets_and_puddles(
                     if *other * 2.0 > pan.liters {
                         (pan.kind, *other) = (drop.kind, pan.liters - *other);
                     }
+                    *held = pan.liters;
                 }
                 // What does not fit runs over the rim.
                 land(drop.kind, at.x, at.z, drop.volume_l - take);
@@ -1075,13 +1088,19 @@ fn simulate_droplets_and_puddles(
         // The nearest slick of this fluid that is close enough to run into.
         let home = puddles
             .iter()
-            .filter(|(e, spill, ptf)| !gone.contains(e) && spill.kind == kind && ptf.translation.distance(at) < PUDDLE_MERGE_M)
-            .map(|(e, _, ptf)| (e, ptf.translation.distance(at)))
+            .filter(|(e, spill, ptf, _)| !gone.contains(e) && spill.kind == kind && ptf.translation.distance(at) < PUDDLE_MERGE_M)
+            .map(|(e, _, ptf, _)| (e, ptf.translation.distance(at)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(e, _)| e);
         if let Some(home) = home
-            && let Ok((_, mut spill, mut ptf)) = puddles.get_mut(home)
+            && let Ok((_, mut spill, mut ptf, fed)) = puddles.get_mut(home)
         {
+            match fed {
+                Some(mut fed) => fed.0 = now,
+                None => {
+                    commands.entity(home).insert(LastFed(now));
+                }
+            }
             spill.litres += litres;
             spill.radius = puddle_radius(spill.litres);
             ptf.scale = slick_scale(spill.radius, spill.aspect);
@@ -1096,16 +1115,18 @@ fn simulate_droplets_and_puddles(
         if count >= PUDDLES_MAX {
             let live = || puddles.iter().filter(|(e, ..)| !gone.contains(e));
             let fold = live()
-                .filter_map(|(e, spill, ptf)| {
+                .filter_map(|(e, spill, ptf, fed)| {
                     let like = live()
-                        .filter(|(other, s, _)| *other != e && s.kind == spill.kind)
-                        .map(|(other, _, o)| (other, o.translation.distance(ptf.translation)))
+                        .filter(|(other, s, ..)| *other != e && s.kind == spill.kind)
+                        .map(|(other, _, o, _)| (other, o.translation.distance(ptf.translation)))
                         .min_by(|a, b| a.1.total_cmp(&b.1))?;
-                    Some((e, like.0, spill.litres))
+                    let fresh = fed.is_some_and(|f| now - f.0 < PUDDLE_FRESH_S);
+                    Some((e, like.0, spill.litres, fresh))
                 })
-                .min_by(|a, b| a.2.total_cmp(&b.2));
-            if let Some((small, like, extra)) = fold
-                && let Ok((_, mut spill, mut ptf)) = puddles.get_mut(like)
+                // Those with no leak over them first, the smallest of them.
+                .min_by(|a, b| a.3.cmp(&b.3).then(a.2.total_cmp(&b.2)));
+            if let Some((small, like, extra, _)) = fold
+                && let Ok((_, mut spill, mut ptf, _)) = puddles.get_mut(like)
             {
                 spill.litres += extra;
                 spill.radius = puddle_radius(spill.litres);
@@ -1132,6 +1153,7 @@ fn simulate_droplets_and_puddles(
         commands.spawn((
             Name::new(format!("FluidSpill_{kind:?}")),
             SpillDecal { kind, litres, radius, aspect },
+            LastFed(now),
             Mesh3d(assets.puddle_mesh.clone()),
             MeshMaterial3d(mat),
             Sensor,

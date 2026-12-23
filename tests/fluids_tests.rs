@@ -164,6 +164,39 @@ fn a_pan_is_named_for_what_it_mostly_holds() {
     assert_eq!(kind(&app), FluidKind::MotorOil);
     add(&mut app, FluidKind::Coolant, 4.2);
     assert_eq!(kind(&app), FluidKind::Coolant);
+    // Poured nearly all away, it is still mostly coolant, and takes a little oil without a new name.
+    app.world_mut().get_mut::<FluidContainer>(pan).unwrap().liters = 0.5;
+    add(&mut app, FluidKind::MotorOil, 0.01);
+    assert_eq!(kind(&app), FluidKind::Coolant);
+    add(&mut app, FluidKind::MotorOil, 0.5);
+    assert_eq!(kind(&app), FluidKind::MotorOil);
+}
+
+#[test]
+fn two_leaks_with_every_slick_in_use_each_keep_their_own() {
+    let mut app = yard();
+    for i in 0..24 {
+        let kind = if i % 2 == 0 { FluidKind::MotorOil } else { FluidKind::Gasoline };
+        drip(&mut app, kind, Vec3::new(3.0 * i as f32, 0.05, 40.0), 0.05);
+    }
+    run(&mut app, 8.0);
+    let (fuel_at, oil_at) = (Vec3::new(0.0, 0.05, -30.0), Vec3::new(20.0, 0.05, -30.0));
+    for _ in 0..10 {
+        drip(&mut app, FluidKind::Gasoline, fuel_at, 0.002);
+        run(&mut app, 0.2);
+        drip(&mut app, FluidKind::MotorOil, oil_at, 0.002);
+        run(&mut app, 0.2);
+    }
+    for at in [fuel_at, oil_at] {
+        let under: Vec<f32> = app
+            .world_mut()
+            .query::<(&SpillDecal, &Transform)>()
+            .iter(app.world())
+            .filter(|(_, t)| Vec2::new(t.translation.x - at.x, t.translation.z - at.z).length() < 0.1)
+            .map(|(s, _)| s.litres)
+            .collect();
+        assert!(under.len() == 1 && (under[0] - 0.02).abs() < 1e-4, "{under:?} under {at}");
+    }
 }
 
 #[test]
