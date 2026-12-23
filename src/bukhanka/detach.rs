@@ -350,7 +350,8 @@ pub fn detach_part(
 
 /// Lets a held body go at `at`, to fall and collide with the world and other items.
 pub fn let_go(commands: &mut Commands, entity: Entity, at: Transform) {
-    commands.entity(entity).remove::<(Sensor, SleepingDisabled)>().insert((
+    // Whatever it was clear of before, it has to clear the van again from here.
+    commands.entity(entity).remove::<(Sensor, SleepingDisabled, Released, ClearOfVehicle)>().insert((
         RigidBody::Dynamic,
         at,
         Position(at.translation),
