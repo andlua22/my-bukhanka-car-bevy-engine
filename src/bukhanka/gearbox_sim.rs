@@ -100,8 +100,7 @@ fn in_the_way(part: &str, state: impl Fn(&str) -> Option<bool>) -> Vec<&'static 
 }
 
 fn listed(parts: &[&str]) -> String {
-    let names: Vec<String> =
-        parts.iter().map(|n| n.trim_start_matches("Part_Drive_").replace("Gearbox_", "").replace('_', " ")).collect();
+    let names: Vec<String> = parts.iter().map(|n| super::player::short_label(&n.replace("Gearbox_", ""))).collect();
     names.join(", ")
 }
 
@@ -171,7 +170,8 @@ pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Opti
     if let Some((_, covers)) = ENCLOSED_ENGINE_PARTS.iter().find(|(n, _)| *n == part)
         && covers.iter().all(|&c| on(c))
     {
-        return Some(format!("Take off first: {}.", listed(covers)));
+        // Any one of them off lets the part in.
+        return Some(format!("Take off first: {}.", listed(covers).replace(", ", " or ")));
     }
     if part != CASE && STRIP_ORDER.iter().any(|rank| rank.contains(&part)) && state(CASE) == Some(false) {
         return Some("Fit the gearbox case first!".to_owned());
@@ -663,7 +663,9 @@ mod tests {
     fn a_part_does_not_go_in_behind_its_covers() {
         let with = |off: &'static [&str]| move |n: &str| Some(!off.contains(&n));
         let refused = install_blocker("Part_UMZ417_Flywheel", with(&["Part_UMZ417_Flywheel"]));
-        assert!(refused.is_some_and(|m| m.contains("Bellhousing")));
+        assert_eq!(refused.as_deref(), Some("Take off first: Bellhousing."));
+        let piston = install_blocker("Part_UMZ417_Piston_1", with(&["Part_UMZ417_Piston_1"]));
+        assert_eq!(piston.as_deref(), Some("Take off first: CylinderHead or OilPan."));
         let off = &["Part_UMZ417_Flywheel", "Part_Drive_Bellhousing"];
         assert_eq!(install_blocker("Part_UMZ417_Flywheel", with(off)), None);
         assert!(install_blocker("Part_UMZ417_RockerShaft", with(&["Part_UMZ417_RockerShaft"])).is_some());
