@@ -1398,14 +1398,16 @@ fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
     let Some(mesh) = bolt.bolt_entity else { return };
     let Ok(at) = mq.globals_q.get(mesh) else { return };
-    hands.stroke = None;
     bolt.occupied = false;
+    let size = bolt.size();
     commands.entity(mesh).insert(Visibility::Hidden);
     let at = at.compute_transform().with_scale(Vec3::ONE);
-    spawn_fastener(commands, &mq.library, &mq.meshes, bolt.size(), at, at.rotation * Vec3::Y * 0.3);
+    spawn_fastener(commands, &mq.library, &mq.meshes, size, at, at.rotation * Vec3::Y * 0.3);
+    settle_stroke(hands, mq);
+    hands.stroke = None;
     hands.use_anim_timer = 0.26;
     hands.push_sfx(MechanicSfx::RatchetClick);
-    hands.notify(format!("Drew out the {} mm bolt — it dropped", bolt.size()));
+    hands.notify(format!("Drew out the {size} mm bolt — it dropped"));
 }
 
 /// Puts a bolt from the hand into an empty socket of its size, finger-loose.
@@ -1442,6 +1444,15 @@ fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq:
     hands.notify(format!("Fitted a {} mm bolt — tighten it", bolt.size()));
 }
 
+/// A stroke cut short leaves its bolt where its tightness says.
+fn settle_stroke(hands: &HandsState, mq: &mut MechQueries) {
+    if let Some(last) = hands.stroke
+        && let Ok((bolt, _)) = mq.bolts_q.get(last.socket)
+    {
+        sync_bolt_mesh_transform(bolt, &mut mq.bolt_tf_q);
+    }
+}
+
 /// Sets the held tool to work on a bolt; `work_the_tool` shows it.
 fn start_stroke(hands: &mut HandsState, socket: Entity, (from, to): (f32, f32), loosening: bool, slipped: bool) {
     hands.stroke = hands.main_hand.map(|tool| ToolStroke { tool, socket, t: 0.0, from, to, loosening, slipped });
@@ -1468,8 +1479,10 @@ fn apply_bolt_turn(
     let fit = tool_fits(held_kind, &bolt);
     if fit == Fit::WrongSize {
         // It goes on the head and slips round it.
-        start_stroke(hands, bolt_ent, (bolt.tightness, bolt.tightness), loosening, true);
-        hands.notify(format!("It slips: this head is {} mm.", bolt.wrench_mm));
+        let (tightness, mm) = (bolt.tightness, bolt.wrench_mm);
+        settle_stroke(hands, mq);
+        start_stroke(hands, bolt_ent, (tightness, tightness), loosening, true);
+        hands.notify(format!("It slips: this head is {mm} mm."));
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return BoltTurn::Slipped;
     }
@@ -1512,12 +1525,7 @@ fn apply_bolt_turn(
         return BoltTurn::Refused;
     }
 
-    // A stroke cut short leaves the other bolt where its tightness says.
-    if let Some(last) = hands.stroke.filter(|s| s.socket != bolt_ent) {
-        if let Ok((other, _)) = mq.bolts_q.get(last.socket) {
-            sync_bolt_mesh_transform(other, &mut mq.bolt_tf_q);
-        }
-    }
+    settle_stroke(hands, mq);
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
         return BoltTurn::Refused;
     };

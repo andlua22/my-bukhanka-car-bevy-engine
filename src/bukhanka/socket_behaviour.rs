@@ -74,6 +74,8 @@ struct GhostMeshChild;
 #[derive(Component, Default)]
 struct MirroredGhostSource {
     entity: Option<Entity>,
+    /// A ratchet with a socket on it is the same thing looking different.
+    kind: Option<WorkshopKind>,
 }
 
 /// Where a held item/part will land when the player presses `Q` (floor, workbench, cargo bay, ground).
@@ -944,8 +946,8 @@ fn update_surface_place_preview(
     preview.valid = valid;
     let tint = if valid { &assets.mat_cyan } else { &assets.mat_red };
 
-    if src.entity != Some(held_ent) {
-        src.entity = Some(held_ent);
+    if src.entity != Some(held_ent) || src.kind != Some(item.kind) {
+        (src.entity, src.kind) = (Some(held_ent), Some(item.kind));
         let fb_scale = if item.kind == WorkshopKind::VehiclePart {
             part_socket_spec(&item.label).1
         } else {

@@ -3959,6 +3959,8 @@ mod tests {
         *r.app.world_mut().get_mut::<Transform>(socket).unwrap() = Transform::from_translation(spot);
         r.run(2);
         r.app.world_mut().entity_mut(socket).insert((RigidBody::Static, CollisionLayers::new(SimLayer::Item, [SimLayer::World])));
+        // It lay somewhere clear of the van. On the ratchet that says nothing about where it goes next.
+        r.app.world_mut().entity_mut(socket).insert(crate::bukhanka::detach::ClearOfVehicle);
         r.run(3);
         let t = r.aim(origin, spot + Vec3::new(0.0, 0.5, 0.4), spot);
         assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(socket)), "{t:?}");
@@ -3969,6 +3971,7 @@ mod tests {
         assert!((item(&r, ratchet).weight_kg - 0.63).abs() < 1e-5);
         assert_eq!(r.app.world().get::<ChildOf>(socket).unwrap().parent(), ratchet);
         assert!(r.app.world().get::<RigidBody>(socket).is_none());
+        assert!(r.app.world().get::<crate::bukhanka::detach::ClearOfVehicle>(socket).is_none());
         assert!(r.app.world().get::<ColliderDisabled>(socket).is_some());
         assert_eq!(item(&r, socket).stowed_in, Some(ratchet));
         let head = |r: &Rig| r.app.world().get::<ToolAnchors>(ratchet).unwrap().head.unwrap().translation;

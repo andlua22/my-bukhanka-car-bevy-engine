@@ -7,7 +7,8 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::assets::BoltSocket;
-use super::detach::loose_layers;
+use super::body_layout::DoorwayCollider;
+use super::detach::{ClearOfVehicle, Released, SOLID_LAYERS, loose_layers, pulled_back, stops_items};
 use super::inventory::{HandsState, PhysicalItem, WorkshopKind};
 use super::player::PlayerCamera;
 
@@ -121,7 +122,11 @@ pub fn fit_socket(
     let bare_head = anchors.head;
     anchors.head = Some(Transform::from_translation(DRIVE - Vec3::Y * (2.0 * reach)));
     // The body goes first: a child with one of its own would be a second thing in the hand.
-    commands.entity(socket).remove::<(RigidBody, Sensor, SleepingDisabled, LinearVelocity, AngularVelocity)>();
+    // With it what it knew about the van: taken off again, it has to get clear of it anew.
+    commands
+        .entity(socket)
+        .remove::<(RigidBody, Sensor, SleepingDisabled, LinearVelocity, AngularVelocity)>()
+        .remove::<(Released, ClearOfVehicle)>();
     commands.entity(socket).insert_recursive::<Children>(ColliderDisabled).insert((
         ChildOf(ratchet),
         Transform::from_translation(DRIVE - Vec3::Y * reach).with_rotation(Quat::from_rotation_z(PI)),
@@ -171,6 +176,10 @@ pub fn take_socket_off(
     cam_q: Query<&GlobalTransform, With<PlayerCamera>>,
     mut items: Query<&mut PhysicalItem>,
     mut fitted_q: Query<(&FittedSocket, &mut ToolAnchors)>,
+    spatial: SpatialQuery,
+    colliders_q: Query<&Collider>,
+    sensors_q: Query<(), With<Sensor>>,
+    doorways_q: Query<&DoorwayCollider>,
 ) {
     if !keys.just_pressed(KeyCode::KeyH) {
         return;
@@ -178,7 +187,13 @@ pub fn take_socket_off(
     let Some(ratchet) = hands.main_hand else { return };
     let (Ok((fitted, mut anchors)), Ok(cam)) = (fitted_q.get_mut(ratchet), cam_q.single()) else { return };
     let Ok([mut tool, mut part]) = items.get_many_mut([ratchet, fitted.socket]) else { return };
-    let at = Transform::from_translation(cam.transform_point(Vec3::new(0.1, -0.25, -0.45)));
+    let mut at = Transform::from_translation(cam.transform_point(Vec3::new(0.1, -0.25, -0.45)));
+    // Not on the far side of a wall.
+    if let Ok(collider) = colliders_q.get(fitted.socket) {
+        let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
+        let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+        at.translation = pulled_back(&spatial, collider, cam.translation(), at.translation, at.rotation, &filter, &solid);
+    }
     drop_socket(&mut commands, (ratchet, &mut tool, &mut anchors, *fitted), &mut part, at);
 }
 
