@@ -1,6 +1,5 @@
 //! The main menu: a panel on the left third over the live world, while the camera goes round the van.
 
-use std::ffi::OsString;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +17,7 @@ use crate::bukhanka::i18n::LocKey;
 use crate::bukhanka::inventory::InteractionTarget;
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
 use crate::bukhanka::player_character::FpSegment;
+use crate::bukhanka::settings::data_dir;
 use crate::bukhanka::state::AppState;
 
 /// Where the saved game is, if there is a place for one.
@@ -35,18 +35,6 @@ impl SaveSlot {
     pub fn exists(&self) -> bool {
         self.0.as_deref().is_some_and(Path::is_file)
     }
-}
-
-/// The game's own folder for what it keeps, from the values of the three environment variables.
-pub fn data_dir(xdg: Option<OsString>, home: Option<OsString>, appdata: Option<OsString>) -> Option<PathBuf> {
-    // A relative path in any of them is to be ignored.
-    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
-    if cfg!(windows) {
-        return absolute(appdata).map(|dir| dir.join("Bukhanka"));
-    }
-    absolute(xdg)
-        .or_else(|| absolute(home).map(|dir| dir.join(".local/share")))
-        .map(|dir| dir.join("bukhanka"))
 }
 
 /// How far round the van the camera is, radians from its nose.
@@ -302,17 +290,5 @@ mod tests {
             assert!(off.sin().abs() < 1e-4 && off.cos() > 0.0, "{degrees}: {eye}");
         }
         assert_eq!(orbit_eye(0.0), Vec3::new(0.0, ORBIT_HEIGHT, 4.6));
-    }
-
-    #[test]
-    fn the_data_folder_follows_the_environment() {
-        let some = |s: &str| Some(OsString::from(s));
-        if cfg!(windows) {
-            return;
-        }
-        assert_eq!(data_dir(some("/x"), some("/home/a"), None), Some("/x/bukhanka".into()));
-        assert_eq!(data_dir(None, some("/home/a"), None), Some("/home/a/.local/share/bukhanka".into()));
-        assert_eq!(data_dir(some("rel"), some("/home/a"), None), Some("/home/a/.local/share/bukhanka".into()));
-        assert_eq!(data_dir(None, None, None), None);
     }
 }

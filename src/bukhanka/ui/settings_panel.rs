@@ -9,7 +9,7 @@ use bevy::ui_widgets::{Activate, SliderPrecision, ValueChange};
 use super::tabs::card;
 use super::theme::{Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
 use crate::bukhanka::assets::BukhankaRoot;
-use crate::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset, apply_weather_preset, set_hour};
+use crate::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use crate::bukhanka::engine_sim::EngineSimState;
 use crate::bukhanka::environment::GarageLightsState;
 use crate::bukhanka::i18n::{Lang, Loc, LocKey, Msg};
@@ -79,11 +79,17 @@ impl Plugin for SettingsPanelPlugin {
 }
 
 /// On or off, for what has a checkbox.
-fn flag(control: Control, settings: &GameSettings, lamps: &GarageLightsState) -> Option<bool> {
+fn flag(
+    control: Control,
+    settings: &GameSettings,
+    atmos: &AtmosControlState,
+    lamps: &GarageLightsState,
+) -> Option<bool> {
     Some(match control {
-        Control::Ssao => settings.ssao,
+        // Until the player has said, the look says.
+        Control::Ssao => settings.ssao.unwrap_or(atmos.ssao_enabled),
         Control::Taa => settings.taa,
-        Control::Fog => settings.fog,
+        Control::Fog => settings.fog.unwrap_or(atmos.fog_enabled),
         Control::Shadows => settings.shadows,
         Control::InvertY => settings.invert_y,
         Control::Lamps => lamps.on,
@@ -138,9 +144,9 @@ fn check(parent: &mut ChildSpawnerCommands, fonts: &Fonts, label: LocKey, contro
         move |change: On<ValueChange<bool>>, mut settings: ResMut<GameSettings>, mut lamps: ResMut<GarageLightsState>| {
             let on = change.value;
             match control {
-                Control::Ssao => settings.ssao = on,
+                Control::Ssao => settings.ssao = Some(on),
                 Control::Taa => settings.taa = on,
-                Control::Fog => settings.fog = on,
+                Control::Fog => settings.fog = Some(on),
                 Control::Shadows => settings.shadows = on,
                 Control::InvertY => settings.invert_y = on,
                 Control::Lamps => lamps.on = on,
@@ -198,7 +204,7 @@ fn fill(
     atmos: Res<AtmosControlState>,
 ) {
     for panel in &panels {
-        let on = |control| flag(control, &settings, &lamps).unwrap_or(false);
+        let on = |control| flag(control, &settings, &atmos, &lamps).unwrap_or(false);
         commands.entity(panel).with_children(|panel| {
             panel.spawn(column()).with_children(|col| {
                 card(col, &fonts, LocKey::SettingsGraphics, Node::default()).with_children(|card| {
@@ -238,7 +244,7 @@ fn fill(
                     card.spawn(folding()).with_children(|row| {
                         for (hour, label) in HOURS {
                             row.spawn((button(&fonts, LocKey::Plain.with(label)), Control::Hour(hour))).observe(
-                                move |_: On<Activate>, mut atmos: ResMut<AtmosControlState>| set_hour(&mut atmos, hour),
+                                move |_: On<Activate>, mut settings: ResMut<GameSettings>| settings.choose_hour(hour),
                             );
                         }
                     });
@@ -248,8 +254,8 @@ fn fill(
                         for preset in WEATHERS {
                             let chosen = Chosen(atmos.preset == preset);
                             row.spawn((button(&fonts, preset.key()), Control::Weather(preset), chosen)).observe(
-                                move |_: On<Activate>, mut atmos: ResMut<AtmosControlState>| {
-                                    apply_weather_preset(&mut atmos, preset);
+                                move |_: On<Activate>, mut settings: ResMut<GameSettings>| {
+                                    settings.choose_weather(preset);
                                 },
                             );
                         }
@@ -288,11 +294,7 @@ fn languages(row: &mut ChildSpawnerCommands, fonts: &Fonts, lang: Lang) {
             Lang::En => LocKey::LanguageEnglish,
         };
         row.spawn((button(fonts, name), LanguageChoice(choice), Chosen(choice == lang))).observe(
-            move |_: On<Activate>, mut loc: ResMut<Loc>| {
-                if loc.lang != choice {
-                    loc.lang = choice;
-                }
-            },
+            move |_: On<Activate>, mut settings: ResMut<GameSettings>| settings.language = choice,
         );
     }
 }
@@ -336,7 +338,7 @@ fn show_state(
     mut readings: Query<(&Reading, &mut Tr)>,
 ) {
     for (widget, &control, checked, chosen) in &mut widgets {
-        if let Some(on) = flag(control, &settings, &lamps) {
+        if let Some(on) = flag(control, &settings, &atmos, &lamps) {
             if on && !checked {
                 commands.entity(widget).insert(Checked);
             } else if !on && checked {

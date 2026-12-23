@@ -1,9 +1,11 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings]`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
+//! `save` changes the settings and quits; `load`, run next, finds them after the restart. Both use
+//! the game's own settings file under `XDG_DATA_HOME`; the other parts keep theirs in `OUT_DIR`.
 
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
@@ -37,6 +39,7 @@ use my_golf_4_car::bukhanka::inventory::{InteractKind, InteractionTarget};
 use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::player_character::FpSegment;
+use my_golf_4_car::bukhanka::settings::{GameSettings, SettingsFile};
 use my_golf_4_car::bukhanka::state::AppState;
 use my_golf_4_car::bukhanka::ui::main_menu::{MenuOrbit, SaveSlot, orbit_eye};
 use my_golf_4_car::bukhanka::ui::settings_panel::{Control, LanguageChoice};
@@ -140,7 +143,22 @@ fn main() {
     let part = std::env::args().nth(2).unwrap_or_default();
     let mut probe = Probe::default();
     probe.script = script(&out, &part).into();
-    App::new()
+    // The restart is checked through the game's own path; everything else starts from nothing.
+    let file = if matches!(part.as_str(), "save" | "load") {
+        assert!(std::env::var_os("XDG_DATA_HOME").is_some(), "set XDG_DATA_HOME: {part} uses the real path");
+        let file = SettingsFile::default();
+        if part == "save" {
+            file.0.iter().for_each(|path| drop(std::fs::remove_file(path)));
+        }
+        file
+    } else {
+        let path = std::path::Path::new(&out).join("settings.ron");
+        let _ = std::fs::remove_file(&path);
+        SettingsFile(Some(std::path::absolute(path).expect("an output folder")))
+    };
+    let mut app = App::new();
+    app.insert_resource(file);
+    app
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(probe)
@@ -431,7 +449,7 @@ fn resize(width: u32, height: u32) -> Step {
 }
 
 fn speak(lang: Lang) -> Step {
-    act(move |world| world.resource_mut::<Loc>().lang = lang)
+    act(move |world| world.resource_mut::<GameSettings>().language = lang)
 }
 
 fn shot(name: String) -> Vec<Step> {
@@ -576,6 +594,16 @@ fn script(out: &str, part: &str) -> Vec<Step> {
             s.extend(key(KeyCode::Escape));
             s.push(Step::Frames(6));
         }
+        s.extend(quit());
+        return s;
+    }
+    if matches!(part, "save" | "load") {
+        if part == "load" {
+            s.extend(settings::before_the_menu());
+        }
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        s.extend(if part == "save" { settings::change_all() } else { settings::after_a_restart() });
         s.extend(quit());
         return s;
     }

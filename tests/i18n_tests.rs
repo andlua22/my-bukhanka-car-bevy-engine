@@ -121,3 +121,41 @@ fn a_message_is_filled_in_the_language_on_screen() {
     // An item's label finds the name of its node.
     assert_eq!(en.name("Wrench 10mm"), en.name("Tool_Wrench_10mm"));
 }
+
+fn sources(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() { sources(&path) } else { vec![path] }
+        })
+        .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+        .collect()
+}
+
+/// Words on screen come from the tables: a `Text` made from a literal may hold no letter.
+#[test]
+fn no_text_is_written_into_the_code() {
+    let files = sources(&repo().join("src/bukhanka"));
+    assert!(files.len() > 40, "the sources are not where they were");
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (at, _) in source.match_indices("Text::new(\"") {
+            let mut chars = source[at + "Text::new(\"".len()..].chars();
+            let mut literal = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    // An escape is no word, whatever letter spells it.
+                    '\\' => {
+                        if chars.next() == Some('u') {
+                            chars.by_ref().find(|&c| c == '}');
+                        }
+                    }
+                    c => literal.push(c),
+                }
+            }
+            assert!(!literal.chars().any(char::is_alphabetic), "{}: Text::new({literal:?})", file.display());
+        }
+    }
+}

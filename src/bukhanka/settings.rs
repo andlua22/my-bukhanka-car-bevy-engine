@@ -1,23 +1,39 @@
-//! What the player sets on the settings panel, and the one place that hands the picture part of it
-//! to the game. The sound volumes are handed over in `audio`, the mouse is read in `player`.
+//! What the player sets on the settings panel, the file it is kept in, and the one place that hands
+//! it to the game. The sound volumes are handed over in `audio`, the mouse is read in `player`.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs};
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy_atmos::knobs;
+use serde::{Deserialize, Serialize};
 
-use super::atmos_weather::{AtmosControlState, set_contact_shadows, set_fog};
+use super::atmos_weather::{
+    AtmosControlState, WeatherPreset, apply_weather_preset, set_contact_shadows, set_fog, set_hour,
+    sync_controls_to_atmos,
+};
 use super::environment::ShopLampLight;
+use super::i18n::{Lang, Loc};
 use super::player::{LookCaptureState, PlayerCamera};
-use super::state::PlayState;
+use super::state::{PlayState, SkipMainMenu};
 
 /// Degrees the field of view may be set to.
 pub const FOV_RANGE: (f32, f32) = (60.0, 100.0);
 /// Mouse speed as a share of the built-in one.
 pub const SENSITIVITY_RANGE: (f32, f32) = (0.2, 3.0);
+const FILE_NAME: &str = "settings.ron";
+/// How long nothing may change before the file is written, so that a slider being dragged is not
+/// written at every step.
+const WRITE_AFTER: Duration = Duration::from_millis(500);
 
 /// Loudness of the whole and of each channel, 0..1.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Volumes {
     pub master: f32,
     pub engine: f32,
@@ -26,79 +42,277 @@ pub struct Volumes {
     pub interface: f32,
 }
 
-#[derive(Resource, Debug, Clone, PartialEq)]
+impl Default for Volumes {
+    fn default() -> Self {
+        Self { master: 1.0, engine: 1.0, effects: 1.0, ambient: 1.0, interface: 1.0 }
+    }
+}
+
+#[derive(Resource, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameSettings {
-    pub ssao: bool,
+    pub language: Lang,
+    /// `None`: as the look has it, until the player says otherwise.
+    pub ssao: Option<bool>,
     pub taa: bool,
-    pub fog: bool,
+    /// `None`: as the look has it.
+    pub fog: Option<bool>,
     pub shadows: bool,
     pub fov_deg: f32,
     pub volume: Volumes,
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
+    /// The time of day and the weather last chosen. `None` leaves the look's own.
+    pub hour: Option<f32>,
+    pub weather: Option<WeatherPreset>,
+    /// How often each of the two was chosen: the same one chosen again is to be done again.
+    #[serde(skip)]
+    pub picks: [u32; 2],
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
-            ssao: true,
+            language: Lang::default(),
+            ssao: None,
             taa: true,
-            fog: true,
+            fog: None,
             shadows: true,
             fov_deg: LookCaptureState::default().base_fov_deg,
-            volume: Volumes { master: 1.0, engine: 1.0, effects: 1.0, ambient: 1.0, interface: 1.0 },
+            volume: Volumes::default(),
             mouse_sensitivity: 1.0,
             invert_y: false,
+            hour: None,
+            weather: None,
+            picks: [0; 2],
         }
     }
+}
+
+impl GameSettings {
+    pub fn choose_hour(&mut self, hour: f32) {
+        self.hour = Some(hour);
+        self.picks[0] += 1;
+    }
+
+    pub fn choose_weather(&mut self, preset: WeatherPreset) {
+        self.weather = Some(preset);
+        self.picks[1] += 1;
+        // The foggy morning brings its own hour.
+        if preset == WeatherPreset::FoggyMorning {
+            self.hour = None;
+        }
+    }
+
+    /// What a file says, with what it leaves out at its default and what is out of range brought in.
+    pub fn from_ron(text: &str) -> Result<Self, ron::error::SpannedError> {
+        ron::from_str(text).map(Self::in_range)
+    }
+
+    pub fn to_ron(&self) -> String {
+        // Plain numbers, names and switches: there is nothing here that cannot be written.
+        ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).expect("settings as RON")
+    }
+
+    fn in_range(mut self) -> Self {
+        let usual = Self::default();
+        let within = |value: f32, (low, high): (f32, f32), usual: f32| {
+            if value.is_finite() { value.clamp(low, high) } else { usual }
+        };
+        self.fov_deg = within(self.fov_deg, FOV_RANGE, usual.fov_deg);
+        self.mouse_sensitivity = within(self.mouse_sensitivity, SENSITIVITY_RANGE, usual.mouse_sensitivity);
+        let v = &mut self.volume;
+        for volume in [&mut v.master, &mut v.engine, &mut v.effects, &mut v.ambient, &mut v.interface] {
+            *volume = within(*volume, (0.0, 1.0), 1.0);
+        }
+        self.hour = self.hour.filter(|hour| hour.is_finite()).map(|hour| hour.rem_euclid(24.0));
+        self
+    }
+}
+
+/// The game's own folder for what it keeps, from the values of the three environment variables.
+pub fn data_dir(xdg: Option<OsString>, home: Option<OsString>, appdata: Option<OsString>) -> Option<PathBuf> {
+    // A relative path in any of them is to be ignored.
+    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(windows) {
+        return absolute(appdata).map(|dir| dir.join("Bukhanka"));
+    }
+    absolute(xdg)
+        .or_else(|| absolute(home).map(|dir| dir.join(".local/share")))
+        .map(|dir| dir.join("bukhanka"))
+}
+
+/// Where the settings are kept, if anywhere.
+#[derive(Resource, Debug, Clone)]
+pub struct SettingsFile(pub Option<PathBuf>);
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        let var = |name| env::var_os(name);
+        Self(data_dir(var("XDG_DATA_HOME"), var("HOME"), var("APPDATA")).map(|dir| dir.join(FILE_NAME)))
+    }
+}
+
+/// What was last read or written, and when the next look at it is due.
+#[derive(Resource, Default)]
+struct Stored {
+    text: String,
+    due: Option<Duration>,
+}
+
+/// Reads the settings at start and writes them after a change.
+pub struct SettingsFilePlugin;
+
+impl Plugin for SettingsFilePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<GameSettings>()
+            .init_resource::<SettingsFile>()
+            .init_resource::<Stored>()
+            .add_systems(PreStartup, load)
+            .add_systems(Last, save);
+    }
+}
+
+/// A probe reads nobody's settings and writes none. A file that cannot be understood gives the
+/// defaults, and stays as it is until the player changes something.
+fn load(
+    skip: Option<Res<SkipMainMenu>>,
+    mut file: ResMut<SettingsFile>,
+    mut settings: ResMut<GameSettings>,
+    mut stored: ResMut<Stored>,
+) {
+    if skip.is_some() {
+        file.0 = None;
+    }
+    if let Some(path) = &file.0 {
+        match fs::read_to_string(path) {
+            Ok(text) => match GameSettings::from_ron(&text) {
+                Ok(read) => {
+                    info!("settings: read {}", path.display());
+                    *settings = read;
+                }
+                Err(error) => warn!("settings: {} is not understood: {error}", path.display()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => warn!("settings: cannot read {}: {error}", path.display()),
+        }
+    }
+    stored.text = settings.to_ron();
+}
+
+/// Writes once the changes have stopped for a moment, or at once when the game is closing.
+fn save(
+    time: Res<Time<Real>>,
+    settings: Res<GameSettings>,
+    file: Res<SettingsFile>,
+    mut stored: ResMut<Stored>,
+    mut exit: MessageReader<AppExit>,
+) {
+    if settings.is_changed() {
+        stored.due = Some(time.elapsed() + WRITE_AFTER);
+    }
+    let leaving = exit.read().count() > 0;
+    if !stored.due.is_some_and(|due| leaving || time.elapsed() >= due) {
+        return;
+    }
+    stored.due = None;
+    let Some(path) = &file.0 else { return };
+    let text = settings.to_ron();
+    if text == stored.text {
+        return;
+    }
+    match write_whole(path, &text) {
+        Ok(()) => {
+            info!("settings: wrote {}", path.display());
+            stored.text = text;
+        }
+        Err(error) => warn!("settings: cannot write {}: {error}", path.display()),
+    }
+}
+
+/// By another name first, so that a crash part way leaves the old file.
+fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let part = path.with_extension("ron.tmp");
+    let mut file = fs::File::create(&part)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(part, path)
 }
 
 pub struct SettingsPlugin;
 
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<GameSettings>()
+        app.add_plugins(SettingsFilePlugin)
             // After the atmosphere has its knobs, and again where the F9 editor may have turned them.
             .add_systems(PostStartup, read_look)
-            .add_systems(OnEnter(PlayState::Overlay), read_look)
-            .add_systems(Update, apply_graphics.run_if(resource_changed::<GameSettings>));
+            .add_systems(OnEnter(PlayState::Overlay), (read_look, follow_the_editor).chain())
+            .add_systems(Update, apply.run_if(resource_changed::<GameSettings>).before(sync_controls_to_atmos));
     }
 }
 
-/// The saved look and the editor have the last word on what is on: the panel shows that, and nothing
-/// is written back to the game.
-fn read_look(mut settings: ResMut<GameSettings>, mut atmos: ResMut<AtmosControlState>) {
-    let ssao = knobs::get("ssao.enabled", 1.0) > 0.5;
-    let fog = knobs::get("fog.distance", 0.0) > 0.0 || knobs::get("shafts.strength", 0.0) > 0.0;
-    let quiet = settings.bypass_change_detection();
-    (quiet.ssao, quiet.fog) = (ssao, fog);
-    // So that choosing a weather does not turn back on what the look has off.
-    (atmos.ssao_enabled, atmos.fog_enabled) = (ssao, fog);
+/// Takes from the look what it has on and how its clock runs, so that the panel shows it and a
+/// weather chosen later does not undo it.
+fn read_look(mut atmos: ResMut<AtmosControlState>) {
+    atmos.ssao_enabled = knobs::get("ssao.enabled", 1.0) > 0.5;
+    atmos.fog_enabled = knobs::get("fog.distance", 0.0) > 0.0 || knobs::get("shafts.strength", 0.0) > 0.0;
+    atmos.time_speed = knobs::get("time.speed", atmos.time_speed);
+    // Unset once the clock has got where it was sent.
+    if knobs::is_set("time.hour") {
+        atmos.hour = knobs::get("time.hour", atmos.hour);
+    }
+}
+
+/// What the editor has since turned the other way is no longer held over the look.
+fn follow_the_editor(mut settings: ResMut<GameSettings>, atmos: Res<AtmosControlState>) {
+    if settings.ssao.is_some_and(|on| on != atmos.ssao_enabled) {
+        settings.ssao = None;
+    }
+    if settings.fog.is_some_and(|on| on != atmos.fog_enabled) {
+        settings.fog = None;
+    }
 }
 
 /// A garage lamp whose shadows the settings have switched off.
 #[derive(Component)]
 struct ShadowsHeld;
 
+/// The time and weather last handed over.
+type Handed = (Option<f32>, Option<WeatherPreset>, [u32; 2]);
+
 /// Turns only what differs from the settings, so that a look is left alone until the player asks
 /// for something else.
-fn apply_graphics(
+#[allow(clippy::too_many_arguments)]
+fn apply(
     mut commands: Commands,
     settings: Res<GameSettings>,
+    mut handed: Local<Option<Handed>>,
+    mut loc: ResMut<Loc>,
     mut atmos: ResMut<AtmosControlState>,
     mut capture: ResMut<LookCaptureState>,
     camera: Query<(Entity, Has<TemporalAntiAliasing>), With<PlayerCamera>>,
     mut lamps: Query<(Entity, &mut SpotLight, Has<ShadowsHeld>), With<ShopLampLight>>,
 ) {
+    if loc.lang != settings.language {
+        loc.lang = settings.language;
+    }
     if capture.base_fov_deg != settings.fov_deg {
         capture.base_fov_deg = settings.fov_deg;
     }
-    if settings.ssao != (knobs::get("ssao.enabled", 1.0) > 0.5) {
-        knobs::set("ssao.enabled", Some(f32::from(u8::from(settings.ssao))));
-        atmos.ssao_enabled = settings.ssao;
+    if let Some(on) = settings.ssao
+        && on != (knobs::get("ssao.enabled", 1.0) > 0.5)
+    {
+        knobs::set("ssao.enabled", Some(f32::from(u8::from(on))));
+        atmos.ssao_enabled = on;
     }
-    if settings.fog != atmos.fog_enabled {
-        set_fog(&mut atmos, settings.fog);
+    if let Some(on) = settings.fog
+        && on != atmos.fog_enabled
+    {
+        set_fog(&mut atmos, on);
     }
     for (camera, has_taa) in &camera {
         if settings.taa && !has_taa {
@@ -120,5 +334,19 @@ fn apply_graphics(
                 commands.entity(lamp).remove::<ShadowsHeld>();
             }
         }
+    }
+    // Once when chosen, not held: the clock runs on. After the fog, so that a weather's own fog is
+    // not mistaken for the one to give back; the weather before the hour, which has the last word.
+    let now = (settings.hour, settings.weather, settings.picks);
+    let last = handed.replace(now);
+    if let Some(preset) = settings.weather
+        && last.is_none_or(|(_, weather, picks)| (weather, picks[1]) != (now.1, now.2[1]))
+    {
+        apply_weather_preset(&mut atmos, preset);
+    }
+    if let Some(hour) = settings.hour
+        && last.is_none_or(|(at, _, picks)| (at, picks[0]) != (now.0, now.2[0]))
+    {
+        set_hour(&mut atmos, hour);
     }
 }

@@ -18,10 +18,10 @@ use my_golf_4_car::bukhanka::assets::BukhankaRoot;
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
 use my_golf_4_car::bukhanka::environment::{GarageLightsState, ShopLampLight};
-use my_golf_4_car::bukhanka::i18n::{Lang, LocKey};
+use my_golf_4_car::bukhanka::i18n::{Lang, Loc, LocKey};
 use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, PlayerCamera};
-use my_golf_4_car::bukhanka::settings::GameSettings;
+use my_golf_4_car::bukhanka::settings::{GameSettings, SettingsFile};
 use my_golf_4_car::bukhanka::state::AppState;
 use my_golf_4_car::bukhanka::ui::overlay::{Tab, TabButton};
 use my_golf_4_car::bukhanka::ui::settings_panel::{Control, LanguageChoice};
@@ -29,7 +29,7 @@ use my_golf_4_car::bukhanka::ui::tabs::map::PX_PER_M;
 
 use super::hud::teleport;
 use super::{
-    Log, Step, act, check, click, click_on, connect_a_pad, key, pad, pictures, resize, send_key, shot, speak, state,
+    Log, Step, act, check, click, click_on, connect_a_pad, key, pad, pictures, resize, send_key, shot, speak, state, until_state,
 };
 
 fn control(world: &mut World, want: Control) -> Option<Entity> {
@@ -123,11 +123,11 @@ fn graphics(use_it: impl Fn(Control) -> Vec<Step>) -> Vec<Step> {
     })];
     s.extend(use_it(Control::Ssao));
     s.extend([Step::Frames(6), expect("SSAO off: setting, knob and camera", |w| {
-        !settings(w).ssao && knobs::get("ssao.enabled", 1.0) == 0.0 && !camera_has::<ScreenSpaceAmbientOcclusion>(w)
+        settings(w).ssao == Some(false) && knobs::get("ssao.enabled", 1.0) == 0.0 && !camera_has::<ScreenSpaceAmbientOcclusion>(w)
     })]);
     s.extend(use_it(Control::Ssao));
     s.extend([Step::Frames(6), expect("SSAO on again", |w| {
-        settings(w).ssao && knobs::get("ssao.enabled", 0.0) == 1.0 && camera_has::<ScreenSpaceAmbientOcclusion>(w)
+        settings(w).ssao == Some(true) && knobs::get("ssao.enabled", 0.0) == 1.0 && camera_has::<ScreenSpaceAmbientOcclusion>(w)
     })]);
 
     s.extend(use_it(Control::Taa));
@@ -144,12 +144,12 @@ fn graphics(use_it: impl Fn(Control) -> Vec<Step>) -> Vec<Step> {
 
     s.extend(use_it(Control::Fog));
     s.extend([Step::Frames(6), expect("fog off: haze and shafts gone", |w| {
-        !settings(w).fog && fog_knobs() == (0.0, 0.0) && !camera_has::<DistanceFog>(w) && !camera_has::<bevy::light::VolumetricFog>(w)
+        settings(w).fog == Some(false) && fog_knobs() == (0.0, 0.0) && !camera_has::<DistanceFog>(w) && !camera_has::<bevy::light::VolumetricFog>(w)
     })]);
     s.extend(use_it(Control::Fog));
     s.extend([Step::Frames(6), expect("fog on again, as it was", |w| {
         let was = w.resource::<Before>().fog;
-        settings(w).fog && fog_knobs() == was && camera_has::<DistanceFog>(w) && camera_has::<bevy::light::VolumetricFog>(w)
+        settings(w).fog == Some(true) && fog_knobs() == was && camera_has::<DistanceFog>(w) && camera_has::<bevy::light::VolumetricFog>(w)
     })]);
 
     s.extend(use_it(Control::Shadows));
@@ -705,5 +705,113 @@ pub fn in_the_menu() -> Vec<Step> {
         check(world, there, "Back leads to the first screen");
     }));
     s.extend(shot("menu_after_settings".to_owned()));
+    s
+}
+
+fn file_text(world: &World) -> String {
+    let path = world.resource::<SettingsFile>().0.clone().expect("a settings file");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Every setting away from its default, by the pointer in the main menu. The last change is followed
+/// at once by Quit, so that it has to be written on the way out.
+pub fn change_all() -> Vec<Step> {
+    let mut s = vec![resize(1280, 720), Step::Seconds(1.0)];
+    s.push(expect("there is no settings file to begin with", |w| file_text(w).is_empty()));
+    s.extend(click(LocKey::MenuSettings, true));
+    s.push(Step::Frames(6));
+    s.extend(click(LocKey::LanguageEnglish, true));
+    for which in [Control::Ssao, Control::Taa, Control::Fog, Control::Shadows, Control::InvertY] {
+        s.extend(press(which));
+    }
+    s.extend(press_at(Control::Fov, 1.0));
+    s.extend(press_at(Control::Sensitivity, 1.0));
+    s.extend(press_at(Control::Master, 0.5));
+    s.extend(press_at(Control::Ambient, 0.0));
+    s.extend(press(Control::Hour(17.75)));
+    s.extend(press(Control::Weather(WeatherPreset::Rain)));
+    s.push(Step::Seconds(1.5));
+    s.push(expect("they are on disk after a moment's quiet", |w| file_text(w).contains("weather: Some(Rain)")));
+    s.extend(shot("restart_chosen".to_owned()));
+    s.extend(click(LocKey::MenuBack, true));
+    s.push(Step::Frames(6));
+    s.extend(click(LocKey::MenuSettings, true));
+    s.push(Step::Frames(6));
+    s.extend(press_at(Control::Effects, 0.0));
+    s.extend(click(LocKey::MenuBack, true));
+    s.push(Step::Frames(2));
+    s.push(expect("the last change is not on disk yet", |w| !file_text(w).contains("effects: 0.0")));
+    s
+}
+
+#[derive(Resource)]
+struct Found(String);
+
+/// What must already hold while the loading screen is up.
+pub fn before_the_menu() -> Vec<Step> {
+    let mut s = vec![resize(1280, 720), Step::Seconds(1.0)];
+    s.push(act(|world| {
+        let found = Found(file_text(world));
+        println!("QA found: {}", found.0.split_whitespace().collect::<Vec<_>>().join(" "));
+        check(world, found.0.contains("effects: 0.0"), "the change made on the way out was written");
+        world.insert_resource(found);
+        let lang = world.resource::<Loc>().lang;
+        check(world, lang == Lang::En, "the loading screen is in the saved language");
+    }));
+    s.extend(shot("restart_loading".to_owned()));
+    s
+}
+
+/// The next start, with the file [`change_all`] left.
+pub fn after_a_restart() -> Vec<Step> {
+    let mut s = vec![expect("the settings are as they were left", |w| {
+        let now = settings(w);
+        let v = now.volume;
+        now.language == Lang::En
+            && (now.ssao, now.fog, now.taa, now.shadows) == (Some(false), Some(false), false, false)
+            && (now.fov_deg, now.mouse_sensitivity, now.invert_y) == (100.0, 3.0, true)
+            && near(v.master, 0.5)
+            && (v.effects, v.ambient, v.engine) == (0.0, 0.0, 1.0)
+            && (now.hour, now.weather) == (Some(17.75), Some(WeatherPreset::Rain))
+    })];
+    s.push(expect("SSAO is off", |w| {
+        knobs::get("ssao.enabled", 1.0) == 0.0 && !camera_has::<ScreenSpaceAmbientOcclusion>(w)
+    }));
+    s.push(expect("TAA is off", |w| !camera_has::<TemporalAntiAliasing>(w) && !camera_has::<MipBias>(w)));
+    s.push(expect("fog is off, in the rain too", |w| fog_knobs() == (0.0, 0.0) && !camera_has::<DistanceFog>(w)));
+    s.push(expect("shadows are off", |w| shadows(w) == (false, false, 0) && !camera_has::<ContactShadows>(w)));
+    s.push(expect("the field of view", |w| (fov_deg(w) - 100.0).abs() < 0.5));
+    s.push(act(|world| {
+        let hours = world.resource::<bevy_atmos::time::TimeOfDay>().hours;
+        check(world, (hours - 17.75).abs() < 0.15, format!("the clock went to the saved hour and runs on ({hours:.3})"));
+        let rain = knobs::get("weather.rain", 0.0);
+        let preset = world.resource::<AtmosControlState>().preset;
+        check(world, preset == WeatherPreset::Rain && rain > 0.5, format!("it rains ({preset:?}, {rain})"));
+    }));
+    s.extend(shot("restart_menu".to_owned()));
+    s.extend(click(LocKey::MenuSettings, true));
+    s.push(Step::Frames(6));
+    s.push(expect("the panel shows it", |w| {
+        [Control::Ssao, Control::Taa, Control::Fog, Control::Shadows, Control::InvertY].into_iter().all(|which| {
+            let ticked = control(w, which).is_some_and(|e| w.get::<bevy::ui::Checked>(e).is_some());
+            ticked == (which == Control::InvertY)
+        })
+    }));
+    s.extend(shot("restart_settings".to_owned()));
+    s.extend(click(LocKey::MenuBack, true));
+    s.push(Step::Frames(6));
+    s.extend(click(LocKey::MenuNewGame, true));
+    s.extend([until_state(AppState::InGame), Step::Seconds(2.0)]);
+    s.extend(shot("restart_game".to_owned()));
+    s.extend(key(KeyCode::Escape));
+    s.push(Step::Frames(6));
+    s.extend(shot("restart_overlay".to_owned()));
+    s.extend(key(KeyCode::Escape));
+    s.push(Step::Seconds(1.0));
+    s.extend(super::back_to_the_menu());
+    s.push(act(|world| {
+        let same = file_text(world) == world.resource::<Found>().0;
+        check(world, same, "a start with nothing changed leaves the file as it was");
+    }));
     s
 }

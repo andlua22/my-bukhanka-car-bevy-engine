@@ -238,7 +238,7 @@ pub fn set_contact_shadows(ctrl: &mut AtmosControlState, on: bool) {
     knobs::set("shadows.contact", Some(knob));
 }
 
-fn sync_controls_to_atmos(
+pub(crate) fn sync_controls_to_atmos(
     mut ctrl: ResMut<AtmosControlState>,
     weather: Res<Weather>,
     tod: Res<bevy_atmos::time::TimeOfDay>,
