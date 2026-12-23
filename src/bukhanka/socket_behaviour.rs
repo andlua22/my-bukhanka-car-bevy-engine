@@ -759,7 +759,7 @@ fn update_jack_placement_preview(
         excl.push(aj.entity);
     }
 
-    let filter = SpatialQueryFilter::from_mask([SimLayer::World]).with_excluded_entities(excl);
+    let filter = SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::CargoBay]).with_excluded_entities(excl);
     let Some(hit) = spatial_query.cast_ray(origin, dir, 4.5, true, &filter) else {
         preview.active = false;
         *gvis = Visibility::Hidden;

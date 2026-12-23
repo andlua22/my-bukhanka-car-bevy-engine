@@ -2,7 +2,9 @@ use avian3d::prelude::{AngularInertia, CenterOfMass, Mass};
 use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
+use super::cargo::CargoLocked;
 use super::fluids::VehicleFluids;
+use super::inventory::{PhysicalItem, StorageContainer};
 use super::messages::{PartDetached, PartInstalled};
 use super::orders::OrdersState;
 use super::part_spec::{MassGroup, part_spec};
@@ -148,6 +150,8 @@ fn recompute_vehicle_mass_and_com(
     fluids: Res<VehicleFluids>,
     orders: Res<OrdersState>,
     parts_q: Query<&DetachablePart>,
+    cargo_q: Query<(&PhysicalItem, &CargoLocked, Option<&StorageContainer>)>,
+    items_q: Query<&PhysicalItem>,
     mut detached: MessageReader<PartDetached>,
     mut installed: MessageReader<PartInstalled>,
     mut readout: ResMut<VehicleMassReadout>,
@@ -195,6 +199,16 @@ fn recompute_vehicle_mass_and_com(
     };
     let fluid = fluid_points(&fluids, FluidHomes::of(fitted));
     points.extend(fluid);
+    for (item, locked, container) in &cargo_q {
+        let inside: f32 = container
+            .iter()
+            .flat_map(|c| &c.stored_items)
+            .filter_map(|&e| items_q.get(e).ok())
+            .map(|i| i.weight_kg)
+            .sum();
+        let at = locked.local.transform_point(locked.com);
+        points.push(MassPoint::new(item.weight_kg + inside, at));
+    }
     if let Some(order) = &orders.active {
         points.push(MassPoint::new(order.payload_kg, PAYLOAD_AT));
     }

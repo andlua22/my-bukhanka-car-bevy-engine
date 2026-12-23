@@ -9,6 +9,7 @@ use super::assets::{
     ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
+use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
 use super::fluids::{
     FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
@@ -17,7 +18,7 @@ use super::fluids::{
 use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
 use super::detach::{
     DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, guard_released_items,
-    item_material, let_go,
+    item_material, let_go, loose_layers,
 };
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
@@ -33,6 +34,8 @@ pub enum SimLayer {
     Vehicle,
     /// Steps and closed leaves in the van's doorways, for the player only (see `body_layout`).
     Doorway,
+    /// Floor, walls and closed leaves of the cargo bay, for loose items and the player (see `cargo`).
+    CargoBay,
 }
 
 /// Real-world physical size classification controlling one-hand carry, two-hand carry & backpack fit.
@@ -304,6 +307,7 @@ impl Plugin for PhysicalInventoryPlugin {
             .init_resource::<HandsState>()
             .init_resource::<JackState>()
             .init_resource::<InteractionTarget>()
+            .init_resource::<super::vehicle_mass::VehicleMassReadout>()
             .add_systems(
                 Update,
                 (
@@ -316,7 +320,7 @@ impl Plugin for PhysicalInventoryPlugin {
                 )
                     .chain(),
             )
-            .add_systems(FixedUpdate, guard_released_items)
+            .add_systems(FixedUpdate, (guard_released_items, lock_resting_cargo, spill_cargo).chain())
             // Lock held item transform + Avian3D Position/Rotation AFTER PhysicsSystems::Writeback
             // and BEFORE Transform propagation so physics writeback NEVER snaps held parts back to (0,0,0)!
             .add_systems(
@@ -807,7 +811,7 @@ fn place_workshop_props(
             },
             RigidBody::Dynamic,
             // Items collide with World & other Items, NEVER pushing/launching the Player!
-            CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+            loose_layers(),
         ));
         body.insert(&mut commands.entity(ent));
 
@@ -1018,6 +1022,7 @@ struct MechQueries<'w, 's> {
     detached: MessageWriter<'w, PartDetached>,
     installed: MessageWriter<'w, PartInstalled>,
     hulls: HullSources<'w, 's>,
+    cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
 }
 
 fn sync_bolt_mesh_transform(
@@ -1378,7 +1383,7 @@ fn handle_mechanic_interactions(
             RigidBody::Dynamic,
             Position(mq.jack_preview.world_pos),
             Rotation(mq.jack_preview.world_rot),
-            CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+            loose_layers(),
         ));
         if let Ok((_, _, vis_opt, tf_opt)) = mq.items_q.get_mut(held_ent) {
             if let Some(mut v) = vis_opt {
@@ -1442,6 +1447,9 @@ fn handle_mechanic_interactions(
                 }
                 if let Some(mut vis) = vis_opt {
                     *vis = Visibility::Visible;
+                }
+                if let Ok((locked, at)) = mq.cargo_q.get(t_ent) {
+                    unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
                 }
                 // Make held item a non-colliding Sensor AND disable sleeping so physics holds it strictly in hand!
                 commands.entity(t_ent).insert((
@@ -2027,7 +2035,7 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
-    rest_q: Query<&RestPose>,
+    (rest_q, cargo_q): (Query<&RestPose>, Query<(&CargoLocked, &GlobalTransform)>),
 ) {
     if !capture.captured || engine.driving_mode {
         return;
@@ -2079,7 +2087,7 @@ fn handle_drop_pack_backpack_keys(
                     Dir3::new(fwd).unwrap_or(Dir3::NEG_Z),
                     1.25,
                     true,
-                    &SpatialQueryFilter::from_mask([SimLayer::World]).with_excluded_entities(excl),
+                    &SpatialQueryFilter::from_mask([SimLayer::World, SimLayer::CargoBay]).with_excluded_entities(excl),
                 )
                 .map(|h| (h.distance - 0.18).clamp(0.45, 1.05))
                 .unwrap_or(1.05);
@@ -2105,7 +2113,7 @@ fn handle_drop_pack_backpack_keys(
                 RigidBody::Dynamic,
                 Position(drop_pos),
                 Rotation(drop_rot),
-                CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                loose_layers(),
             ));
             *vis = Visibility::Visible;
             tf.translation = drop_pos;
@@ -2146,7 +2154,7 @@ fn handle_drop_pack_backpack_keys(
                     commands.entity(bp_ent).remove::<(Sensor, SleepingDisabled)>().insert((
                         RigidBody::Dynamic,
                         Position(place_pos),
-                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                        loose_layers(),
                     ));
                     *vis = Visibility::Visible;
                     tf.translation = place_pos;
@@ -2187,6 +2195,9 @@ fn handle_drop_pack_backpack_keys(
                 && let Ok((item, _, mut vis, _, _, _)) = items_q.get_mut(t_ent)
                 && item.kind == WorkshopKind::Backpack
             {
+                if let Ok((locked, at)) = cargo_q.get(t_ent) {
+                    unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
+                }
                 commands.entity(t_ent).insert((
                     RigidBody::Kinematic,
                     Sensor,

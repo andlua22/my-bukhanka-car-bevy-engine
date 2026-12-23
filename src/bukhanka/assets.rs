@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use super::atmos_weather::RainReactiveSurface;
 use super::body_layout;
+use super::cargo::spawn_cargo_bay;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
 use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, PartCondition};
 use super::part_spec::part_mass_kg;
@@ -555,6 +556,7 @@ fn spawn_bukhanka_modules(
         commands.spawn((collider, ChildOf(root)));
     }
     commands.spawn((body_layout::partition_collider(), ChildOf(root)));
+    spawn_cargo_bay(&mut commands, root);
 
     for (module, path) in BUKHANKA_GLBS {
         let scene_handle: Handle<WorldAsset> = asset_server.load(*path);

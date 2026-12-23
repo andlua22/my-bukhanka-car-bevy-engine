@@ -10,6 +10,11 @@ use super::inventory::{PhysicalItem, SimLayer, WorkshopKind};
 use super::messages::PartDetached;
 use super::part_spec::{ImpactMaterial, carry_class, part_spec};
 
+/// A thing lying loose: it rests on the world, on other items and in the cargo bay.
+pub fn loose_layers() -> CollisionLayers {
+    CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item, SimLayer::CargoBay])
+}
+
 /// What a loose thing sounds like when it lands.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DropMaterial(pub ImpactMaterial);
@@ -350,7 +355,7 @@ pub fn let_go(commands: &mut Commands, entity: Entity, at: Transform) {
         at,
         Position(at.translation),
         Rotation(at.rotation),
-        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+        loose_layers(),
     ));
 }
 

@@ -118,7 +118,10 @@ pub fn player_body(config: Handle<PlayerControlSchemeConfig>, spawn_pos: Vec3) -
         LockedAxes::ROTATION_LOCKED,
         Collider::capsule(0.30, 0.85),
         // Collide ONLY with World & Vehicle so items/tools/wrenches can NEVER launch or trip the player!
-        CollisionLayers::new(SimLayer::Player, [SimLayer::World, SimLayer::Vehicle, SimLayer::Doorway]),
+        CollisionLayers::new(
+            SimLayer::Player,
+            [SimLayer::World, SimLayer::Vehicle, SimLayer::Doorway, SimLayer::CargoBay],
+        ),
         TnuaAvian3dSensorShape(Collider::cylinder(0.26, 0.0)),
         TnuaController::<PlayerControlScheme>::default(),
         TnuaConfig::<PlayerControlScheme>(config),
@@ -553,7 +556,9 @@ fn update_interaction_raycast(
             }
         }
     }
-    let filter = SpatialQueryFilter::from_mask(!LayerMask::from(SimLayer::Doorway)).with_excluded_entities(excluded);
+    // Doorway and cargo bay colliders are not things: the ray passes them.
+    let walls = LayerMask::from([SimLayer::Doorway, SimLayer::CargoBay]);
+    let filter = SpatialQueryFilter::from_mask(!walls).with_excluded_entities(excluded);
 
     // Collect plenty of hits with solid=true so close-up cameras inside a bolt sensor sphere
     // and dense engine-bay clusters NEVER silently drop bolts behind Col_* hulls!

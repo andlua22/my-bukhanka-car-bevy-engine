@@ -3,6 +3,7 @@ pub mod axle_visuals;
 pub mod atmos_weather;
 pub mod body_layout;
 pub mod cab_controls;
+pub mod cargo;
 pub mod detach;
 pub mod drivetrain;
 pub mod effects;

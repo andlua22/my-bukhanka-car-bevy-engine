@@ -141,7 +141,7 @@ fn step_dynamic_suspension_and_tires(
     keys: Res<ButtonInput<KeyCode>>,
     spatial_query: SpatialQuery,
     sensors_q: Query<(), With<Sensor>>,
-    items_q: Query<&super::inventory::PhysicalItem>,
+    (items_q, cargo_q): (Query<&super::inventory::PhysicalItem>, Query<(), With<super::cargo::CargoLocked>>),
     registry: Res<BukhankaRegistry>,
     mut sim: ResMut<EngineSimState>,
     tires: Res<VehicleTiresState>,
@@ -221,6 +221,7 @@ fn step_dynamic_suspension_and_tires(
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         hits.into_iter().find(|h| {
             sensors_q.get(h.entity).is_err()
+                && cargo_q.get(h.entity).is_err()
                 && items_q
                     .get(h.entity)
                     .map(|item| item.weight_kg >= MIN_RIDE_OVER_KG)
