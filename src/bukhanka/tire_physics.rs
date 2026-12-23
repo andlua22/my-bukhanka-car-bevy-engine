@@ -6,7 +6,7 @@ use super::engine_sim::EngineSimState;
 use super::environment::terrain_height_at;
 use super::inventory::{HandsState, MechanicSfx};
 use super::surface::Surface;
-use super::wheels::{index_of, mount_world, spec_for};
+use super::wheels::{index_of, mount_world, spec_for, tyre_of};
 
 /// What is actually bolted onto the rim. Winter is the default: the game is set in a cold yard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -337,7 +337,7 @@ fn step_tire_hazards_and_wear(
     parts_q: Query<&DetachablePart>,
     mut state: ResMut<VehicleTiresState>,
     mut hands: ResMut<HandsState>,
-    mut tires_q: Query<&mut TireState>,
+    mut tires_q: Query<(Entity, &mut TireState)>,
     mut hazards_q: Query<&mut PunctureHazard>,
 ) {
     let dt = time.delta_secs().min(0.05);
@@ -357,11 +357,24 @@ fn step_tire_hazards_and_wear(
     let mut any_hiss = false;
     let speed_abs = sim.veh_speed.abs();
 
-    for mut ts in &mut tires_q {
+    for (wheel, mut ts) in &mut tires_q {
+        let part = parts_q.get(wheel).ok();
+        // Only a road rim on its hub rolls; the spare and a wheel on the floor do not.
+        let road = part.is_none_or(|p| p.name.starts_with("Part_Wheel_Rim_"));
+        let mounted = road && part.is_none_or(|p| p.installed);
+        let tyred = registry
+            .parts_by_name
+            .get(&part.map_or_else(|| spec_for(ts.corner).tyre_part_name.to_owned(), |p| tyre_of(&p.name)))
+            .and_then(|&e| parts_q.get(e).ok())
+            .is_none_or(|p| p.installed);
+        if ts.installed != mounted {
+            ts.installed = mounted;
+        }
+        let rolling = mounted && tyred;
         let w_xz = corner_world_xz(ts.corner);
 
         // 1. Check sharp road rocks & nail boards when rolling!
-        if speed_abs > 0.45 && !ts.punctured {
+        if rolling && speed_abs > 0.45 && !ts.punctured {
             for mut hz in &mut hazards_q {
                 if hz.triggered_cooldown <= 0.0 && w_xz.distance(hz.pos_xz) < hz.radius {
                     ts.punctured = true;
@@ -374,7 +387,7 @@ fn step_tire_hazards_and_wear(
         }
 
         // 2. Gradual realistic tread wear (accelerated off-road and when under-inflated!).
-        if speed_abs > 0.2 {
+        if rolling && speed_abs > 0.2 {
             let under_mul = 1.0 + ts.flatness() * 3.5;
             let terrain_mul = 1.0 + sim.mud_factor * 1.4;
             ts.tread_wear = (ts.tread_wear + speed_abs * dt * 0.00018 * under_mul * terrain_mul).clamp(0.0, 1.0);
@@ -388,23 +401,21 @@ fn step_tire_hazards_and_wear(
         }
 
         // 3. Air pressure hiss drop when punctured.
-        if ts.punctured && ts.pressure_bar > 0.0 {
+        if tyred && ts.punctured && ts.pressure_bar > 0.0 {
             ts.pressure_bar = (ts.pressure_bar - ts.leak_rate_bar_s * dt).max(0.0);
             any_hiss = true;
         }
         ts.recompute_grip();
 
+        if !road {
+            continue;
+        }
         let idx = VehicleTiresState::corner_index(ts.corner);
-        let tyred = registry
-            .parts_by_name
-            .get(spec_for(ts.corner).tyre_part_name)
-            .and_then(|&e| parts_q.get(e).ok())
-            .is_none_or(|p| p.installed);
         state.tires[idx] = TireSnapshot {
             corner: ts.corner,
-            // A bare rim is not a flat tyre: nothing of one pulls, shakes or thumps.
-            pressure_bar: if tyred { ts.pressure_bar } else { 2.2 },
-            punctured: tyred && ts.punctured,
+            // A bare rim or an empty hub is not a flat tyre: nothing there pulls, shakes or thumps.
+            pressure_bar: if rolling { ts.pressure_bar } else { 2.2 },
+            punctured: rolling && ts.punctured,
             tread_wear: ts.tread_wear,
             grip_multiplier: ts.grip_multiplier,
             compound: ts.compound,
@@ -499,4 +510,54 @@ pub fn pump_or_repair_tire(
         hands.notify(format!("Pumped {:?} -> {:.1} / {:.1} bar", tire.corner, tire.pressure_bar, tire.target_bar));
     }
     tire.recompute_grip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bukhanka::assets::VehicleModule;
+    use bevy::ecs::system::RunSystemOnce;
+    use std::time::Duration;
+
+    fn rim(installed: bool) -> DetachablePart {
+        DetachablePart {
+            name: "Part_Wheel_Rim_FL".to_owned(),
+            module: VehicleModule::FrameSuspension,
+            installed,
+            required_bolts: Vec::new(),
+            mass_kg: 13.0,
+            mount_parent: None,
+            mount_local_tf: Transform::IDENTITY,
+        }
+    }
+
+    /// Ten seconds at 8 m/s with a nail board under the front left corner.
+    fn over_nails(installed: bool) -> (TireState, f32) {
+        let mut world = World::new();
+        world.init_resource::<HandsState>();
+        world.init_resource::<BukhankaRegistry>();
+        world.init_resource::<VehicleTiresState>();
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs_f32(1.0 / 60.0));
+        world.insert_resource(time);
+        let sim = EngineSimState { veh_speed: 8.0, ..default() };
+        let under = mount_world(spec_for(WheelCorner::FrontLeft), sim.veh_pos, sim.veh_yaw);
+        world.insert_resource(sim);
+        world.spawn(PunctureHazard { pos_xz: Vec2::new(under.x, under.z), radius: 0.52, triggered_cooldown: 0.0 });
+        let wheel = world.spawn((rim(installed), TireState::default())).id();
+        for _ in 0..600 {
+            world.run_system_once(step_tire_hazards_and_wear).unwrap();
+        }
+        let pull = world.resource::<VehicleTiresState>().tires[0].pressure_bar;
+        (world.get::<TireState>(wheel).unwrap().clone(), pull)
+    }
+
+    #[test]
+    fn only_a_mounted_wheel_wears_and_punctures() {
+        let (mounted, _) = over_nails(true);
+        assert!(mounted.installed && mounted.punctured && mounted.tread_wear > 0.04);
+        let (off, shown) = over_nails(false);
+        assert!(!off.installed && !off.punctured && off.tread_wear == 0.04 && off.pressure_bar == 2.2);
+        assert_eq!(shown, 2.2);
+    }
 }
