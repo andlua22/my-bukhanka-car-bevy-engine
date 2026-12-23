@@ -64,14 +64,28 @@ fn too_bulky(container: WorkshopKind, thing: WorkshopKind) -> bool {
         || container == K::Toolbox && matches!(thing, K::WorkLamp | K::FootPump)
 }
 
-/// Whether `thing` may go into the container, and into which slot. `used` is what the things in it
-/// weigh and fill, `taken` their slots.
+/// The room inside, longest side first, with a little to spare.
+fn room(container: WorkshopKind) -> [f32; 3] {
+    if container == WorkshopKind::Toolbox { [0.47, 0.23, 0.18] } else { [0.45, 0.33, 0.20] }
+}
+
+/// The middle and the size of a thing in its own frame: what decides whether it goes in, and how.
+pub fn bounds(collider: Option<&Collider>) -> (Vec3, Vec3) {
+    collider.map_or((Vec3::ZERO, Vec3::ZERO), |c| {
+        let aabb = c.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0);
+        (aabb.center(), aabb.max - aabb.min)
+    })
+}
+
+/// Whether `thing`, of this `size`, may go into the container, and into which slot. `used` is what
+/// the things in it weigh and fill, `taken` their slots.
 pub fn pack_check(
     kind: WorkshopKind,
     container: &StorageContainer,
     used: (f32, f32),
     taken: &[usize],
     thing: &PhysicalItem,
+    size: Vec3,
 ) -> Result<usize, Refusal> {
     if matches!(thing.kind, WorkshopKind::Toolbox | WorkshopKind::Backpack) {
         return Err(Refusal::Container);
@@ -81,7 +95,11 @@ pub fn pack_check(
         ItemSizeClass::Medium => container.allow_medium,
         ItemSizeClass::Heavy => false,
     };
-    if !sized || too_bulky(kind, thing.kind) {
+    // Whatever it weighs, it has to go in: a grille is light and most of a metre wide.
+    let mut sides = size.to_array();
+    sides.sort_by(|a, b| b.total_cmp(a));
+    let fits = sides.iter().zip(room(kind)).all(|(side, room)| *side <= room);
+    if !sized || !fits || too_bulky(kind, thing.kind) {
         return Err(Refusal::TooBig);
     }
     // A hair over the limit is rounding, not load.
@@ -94,17 +112,26 @@ pub fn pack_check(
     places(kind, thing.kind, container.slots.len()).into_iter().find(|s| !taken.contains(s)).ok_or(Refusal::Full)
 }
 
-/// Where a thing lies in the slot at `slot`, relative to the container.
-pub fn slot_pose(slot: Transform, thing: WorkshopKind, com: Vec3) -> Transform {
-    match thing {
-        // Long along its own Y: laid flat.
-        WorkshopKind::SparkPlugWrench => slot.with_rotation(slot.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-        // A part's origin may lie well outside it: its middle goes in the slot.
-        WorkshopKind::VehiclePart | WorkshopKind::Spare => {
-            slot.with_translation(slot.translation - slot.rotation * com)
-        }
-        _ => slot,
+/// Where a thing lies in the slot at `slot`, relative to the container. Tools are modelled to lie in
+/// it as they are: long along Z, thin along Y. Parts and spares are turned so that they do, and put
+/// by their middle, which their origins may be far from.
+pub fn slot_pose(slot: Transform, thing: WorkshopKind, (middle, size): (Vec3, Vec3)) -> Transform {
+    if !matches!(thing, WorkshopKind::VehiclePart | WorkshopKind::Spare | WorkshopKind::SparkPlugWrench) {
+        return slot;
     }
+    let sides = size.to_array();
+    let long = (0..3).max_by(|&a, &b| sides[a].total_cmp(&sides[b])).unwrap_or(2);
+    let thin = (0..3).filter(|&a| a != long).min_by(|&a, &b| sides[a].total_cmp(&sides[b])).unwrap_or(1);
+    let mut to = [Vec3::X; 3];
+    (to[long], to[thin]) = (Vec3::Z, Vec3::Y);
+    if Mat3::from_cols(to[0], to[1], to[2]).determinant() < 0.0 {
+        to[3 - long - thin] = Vec3::NEG_X;
+    }
+    let turn = slot.rotation * Quat::from_mat3(&Mat3::from_cols(to[0], to[1], to[2]));
+    // Where the slot's floor is below it, a thick thing rests on it rather than through it.
+    let up = slot.rotation * Vec3::Y;
+    let lift = if up.y > 0.7 { up * (sides[thin] / 2.0 - 0.02).max(0.0) } else { Vec3::ZERO };
+    Transform::from_translation(slot.translation + lift - turn * middle).with_rotation(turn)
 }
 
 /// Puts a held or lying thing into a slot: a child of the container with no body of its own.

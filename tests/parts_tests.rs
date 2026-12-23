@@ -1,9 +1,9 @@
 //! Phase 5 limits: what each weight class is, and what a toolbox and a backpack take.
 
-use bevy::prelude::Transform;
+use bevy::prelude::{Quat, Transform, Vec3};
 use my_golf_4_car::bukhanka::hands::{CarryClass, carry};
 use my_golf_4_car::bukhanka::inventory::{ItemSizeClass, JackKind, PhysicalItem, StorageContainer, WorkshopKind};
-use my_golf_4_car::bukhanka::storage::{Refusal, pack_check};
+use my_golf_4_car::bukhanka::storage::{Refusal, pack_check as check_sized, slot_pose};
 
 #[test]
 fn every_weight_class_has_its_bounds() {
@@ -26,6 +26,17 @@ fn container(kind: WorkshopKind) -> StorageContainer {
 
 fn thing(kind: WorkshopKind, weight_kg: f32, volume_l: f32, size: ItemSizeClass) -> PhysicalItem {
     PhysicalItem { label: "Thing".to_owned(), kind, weight_kg, volume_l, size, stowed_in: None, hung_on: None }
+}
+
+/// A check of something that is small to the tape measure.
+fn pack_check(
+    kind: WorkshopKind,
+    container: &StorageContainer,
+    used: (f32, f32),
+    taken: &[usize],
+    thing: &PhysicalItem,
+) -> Result<usize, Refusal> {
+    check_sized(kind, container, used, taken, thing, Vec3::splat(0.05))
 }
 
 fn small(kind: WorkshopKind) -> PhysicalItem {
@@ -89,4 +100,30 @@ fn each_thing_has_its_places_and_they_run_out() {
     let rag = small(WorkshopKind::Rag);
     assert_eq!(pack_check(WorkshopKind::Backpack, &bag, (0.0, 0.0), &all[..9], &rag), Ok(9));
     assert_eq!(pack_check(WorkshopKind::Backpack, &bag, (0.0, 0.0), &all, &rag), Err(Refusal::Full));
+}
+
+#[test]
+fn what_is_longer_than_the_inside_is_refused_however_light() {
+    let into = |kind, size| check_sized(kind, &container(kind), (0.0, 0.0), &[], &small(WorkshopKind::VehiclePart), size);
+    // Whichever way round its sides are named.
+    assert_eq!(into(WorkshopKind::Toolbox, Vec3::new(0.02, 0.47, 0.2)), Ok(0));
+    assert_eq!(into(WorkshopKind::Toolbox, Vec3::new(0.02, 0.48, 0.2)), Err(Refusal::TooBig));
+    assert_eq!(into(WorkshopKind::Toolbox, Vec3::new(0.3, 0.24, 0.02)), Err(Refusal::TooBig));
+    assert_eq!(into(WorkshopKind::Backpack, Vec3::new(0.3, 0.33, 0.02)), Ok(0));
+    // The grille, and the fan belt.
+    assert_eq!(into(WorkshopKind::Backpack, Vec3::new(0.83, 0.3, 0.05)), Err(Refusal::TooBig));
+    assert_eq!(into(WorkshopKind::Toolbox, Vec3::new(0.35, 0.34, 0.013)), Err(Refusal::TooBig));
+}
+
+#[test]
+fn a_part_or_spare_lies_along_its_slot_by_its_middle() {
+    let slot = Transform::from_xyz(0.0, 0.03, 0.0).with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+    // A rod standing along Y, its origin well below it.
+    let (middle, size) = (Vec3::new(0.0, 0.3, 0.0), Vec3::new(0.04, 0.22, 0.02));
+    let pose = slot_pose(slot, WorkshopKind::Spare, (middle, size));
+    assert!((pose.rotation * Vec3::Y).abs_diff_eq(slot.rotation * Vec3::Z, 1e-4), "long along the lane");
+    assert!((pose.rotation * Vec3::Z).abs_diff_eq(Vec3::Y, 1e-4), "thin side up");
+    assert!(pose.transform_point(middle).abs_diff_eq(slot.translation, 1e-4));
+    // A tool is modelled to lie as it is.
+    assert_eq!(slot_pose(slot, WorkshopKind::Wrench(13), (middle, size)), slot);
 }

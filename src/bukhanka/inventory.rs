@@ -40,7 +40,7 @@ use super::wrench::{
     tool_fits, work_the_tool,
 };
 use super::assets::build_convex_collider;
-use super::storage::{LidPick, Refusal, Stowed, pack_check, slot_pose, stow, tuck_away, unstow};
+use super::storage::{LidPick, Refusal, Stowed, bounds, pack_check, slot_pose, stow, tuck_away, unstow};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
 use super::wheels::{index_of, is_tyre, is_wheel, rim_of, tyre_of};
@@ -1222,6 +1222,7 @@ struct MechQueries<'w, 's> {
     lying_q: Query<'w, 's, (Entity, &'static GlobalTransform), With<PhysicalItem>>,
     stores_q: Query<'w, 's, &'static mut StorageContainer>,
     stowed_q: Query<'w, 's, &'static Stowed>,
+    shapes_q: Query<'w, 's, &'static Collider>,
     hinges_q: Query<'w, 's, &'static mut HingePart>,
     gates_q: Query<'w, 's, &'static mut GarageGate>,
     hooks_q: Query<'w, 's, (&'static mut WorkLampHook, &'static GlobalTransform)>,
@@ -2337,8 +2338,8 @@ fn handle_mechanic_interactions(
                             && let Ok((mut item, ..)) = mq.items_q.get_mut(held)
                         {
                             item.stowed_in = Some(bag);
-                            let com = mq.coms_q.get(held).map_or(Vec3::ZERO, |c| c.0);
-                            let pose = slot_pose(store.slots[old.slot], item.kind, com);
+                            let around = bounds(mq.shapes_q.get(held).ok());
+                            let pose = slot_pose(store.slots[old.slot], item.kind, around);
                             stow(&mut commands, held, bag, old.slot, pose);
                         }
                         commands.entity(part_ent).remove::<Stowed>();
@@ -2823,7 +2824,7 @@ fn handle_drop_pack_backpack_keys(
     mut hinges_q: Query<&mut HingePart>,
     children_q: Query<&Children>,
     place_preview: Res<super::socket_behaviour::SurfacePlacePreview>,
-    (rest_q, cargo_q, mut held_cable, colliders_q, sensors_q, doorways_q, parents_q, stowed_q, coms_q, mut fasteners_q): (
+    (rest_q, cargo_q, mut held_cable, colliders_q, sensors_q, doorways_q, parents_q, stowed_q, mut fasteners_q): (
         Query<&RestPose>,
         Query<(&CargoLocked, &GlobalTransform)>,
         ResMut<HeldCable>,
@@ -2832,7 +2833,6 @@ fn handle_drop_pack_backpack_keys(
         Query<&DoorwayCollider>,
         Query<&ChildOf>,
         Query<&Stowed>,
-        Query<&CenterOfMass>,
         Query<&mut LooseFastener>,
     ),
 ) {
@@ -3152,14 +3152,14 @@ fn handle_drop_pack_backpack_keys(
             }
         }
         let taken: Vec<usize> = cont.stored_items.iter().filter_map(|&e| stowed_q.get(e).ok().map(|s| s.slot)).collect();
-        match pack_check(box_kind, cont, used, &taken, thing) {
+        let around = bounds(colliders_q.get(held_ent).ok());
+        match pack_check(box_kind, cont, used, &taken, thing, around.1) {
             Err(refusal) => {
                 hands.notify(refusal.why(&thing.label));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
             Ok(slot) => {
-                let com = coms_q.get(held_ent).map_or(Vec3::ZERO, |c| c.0);
-                let pose = slot_pose(cont.slots[slot], thing.kind, com);
+                let pose = slot_pose(cont.slots[slot], thing.kind, around);
                 let label = thing.label.clone();
                 stow(&mut commands, held_ent, box_ent, slot, pose);
                 if let Ok((_, Some(mut cont), ..)) = items_q.get_mut(box_ent) {
