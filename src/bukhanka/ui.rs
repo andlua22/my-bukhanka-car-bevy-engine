@@ -1779,7 +1779,15 @@ fn update_diagnostics_tab(
         if !sim.missing_reason.is_empty() { faults.push(sim.missing_reason.clone()); }
         if tires.any_punctured() { faults.push("Punctured / Flat tire detected!".to_owned()); }
         if wiring.disconnected_count > 0 { faults.push(format!("{} wiring cable(s) unplugged!", wiring.disconnected_count)); }
-        if fluids.oil_drain_plug_open { faults.push("Oil drain plug OPEN!".to_owned()); }
+        for (rate, what) in [
+            (fluids.oil_leak_rate_lps, "Oil"),
+            (fluids.coolant_leak_rate_lps, "Coolant"),
+            (fluids.fuel_leak_rate_lps, "Fuel"),
+        ] {
+            if rate > 0.0 {
+                faults.push(format!("{what} is leaking!"));
+            }
+        }
         if sim.overheating { faults.push("Radiator OVERHEATING!".to_owned()); }
         if faults.is_empty() {
             **at = "All systems nominal — ready to drive!".to_owned();

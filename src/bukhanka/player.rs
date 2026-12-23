@@ -1165,7 +1165,6 @@ fn update_interaction_raycast(
         if let Ok(fp) = rq.fpts_q.get(cur) {
             let (title, sub) = match fp.kind {
                 ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), format!("Oil {:.1}/{:.1} L | Hold LMB/R with Oil Canister", fluids.oil_liters, fluids.oil_max_liters)),
-                ServicePointKind::OilDrainPlug => ("Oil Pan Drain Plug".to_owned(), if fluids.oil_drain_plug_open { "OPEN — leaking! E w/ 17/19mm to close".to_owned() } else { "Closed | E w/ 17/19mm Wrench to drain".to_owned() }),
                 ServicePointKind::OilDipstick => (
                     "Oil Dipstick".to_owned(),
                     format!("E: Pull & read | {} | Shift+E: Take it out", fluids.dipstick_status()),
@@ -2410,17 +2409,21 @@ mod tests {
         let mut r = Rig::with_mechanicals();
         let (plug, root) = (r.part("Part_UMZ417_DrainPlug"), r.root);
         let bolt = PLUG - Vec3::Y * 0.01;
-        let points: Vec<_> = {
-            let mut q = r.app.world_mut().query::<(&FluidServicePoint, &Transform, Has<Mesh3d>)>();
-            q.iter(r.app.world())
-                .filter(|(p, ..)| p.kind == ServicePointKind::OilDrainPlug)
-                .map(|(_, t, mesh)| (t.translation, mesh))
-                .collect()
+        // A 19 mm wrench slips on it; a ratchet with its 17 mm socket draws it.
+        let socket = {
+            let mut q = r.app.world_mut().query::<(Entity, &BoltSocket)>();
+            q.iter(r.app.world()).find(|(_, b)| b.name.contains("DrainPlug")).unwrap().0
         };
-        assert!(
-            matches!(points[..], [(at, false)] if at.abs_diff_eq(PLUG, 1e-4)),
-            "the drain point sits on its anchor without a mesh of its own: {points:?}"
-        );
+        let tightness = |r: &Rig| r.app.world().get::<BoltSocket>(socket).unwrap().tightness;
+        for (kind, left) in [(WorkshopKind::Wrench(19), 1.0), (WorkshopKind::Ratchet(Some(17)), 0.75)] {
+            hold(&mut r, Some(kind));
+            r.aim(root, bolt + BELOW, bolt);
+            r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+            r.click();
+            r.run(30);
+            assert_eq!(tightness(&r), left, "{kind:?}");
+        }
+        set_bolts(&mut r, plug, 1.0);
         hold(&mut r, Some(WorkshopKind::Wrench(17)));
         let t = r.aim(root, bolt + BELOW, bolt);
         assert_eq!(t.kind, InteractKind::Bolt, "{t:?}");

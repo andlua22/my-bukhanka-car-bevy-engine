@@ -2505,21 +2505,7 @@ fn handle_mechanic_interactions(
         }
         InteractKind::Connector => handle_wire_click(t_ent, &mut mq, &mut hands, &registry, cam_q.single().ok()),
         InteractKind::FluidPoint => {
-            if target.title.contains("Drain Plug") {
-                if held_kind == Some(WorkshopKind::Wrench(17)) || held_kind == Some(WorkshopKind::Wrench(19)) {
-                    fluids.oil_drain_plug_open = !fluids.oil_drain_plug_open;
-                    hands.use_anim_timer = 0.35;
-                    hands.push_sfx(MechanicSfx::RatchetClick);
-                    hands.notify(if fluids.oil_drain_plug_open {
-                        "Oil drain plug OPEN! Slide Oil Drain Pan underneath!"
-                    } else {
-                        "Oil drain plug tightened closed."
-                    });
-                } else {
-                    hands.notify("Use 17mm or 19mm Wrench on oil drain plug.");
-                    hands.push_sfx(MechanicSfx::ErrorBuzz);
-                }
-            } else if target.title.contains("Dipstick")
+            if target.title.contains("Dipstick")
                 && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight))
             {
                 // Taken out altogether: it has no bolts, and its point would otherwise keep every click.

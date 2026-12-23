@@ -6,6 +6,7 @@ use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry};
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
+    drain_flow_lps,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -125,4 +126,24 @@ fn a_slow_weep_is_counted_to_the_drop() {
     let lost = 10.6 - app.world().resource::<VehicleFluids>().coolant_liters;
     assert!((lost - 0.45).abs() < 0.01, "0.015 L/s for 30 s, not {lost}");
     assert!((everything(&mut app) - before).abs() < 0.001, "{} of {before} L", everything(&mut app));
+}
+
+#[test]
+fn the_drain_runs_at_the_plug_and_slower_as_it_empties() {
+    assert!((drain_flow_lps(1.0) - 0.14).abs() < 1e-6);
+    assert!((drain_flow_lps(0.25) - 0.07).abs() < 1e-6);
+    assert_eq!(drain_flow_lps(0.0), 0.0);
+    let mut app = yard();
+    slack_drain_bolt(&mut app);
+    run(&mut app, 0.5);
+    let drops: Vec<Vec3> = app.world_mut().query_filtered::<&Transform, With<FluidDroplet>>().iter(app.world()).map(|t| t.translation).collect();
+    assert!(!drops.is_empty());
+    for d in drops {
+        assert!((d.x - 0.045).abs() < 1e-3 && (d.z - 0.88).abs() < 1e-3, "{d}");
+    }
+    // From 4.8 of 5.5 L the sump is dry after 2·√(4.8·5.5)/0.14 = 73 s.
+    run(&mut app, 70.0);
+    assert!(app.world().resource::<VehicleFluids>().oil_liters > 0.0);
+    run(&mut app, 4.0);
+    assert!(app.world().resource::<VehicleFluids>().oil_liters < 0.001);
 }
