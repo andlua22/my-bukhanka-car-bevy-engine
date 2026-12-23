@@ -303,6 +303,8 @@ pub struct HandsState {
     /// A thing too heavy to lift that the hands pull along, and how far ahead of the player.
     pub dragging: Option<Entity>,
     pub drag_distance: f32,
+    /// How far the dragged thing may be before it slips.
+    pub drag_limit: f32,
     /// What the hands hold, with whatever is inside it.
     pub held_kg: f32,
     /// The hands and the worn backpack together.

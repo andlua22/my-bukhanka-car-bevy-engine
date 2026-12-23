@@ -70,6 +70,8 @@ pub fn start_drag(commands: &mut Commands, hands: &mut HandsState, thing: Entity
     ));
     hands.dragging = Some(thing);
     hands.drag_distance = distance.clamp(1.0, 2.0);
+    // Taken by its far end it starts further off than the hands let go at: it gets room to come in.
+    hands.drag_limit = (distance + 0.5).max(LET_GO_M);
 }
 
 pub fn let_go_of_drag(commands: &mut Commands, hands: &mut HandsState) {
@@ -95,7 +97,10 @@ pub fn drag_heavy(
     };
     let eye = cam.translation().xz();
     let middle = (at.0 + turn.0 * com.0).xz();
-    if engine.driving_mode || eye.distance(middle) > LET_GO_M {
+    let far = eye.distance(middle);
+    // Once it has come in, the usual reach holds again.
+    hands.drag_limit = hands.drag_limit.min(far + 0.5).max(LET_GO_M);
+    if engine.driving_mode || far > hands.drag_limit {
         let_go_of_drag(&mut commands, &mut hands);
         hands.notify("It slipped out of your hands.");
         return;

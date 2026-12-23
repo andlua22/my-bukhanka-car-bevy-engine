@@ -3161,6 +3161,14 @@ mod tests {
         r.run(3);
         assert_eq!(r.app.world().resource::<HandsState>().dragging, None);
         assert!(r.app.world().get::<crate::bukhanka::hands::Dragged>(axle).is_none());
+
+        // Taken from further off than the hands let go at, it comes in and stays in them.
+        let now = r.global(axle).translation;
+        r.aim(origin, now + Vec3::new(0.0, 1.2, 3.2), now);
+        r.click();
+        r.run(240);
+        assert_eq!(r.app.world().resource::<HandsState>().dragging, Some(axle));
+        assert!(r.global(axle).translation.z > now.z + 0.8, "{} from {now}", r.global(axle).translation);
     }
 
     #[test]
