@@ -4,7 +4,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 
 use super::detach::{ClearOfVehicle, Released};
-use super::inventory::{ItemSizeClass, PhysicalItem, SimLayer, StorageContainer, WorkshopKind};
+use super::inventory::{HandsState, ItemSizeClass, PhysicalItem, SimLayer, StorageContainer, WorkshopKind};
 
 /// A container's lid or flap, as the crosshair finds it; holds the container.
 #[derive(Component)]
@@ -134,16 +134,18 @@ pub fn unstow(commands: &mut Commands, thing: Entity, at: Transform) {
     ));
 }
 
-/// What is put away is not there for the crosshair or for anything else.
+/// What is packed, worn or hung up is not there for the crosshair or for anything else.
 pub fn tuck_away(
     mut commands: Commands,
+    hands: Res<HandsState>,
     // A part fitted again is no longer an item, and still has to get its colliders back.
     items: Query<(Entity, Option<&PhysicalItem>, Option<&Tucked>), Or<(With<PhysicalItem>, With<Tucked>)>>,
     children_q: Query<&Children>,
     solid_q: Query<(), (With<Collider>, Without<ColliderDisabled>)>,
 ) {
     for (entity, item, tucked) in &items {
-        match (item.is_some_and(|i| i.stowed_in.is_some()), tucked) {
+        let away = item.is_some_and(|i| i.stowed_in.is_some() || i.hung_on.is_some()) || hands.worn_backpack == Some(entity);
+        match (away, tucked) {
             (true, None) => {
                 let mut off = Vec::new();
                 let mut stack = vec![entity];

@@ -71,6 +71,15 @@ pub struct GarageGate {
     pub is_open: bool,
 }
 
+/// What the crosshair finds of a hook: the ring, and the room below it where a hung lamp is, which
+/// is taken down through the hook. The hook lies turned, so that its +Z is down.
+pub fn lamp_hook_collider() -> Collider {
+    Collider::compound(vec![
+        (Vec3::ZERO, Quat::IDENTITY, Collider::sphere(0.10)),
+        (Vec3::new(0.0, 0.0, 0.15), Quat::IDENTITY, Collider::cuboid(0.12, 0.12, 0.30)),
+    ])
+}
+
 /// Predefined hooks where `Tool_WorkLamp` can be physically hung.
 #[derive(Component, Clone, Copy)]
 pub struct WorkLampHook {
@@ -1294,7 +1303,7 @@ fn setup_garage_and_yard(
             MeshMaterial3d(pit_curb_mat.clone()),
             RigidBody::Static,
             Sensor,
-            Collider::sphere(0.10),
+            lamp_hook_collider(),
             Transform::from_translation(pos).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
         ));
     }

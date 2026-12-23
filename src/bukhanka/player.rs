@@ -1213,7 +1213,12 @@ fn update_interaction_raycast(
             *target = InteractionTarget {
                 entity: Some(cur),
                 title: hook.label.to_owned(),
-                subtitle: "E / Click while holding Work Lamp to hang".to_owned(),
+                subtitle: if hook.occupied.is_some() {
+                    "E / Click: Take the lamp down"
+                } else {
+                    "E / Click while holding Work Lamp to hang"
+                }
+                .to_owned(),
                 kind: InteractKind::LampHook,
             };
             return;
@@ -3126,6 +3131,109 @@ mod tests {
         let left = r.global(spare).translation;
         let middle = lay + Vec3::X * 0.5;
         assert!(left.abs_diff_eq(middle, 0.2), "the worn one is where the van's own was seen: {left}");
+    }
+
+    #[test]
+    fn what_is_worn_hung_or_packed_takes_no_crosshair() {
+        let mut r = Rig::new();
+        let origin = add_storage(&mut r);
+        let [bag, flap] = ["Item_Backpack_Canvas", "Part_Backpack_Flap"].map(|n| named(&mut r, n));
+        let front = Vec3::new(0.0, 0.12, 0.14);
+        let found = |r: &mut Rig, at: Vec3| r.aim(origin, at + Vec3::new(0.0, 0.3, 0.9), at).entity;
+        let where_it_was = r.global(bag).transform_point(front);
+        assert_eq!(found(&mut r, where_it_was), Some(bag));
+        press(&mut r, KeyCode::KeyB);
+        assert!(switched_off(&r, bag));
+        assert_eq!(found(&mut r, where_it_was), None, "a worn bag is not left floating where it was put on");
+        press(&mut r, KeyCode::KeyB);
+        r.run(5);
+        assert!(!switched_off(&r, bag));
+        let lid = named(&mut r, "Col_Backpack_Flap");
+        assert!(!switched_off(&r, lid) && r.app.world().get::<HingePart>(flap).unwrap().is_open);
+
+        // A lamp on its hook is taken down through the hook.
+        let spot = Vec3::new(-8.0, 2.0, 3.0);
+        let hook = r
+            .app
+            .world_mut()
+            .spawn((
+                WorkLampHook { label: "Hook", occupied: None },
+                RigidBody::Static,
+                Sensor,
+                crate::bukhanka::environment::lamp_hook_collider(),
+                Transform::from_translation(spot).with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
+            ))
+            .id();
+        let lamp = r
+            .app
+            .world_mut()
+            .spawn((
+                PhysicalItem {
+                    label: "Work Lamp".to_owned(),
+                    kind: WorkshopKind::WorkLamp,
+                    weight_kg: 0.9,
+                    volume_l: 1.4,
+                    size: ItemSizeClass::Medium,
+                    stowed_in: None,
+                    hung_on: None,
+                },
+                Collider::cuboid(0.1, 0.3, 0.1),
+                RigidBody::Kinematic,
+                Sensor,
+                CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                Transform::from_xyz(-8.0, 1.0, 1.0),
+                Visibility::default(),
+            ))
+            .id();
+        r.run(3);
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(lamp);
+        assert_eq!(found(&mut r, spot), Some(hook));
+        r.click();
+        r.run(5);
+        assert!(r.hand().is_none() && switched_off(&r, lamp));
+        // Aimed at where the lamp hangs, it is the hook that answers.
+        assert_eq!(found(&mut r, spot - Vec3::Y * 0.2), Some(hook));
+        r.click();
+        r.run(3);
+        assert_eq!(r.hand(), Some(lamp));
+        assert!(!switched_off(&r, lamp));
+        assert!(r.app.world().get::<WorkLampHook>(hook).unwrap().occupied.is_none());
+    }
+
+    #[test]
+    fn a_packed_engine_part_keeps_its_proxies_off() {
+        let mut r = Rig::with_mechanicals();
+        add_storage(&mut r);
+        let [bag, flap] = ["Item_Backpack_Canvas", "Part_Backpack_Flap"].map(|n| named(&mut r, n));
+        r.app.world_mut().get_mut::<HingePart>(flap).unwrap().is_open = true;
+        r.run(90);
+        let gear = r.part("Part_Drive_Gear_4th");
+        // Off the van, so that nothing shuts it for being inside the gearbox.
+        r.app.world_mut().get_mut::<DetachablePart>(gear).unwrap().installed = false;
+        let proxies: Vec<Entity> = r
+            .app
+            .world()
+            .get::<Children>(gear)
+            .unwrap()
+            .iter()
+            .filter(|&c| r.app.world().get::<ParsedColliderProxy>(c).is_some())
+            .collect();
+        assert!(!proxies.is_empty());
+        // Put straight into the bag: what is under test is that it stays off.
+        r.app.world_mut().entity_mut(gear).insert((
+            PhysicalItem {
+                label: "Gear".to_owned(),
+                kind: WorkshopKind::VehiclePart,
+                weight_kg: 0.9,
+                volume_l: 0.4,
+                size: ItemSizeClass::Small,
+                stowed_in: Some(bag),
+                hung_on: None,
+            },
+            ChildOf(bag),
+        ));
+        r.run(5);
+        assert!(proxies.iter().all(|&p| switched_off(&r, p)));
     }
 
     fn bolts(r: &mut Rig, size: u8, count: u8) -> Entity {

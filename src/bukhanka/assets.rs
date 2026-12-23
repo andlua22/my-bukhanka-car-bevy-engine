@@ -431,6 +431,7 @@ pub(crate) fn shut_enclosed_proxies(
     parts_q: Query<&DetachablePart>,
     children_q: Query<&Children>,
     proxies_q: Query<Has<ColliderDisabled>, With<ParsedColliderProxy>>,
+    tucked_q: Query<(), With<super::storage::Tucked>>,
 ) {
     let part = |name: &str| registry.parts_by_name.get(name).copied();
     let mounted = |name: &str| part(name).and_then(|e| parts_q.get(e).ok()).is_some_and(|p| p.installed);
@@ -443,7 +444,8 @@ pub(crate) fn shut_enclosed_proxies(
     let state = |n: &str| part(n).and_then(|e| parts_q.get(e).ok()).map(|p| p.installed);
     let case = (CASE, mounted(CASE) && !meant_by_a_bare_hand(CASE, state, |_| true));
     for (name, shut) in inside.chain([case]) {
-        let Some(children) = part(name).and_then(|e| children_q.get(e).ok()) else {
+        // A part that is packed away stays off altogether.
+        let Some(children) = part(name).filter(|&e| !tucked_q.contains(e)).and_then(|e| children_q.get(e).ok()) else {
             continue;
         };
         // A proxy is a node, and its primitive child may carry a collider of its own.

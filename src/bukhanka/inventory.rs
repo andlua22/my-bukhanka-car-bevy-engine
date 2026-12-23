@@ -2377,6 +2377,24 @@ fn handle_mechanic_interactions(
                     hands.notify(format!("Hung Work Lamp on {}", hook.label));
                     hands.push_sfx(MechanicSfx::MetalDrop);
                 }
+            } else if hands.carried().is_none()
+                && let Ok((mut hook, _)) = mq.hooks_q.get_mut(t_ent)
+                && let Some(lamp) = hook.occupied
+                && let Ok((mut item, _, vis, _)) = mq.items_q.get_mut(lamp)
+            {
+                (hook.occupied, item.hung_on) = (None, None);
+                commands.entity(lamp).insert((
+                    RigidBody::Kinematic,
+                    Sensor,
+                    SleepingDisabled,
+                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                ));
+                if let Some(mut vis) = vis {
+                    *vis = Visibility::Visible;
+                }
+                hands.main_hand = Some(lamp);
+                hands.notify(format!("Took the Work Lamp off {}", hook.label));
+                hands.push_sfx(MechanicSfx::MetalDrop);
             } else {
                 hands.notify("Hold Work Lamp to hang on this hook.");
             }
