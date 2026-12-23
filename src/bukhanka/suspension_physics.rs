@@ -9,7 +9,7 @@ use super::environment::MudPatchZones;
 use super::inventory::{HandsState, JackState, MechanicSfx, SimLayer};
 use super::surface;
 use super::drivetrain::{self, DrivetrainState};
-use super::tire_physics::VehicleTiresState;
+use super::tire_physics::{FLAT_SINK_M, VehicleTiresState};
 use super::wheels::{BARE_RIM_GRIP, RIM_RADIUS};
 
 /// Wheel hub positions live in `wheels.rs` (single source of truth, verified against the GLB).
@@ -290,7 +290,7 @@ fn step_dynamic_suspension_and_tires(
         let eff_radius = if !installed {
             0.160
         } else if tires.tires[i].tyred {
-            spec.radius - flat * 0.085
+            spec.radius - flat * FLAT_SINK_M
         } else {
             RIM_RADIUS
         };

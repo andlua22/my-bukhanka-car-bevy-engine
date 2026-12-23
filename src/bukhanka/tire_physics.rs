@@ -1,4 +1,5 @@
 use avian3d::prelude::*;
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 
 use super::assets::{BukhankaRegistry, DetachablePart, WheelCorner};
@@ -210,12 +211,42 @@ pub struct PunctureHazard {
 #[derive(Component)]
 pub struct FootPumpProp;
 
-/// Marker on `Part_Wheel_Tire_*` child meshes so we visually deform/squish flat tires.
+/// Outer radius of a tyre at full pressure, m.
+pub const TYRE_RADIUS: f32 = 0.372;
+/// How far a flat tyre lets its wheel down, m: the physics radius and the drawn one alike.
+pub const FLAT_SINK_M: f32 = 0.085;
+/// The bottom share of a tyre's height that flattens, and how much wider it gets at the ground.
+const FLAT_ZONE: f32 = 0.30;
+const FLAT_BULGE: f32 = 0.14;
+
+/// Where a point of a tyre goes at `flat` 0..1, in the wheel's frame without its spin: the axle is
+/// X and the ground is down.
+pub fn squash(point: Vec3, flat: f32) -> Vec3 {
+    let top = -TYRE_RADIUS * (1.0 - 2.0 * FLAT_ZONE);
+    if point.y >= top {
+        return point;
+    }
+    let zone = top + TYRE_RADIUS;
+    let down = ((top - point.y) / zone).clamp(0.0, 1.0);
+    let y = top - (top - point.y) * (1.0 - flat * FLAT_SINK_M / zone);
+    Vec3::new(point.x * (1.0 + FLAT_BULGE * flat * down), y, point.z)
+}
+
+/// A tyre drawn out of shape: its own copies of its meshes, and what they were.
 #[derive(Component)]
-pub struct TireVisualMesh {
-    pub corner: WheelCorner,
-    pub rest_scale: Vec3,
-    pub rest_pos: Vec3,
+struct FlatTyre {
+    meshes: Vec<FlatMesh>,
+    /// Flatness and wheel angle the copies were last shaped for.
+    drawn: Option<(f32, f32)>,
+}
+
+struct FlatMesh {
+    primitive: Entity,
+    shared: Handle<Mesh>,
+    own: Handle<Mesh>,
+    rest: Vec<[f32; 3]>,
+    /// From the mesh to the wheel.
+    place: Affine3A,
 }
 
 /// Per-wheel tire pressure, tread wear, road hazards, air-leak punctures,
@@ -226,15 +257,10 @@ impl Plugin for TirePhysicsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VehicleTiresState>()
             .add_systems(Startup, spawn_road_hazards)
-            .add_systems(Update, attach_tire_components)
+            .add_systems(Update, (attach_tire_components, shape_flat_tyres))
             .add_systems(
                 FixedUpdate,
-                (
-                    step_tire_hazards_and_wear,
-                    apply_tire_deformation_and_forces,
-                )
-                    .chain()
-                    .before(PhysicsSystems::First),
+                step_tire_hazards_and_wear.before(PhysicsSystems::First),
             );
     }
 }
@@ -283,33 +309,18 @@ fn attach_tire_components(
     mut commands: Commands,
     registry: Res<BukhankaRegistry>,
     mut state: ResMut<VehicleTiresState>,
-    tf_q: Query<&Transform>,
 ) {
     if state.attached_entities || !registry.vehicle_ready {
         return;
     }
-    let rim_map = [
-        ("Part_Wheel_Rim_FL", "Part_Wheel_Tire_FL", WheelCorner::FrontLeft),
-        ("Part_Wheel_Rim_FR", "Part_Wheel_Tire_FR", WheelCorner::FrontRight),
-        ("Part_Wheel_Rim_RL", "Part_Wheel_Tire_RL", WheelCorner::RearLeft),
-        ("Part_Wheel_Rim_RR", "Part_Wheel_Tire_RR", WheelCorner::RearRight),
-    ];
     let mut attached = 0usize;
-    for (rim_name, tire_name, corner) in rim_map {
-        if let Some(&rim_ent) = registry.parts_by_name.get(rim_name) {
+    for spec in &super::wheels::WHEEL_SPECS {
+        if let Some(&rim_ent) = registry.parts_by_name.get(spec.rim_part_name) {
             commands.entity(rim_ent).insert(TireState {
-                corner,
+                corner: spec.corner,
                 ..default()
             });
             attached += 1;
-        }
-        if let Some(&tire_ent) = registry.parts_by_name.get(tire_name) {
-            let tf = tf_q.get(tire_ent).copied().unwrap_or(Transform::IDENTITY);
-            commands.entity(tire_ent).insert(TireVisualMesh {
-                corner,
-                rest_scale: tf.scale,
-                rest_pos: tf.translation,
-            });
         }
     }
     if attached > 0 {
@@ -460,34 +471,82 @@ fn step_tire_hazards_and_wear(
     }
 }
 
-fn apply_tire_deformation_and_forces(
-    time: Res<Time>,
-    state: Res<VehicleTiresState>,
-    mut visuals_q: Query<
-        (&TireVisualMesh, &mut Transform, Option<&super::assets::DetachablePart>),
-        Without<super::inventory::PhysicalItem>,
-    >,
+/// Flattens the bottom of a mounted tyre by what it has lost in pressure. The mesh spins with the
+/// wheel and the flat stays on the ground, so it is the vertices that move, not a transform.
+#[allow(clippy::too_many_arguments)]
+fn shape_flat_tyres(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    tires: Res<VehicleTiresState>,
+    drive: Option<Res<super::drivetrain::DrivetrainState>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    parts_q: Query<&DetachablePart>,
+    children_q: Query<&Children>,
+    tf_q: Query<&Transform>,
+    mut mesh_q: Query<&mut Mesh3d>,
+    mut flat_q: Query<&mut FlatTyre>,
 ) {
-    let dt = time.delta_secs().min(0.05);
-    // NOTE: the chassis lean from a deflated corner is produced by `suspension_physics`, which
-    // shrinks that wheel's effective radius. Writing into `sim.veh_pitch/roll` here was dead code:
-    // `sync_sim_state_from_dynamic_body` overwrites both from the rigid body every PostUpdate.
-
-    // Squish visual tire meshes when deflated ONLY while installed on the wheel rim!
-    // Detached/held/dropped tires are managed by PhysicalInventoryPlugin + Avian3D.
-    for (tv, mut tf, part_opt) in &mut visuals_q {
-        if part_opt.is_some_and(|p| !p.installed) {
+    let part = |name: &str| {
+        let &entity = registry.parts_by_name.get(name)?;
+        parts_q.get(entity).ok().map(|p| (entity, p.installed))
+    };
+    for (i, spec) in super::wheels::WHEEL_SPECS.iter().enumerate() {
+        let Some((tyre, tyre_on)) = part(spec.tyre_part_name) else { continue };
+        let mounted = tyre_on && part(spec.rim_part_name).is_none_or(|(_, on)| on);
+        let flat = if mounted { 1.0 - (tires.tires[i].pressure_bar / 2.2).clamp(0.0, 1.0) } else { 0.0 };
+        if flat < 0.01 {
+            if let Ok(shaped) = flat_q.get(tyre) {
+                for mesh in &shaped.meshes {
+                    if let Ok(mut drawn) = mesh_q.get_mut(mesh.primitive) {
+                        drawn.0 = mesh.shared.clone();
+                    }
+                }
+                commands.entity(tyre).remove::<FlatTyre>();
+            }
             continue;
         }
-        let idx = VehicleTiresState::corner_index(tv.corner);
-        let flat = 1.0 - (state.tires[idx].pressure_bar / 2.2).clamp(0.0, 1.0);
-        let want_scale = Vec3::new(
-            tv.rest_scale.x * (1.0 + flat * 0.14),
-            tv.rest_scale.y * (1.0 - flat * 0.085),
-            tv.rest_scale.z * (1.0 - flat * 0.085),
-        );
-        tf.scale = tf.scale.lerp(want_scale, (dt * 8.0).min(1.0));
-        tf.translation = tv.rest_pos;
+        let Ok(mut shaped) = flat_q.get_mut(tyre) else {
+            let at = tf_q.get(tyre).copied().unwrap_or_default().compute_affine();
+            let mut copies = Vec::new();
+            for &child in children_q.get(tyre).into_iter().flatten() {
+                let Ok(mut drawn) = mesh_q.get_mut(child) else { continue };
+                let Some(mesh) = meshes.get(&drawn.0).cloned() else { continue };
+                let Some(rest) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else {
+                    continue;
+                };
+                let rest = rest.to_vec();
+                let place = at * tf_q.get(child).copied().unwrap_or_default().compute_affine();
+                let own = meshes.add(mesh);
+                copies.push(FlatMesh {
+                    primitive: child,
+                    shared: std::mem::replace(&mut drawn.0, own.clone()),
+                    own,
+                    rest,
+                    place,
+                });
+            }
+            commands.entity(tyre).insert(FlatTyre { meshes: copies, drawn: None });
+            continue;
+        };
+        let spin = drive.as_ref().map_or(0.0, |d| d.wheels[i].spin_angle);
+        if shaped.drawn.is_some_and(|(f, s)| (f - flat).abs() < 0.002 && (s - spin).abs() < 0.01) {
+            continue;
+        }
+        shaped.drawn = Some((flat, spin));
+        let turn = Quat::from_rotation_x(spin);
+        for copy in &shaped.meshes {
+            let Some(mut mesh) = meshes.get_mut(&copy.own) else { continue };
+            let back = copy.place.inverse();
+            let points: Vec<[f32; 3]> = copy
+                .rest
+                .iter()
+                .map(|&p| {
+                    let level = turn * copy.place.transform_point3(Vec3::from(p));
+                    back.transform_point3(turn.inverse() * squash(level, flat)).to_array()
+                })
+                .collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points);
+        }
     }
 }
 
@@ -550,6 +609,59 @@ mod tests {
         }
         let pull = world.resource::<VehicleTiresState>().tires[0].pressure_bar;
         (world.get::<TireState>(wheel).unwrap().clone(), pull)
+    }
+
+    #[test]
+    fn a_flat_tyre_loses_underneath_what_the_wheel_drops() {
+        let tread = Vec3::new(0.1145, -TYRE_RADIUS, 0.0);
+        let down = squash(tread, 1.0);
+        assert!((down.y - (-TYRE_RADIUS + FLAT_SINK_M)).abs() < 1e-6, "{down}");
+        assert!((down.x / tread.x - 1.14).abs() < 1e-5, "{down}");
+        // Only the bottom 30 % of its height moves.
+        for p in [Vec3::new(0.11, TYRE_RADIUS, 0.0), Vec3::new(0.11, 0.0, TYRE_RADIUS), Vec3::new(0.11, -0.148, 0.0)] {
+            assert_eq!(squash(p, 1.0), p);
+        }
+        assert_eq!(squash(tread, 0.0), tread);
+    }
+
+    #[test]
+    fn a_tyre_mesh_is_flattened_below_however_the_wheel_has_turned() {
+        let mut world = World::new();
+        world.init_resource::<BukhankaRegistry>();
+        world.init_resource::<VehicleTiresState>();
+        world.init_resource::<Assets<Mesh>>();
+        let mut drive = crate::bukhanka::drivetrain::DrivetrainState::default();
+        drive.wheels[0].spin_angle = 2.0;
+        world.insert_resource(drive);
+        let ring: Vec<[f32; 3]> = (0..64)
+            .map(|k| k as f32 / 64.0 * std::f32::consts::TAU)
+            .map(|a| [0.1, TYRE_RADIUS * a.sin(), TYRE_RADIUS * a.cos()])
+            .collect();
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::PointList, default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, ring);
+        let shared = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let mut part = rim(true);
+        part.name = "Part_Wheel_Tire_FL".to_owned();
+        let tyre = world.spawn((part, Transform::IDENTITY)).id();
+        let primitive = world.spawn((Mesh3d(shared.clone()), Transform::IDENTITY, ChildOf(tyre))).id();
+        world.resource_mut::<BukhankaRegistry>().parts_by_name.insert("Part_Wheel_Tire_FL".to_owned(), tyre);
+        world.resource_mut::<VehicleTiresState>().tires[0].pressure_bar = 0.0;
+        let shape = world.register_system(shape_flat_tyres);
+        world.run_system(shape).unwrap();
+        world.run_system(shape).unwrap();
+        let drawn = world.get::<Mesh3d>(primitive).unwrap().0.clone();
+        assert_ne!(drawn, shared, "the other wheels keep the shared mesh");
+        let lowest = |world: &World, mesh: &Handle<Mesh>| {
+            let turn = Quat::from_rotation_x(2.0);
+            let points = world.resource::<Assets<Mesh>>().get(mesh).unwrap();
+            let points = points.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+            points.iter().map(|&p| (turn * Vec3::from(p)).y).fold(f32::MAX, f32::min)
+        };
+        let (flat, round) = (lowest(&world, &drawn), lowest(&world, &shared));
+        assert!((flat - round - FLAT_SINK_M).abs() < 1e-3, "{round} -> {flat}");
+        world.resource_mut::<VehicleTiresState>().tires[0].pressure_bar = 2.2;
+        world.run_system(shape).unwrap();
+        assert_eq!(world.get::<Mesh3d>(primitive).unwrap().0, shared);
     }
 
     #[test]
