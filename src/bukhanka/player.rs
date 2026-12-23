@@ -1164,11 +1164,8 @@ fn update_interaction_raycast(
         }
         if let Ok(fp) = rq.fpts_q.get(cur) {
             let (title, sub) = match fp.kind {
-                ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), format!("Oil {:.1}/{:.1} L | Hold LMB/R with Oil Canister", fluids.oil_liters, fluids.oil_max_liters)),
-                ServicePointKind::OilDipstick => (
-                    "Oil Dipstick".to_owned(),
-                    format!("E: Pull & read | {} | Shift+E: Take it out", fluids.dipstick_status()),
-                ),
+                ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), "Hold LMB/R with Oil Canister".to_owned()),
+                ServicePointKind::OilDipstick => ("Oil Dipstick".to_owned(), "E: Pull it out and look at the marks".to_owned()),
                 ServicePointKind::RadiatorCap => ("Radiator Cap".to_owned(), format!("Coolant {:.1}/{:.1} L | Pour Coolant here", fluids.coolant_liters, fluids.coolant_max_liters)),
                 ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
                 ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
@@ -3867,16 +3864,14 @@ mod tests {
     }
 
     #[test]
-    fn the_dipstick_is_read_with_a_click_and_drawn_out_with_shift() {
+    fn the_dipstick_is_drawn_out_to_be_read_and_goes_back() {
         let mut r = Rig::with_mechanicals();
         r.run(3);
         let (root, stick) = (r.root, r.part("Part_UMZ417_Dipstick"));
         let eye = DIPSTICK + Vec3::new(0.0, 0.6, 0.0);
         let t = r.aim(root, eye, DIPSTICK);
         assert_eq!(t.kind, InteractKind::FluidPoint, "{t:?}");
-        r.click();
-        assert!(r.hand().is_none() && r.installed(stick));
-        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        assert!(!t.subtitle.contains(" L"), "the figure is read off the stick: {t:?}");
         r.click();
         assert_eq!(r.hand(), Some(stick));
         assert!(!r.installed(stick));

@@ -3,10 +3,10 @@
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry};
+use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, VehicleModule};
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
-    drain_flow_lps,
+    DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -158,4 +158,45 @@ fn a_pan_on_its_side_catches_nothing() {
     run(&mut app, 10.0);
     assert_eq!(app.world().get::<FluidContainer>(pan).unwrap().liters, 0.0);
     assert!(app.world_mut().query::<&SpillDecal>().iter(app.world()).map(|s| s.litres).sum::<f32>() > 0.3);
+}
+
+#[test]
+fn a_drawn_dipstick_is_wet_as_far_as_the_oil_stands() {
+    assert_eq!(dipstick_wet_m(3.5), DIPSTICK_MIN_M);
+    assert_eq!(dipstick_wet_m(5.5), DIPSTICK_MAX_M);
+    assert_eq!(dipstick_wet_m(1.0), 0.0);
+    let mut app = yard();
+    let stick = app
+        .world_mut()
+        .spawn(DetachablePart {
+            name: "Part_UMZ417_Dipstick".to_owned(),
+            module: VehicleModule::EngineUmz417,
+            installed: true,
+            required_bolts: Vec::new(),
+            mass_kg: 0.08,
+            mount_parent: None,
+            mount_local_tf: Transform::IDENTITY,
+        })
+        .id();
+    app.world_mut().resource_mut::<BukhankaRegistry>().parts_by_name.insert("Part_UMZ417_Dipstick".to_owned(), stick);
+    let film = |app: &mut App| {
+        app.update();
+        // The pieces of oil and the two marks, and how much rod the oil covers.
+        let pieces: Vec<f32> = app.world_mut().query_filtered::<&Transform, With<DipstickFilm>>().iter(app.world()).map(|t| t.scale.y).collect();
+        let marks = pieces.iter().filter(|&&long| (long - 0.003).abs() < 1e-5).count();
+        (marks, pieces.iter().sum::<f32>() - marks as f32 * 0.003)
+    };
+    assert_eq!(film(&mut app), (0, 0.0), "in its tube it shows nothing");
+    for (litres, wet) in [(4.8, 0.066), (2.5, 0.02), (0.0, 0.0)] {
+        app.world_mut().resource_mut::<VehicleFluids>().oil_liters = litres;
+        app.world_mut().get_mut::<DetachablePart>(stick).unwrap().installed = false;
+        let (marks, covered) = film(&mut app);
+        assert_eq!(marks, 2);
+        assert!((covered - wet).abs() < 1e-4, "{litres} L: {covered} m");
+        // It shows what was in the sump when it was drawn.
+        app.world_mut().resource_mut::<VehicleFluids>().oil_liters = 5.5;
+        assert!((film(&mut app).1 - wet).abs() < 1e-4);
+        app.world_mut().get_mut::<DetachablePart>(stick).unwrap().installed = true;
+        assert_eq!(film(&mut app), (0, 0.0), "put back, it is wiped");
+    }
 }

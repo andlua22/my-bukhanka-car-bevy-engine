@@ -704,6 +704,9 @@ fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
         (Vec3::new(0.0, -0.30, -1.18), Quat::from_euler(EulerRot::XYZ, 0.14, 0.0, 0.0))
     } else if name.contains("FrontGrille") {
         (Vec3::new(0.0, -0.22, -0.72), Quat::from_euler(EulerRot::XYZ, 0.12, 0.0, 0.0))
+    } else if name.contains("Dipstick") {
+        // Across the view, with the marked end where it can be read.
+        (Vec3::new(-0.18, -0.13, -0.50), Quat::from_rotation_z(1.05))
     } else if name.contains("Wiper") {
         (Vec3::new(0.18, -0.20, -0.48), Quat::from_euler(EulerRot::XYZ, 0.25, 0.35, -0.30))
     } else if name.contains("FoldingTable") {
@@ -2515,10 +2518,8 @@ fn handle_mechanic_interactions(
         }
         InteractKind::Connector => handle_wire_click(t_ent, &mut mq, &mut hands, &registry, cam_q.single().ok()),
         InteractKind::FluidPoint => {
-            if target.title.contains("Dipstick")
-                && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight))
-            {
-                // Taken out altogether: it has no bolts, and its point would otherwise keep every click.
+            if target.title.contains("Dipstick") {
+                // Drawn right out: it has no bolts, and its point would otherwise keep every click.
                 const DIPSTICK: &str = "Part_UMZ417_Dipstick";
                 let Some(&stick) = registry.parts_by_name.get(DIPSTICK) else {
                     return;
@@ -2541,12 +2542,7 @@ fn handle_mechanic_interactions(
                 spawn_assembly_socket(&mut commands, stick, DIPSTICK.to_owned(), mount_parent, mount_tf);
                 hands.main_hand = Some(stick);
                 hands.push_sfx(MechanicSfx::MetalDrop);
-                hands.notify("Drew the dipstick out.");
-            } else if target.title.contains("Dipstick") {
-                fluids.dipstick_pulled_timer = 4.5;
-                fluids.dipstick_last_reading = fluids.dipstick_status();
-                hands.notify(format!("Dipstick oil level: {}", fluids.dipstick_last_reading));
-                hands.push_sfx(MechanicSfx::SwitchClick);
+                hands.notify(format!("Drew the dipstick: {}", super::fluids::dipstick_reading(fluids.oil_liters)));
             } else if target.title.contains("Valve") {
                 fluids.fuel_valve = fluids.fuel_valve.next();
                 hands.push_sfx(MechanicSfx::SwitchClick);

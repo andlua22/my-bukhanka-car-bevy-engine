@@ -81,6 +81,98 @@ pub(crate) fn update_fluid_levels(
     }
 }
 
+/// The dipstick's rod in the part's own frame, from the tip up to the stopper, as it is modelled.
+const DIPSTICK_ROD: [Vec2; 6] = [
+    Vec2::new(0.1845, -0.318),
+    Vec2::new(0.145, -0.311),
+    Vec2::new(0.095, -0.298),
+    Vec2::new(0.0485, -0.234),
+    Vec2::new(0.0125, -0.066),
+    Vec2::new(0.004, -0.017),
+];
+/// The marks, measured up the rod from its tip: 3.5 litres and full.
+pub const DIPSTICK_MIN_M: f32 = 0.04;
+pub const DIPSTICK_MAX_M: f32 = 0.08;
+
+/// How far up from its tip the stick comes out wet with this much oil in the sump.
+pub fn dipstick_wet_m(oil_l: f32) -> f32 {
+    ((oil_l - 1.5) / 4.0 * DIPSTICK_MAX_M).max(0.0)
+}
+
+/// What the wet end says against the marks.
+pub fn dipstick_reading(oil_l: f32) -> &'static str {
+    let wet = dipstick_wet_m(oil_l);
+    if wet <= 0.0 {
+        "the stick comes out dry!"
+    } else if wet < DIPSTICK_MIN_M {
+        "oil only below the lower mark."
+    } else if wet <= DIPSTICK_MAX_M + 1e-4 {
+        "oil between the marks."
+    } else {
+        "oil above the upper mark."
+    }
+}
+
+/// The oil and the marks on a dipstick that is out of its tube.
+#[derive(Component)]
+pub struct DipstickFilm;
+
+/// Each straight run of the rod from its tip up to `length`, as `(from, to)`.
+fn rod_runs(length: f32) -> impl Iterator<Item = (Vec3, Vec3)> {
+    let mut left = length;
+    DIPSTICK_ROD.windows(2).map_while(move |w| {
+        let (from, to) = (w[0].extend(0.0), w[1].extend(0.0));
+        let run = from.distance(to).min(left);
+        left -= run;
+        (run > 1e-4).then(|| (from, from + (to - from).normalize() * run))
+    })
+}
+
+/// A stick drawn out shows the oil as it stood then; put back, it is wiped.
+fn wet_the_dipstick(
+    mut commands: Commands,
+    fluids: Res<VehicleFluids>,
+    registry: Res<BukhankaRegistry>,
+    parts_q: Query<&DetachablePart>,
+    films: Query<(Entity, &ChildOf), With<DipstickFilm>>,
+    assets: Res<FluidAssets>,
+) {
+    let Some(&stick) = registry.parts_by_name.get("Part_UMZ417_Dipstick") else {
+        return;
+    };
+    let out = parts_q.get(stick).is_ok_and(|p| !p.installed);
+    let mut wiped = films.iter().filter(|(_, of)| of.parent() == stick).peekable();
+    if !out {
+        for (film, _) in wiped {
+            commands.entity(film).despawn();
+        }
+        return;
+    }
+    if wiped.peek().is_some() {
+        return;
+    }
+    let mut piece = |from: Vec3, to: Vec3, radius: f32, mat: &Handle<StandardMaterial>| {
+        commands.spawn((
+            DipstickFilm,
+            ChildOf(stick),
+            Mesh3d(assets.rod_mesh.clone()),
+            MeshMaterial3d(mat.clone()),
+            Transform::from_translation((from + to) * 0.5)
+                .with_rotation(Quat::from_rotation_arc(Vec3::Y, (to - from).normalize()))
+                .with_scale(Vec3::new(radius, from.distance(to), radius)),
+        ));
+    };
+    for (from, to) in rod_runs(dipstick_wet_m(fluids.oil_liters)) {
+        piece(from, to, 0.0045, &assets.film_mat);
+    }
+    for mark in [DIPSTICK_MIN_M, DIPSTICK_MAX_M] {
+        if let Some((from, to)) = rod_runs(mark).last() {
+            let along = (to - from).normalize();
+            piece(to - along * 0.0015, to + along * 0.0015, 0.0065, &assets.mark_mat);
+        }
+    }
+}
+
 /// Interactive service points attached to the Bukhanka (dipstick, radiator cap,
 /// left/right fuel tank fillers, cab fuel tank selector valve).
 #[derive(Component, Debug, Clone, Copy)]
@@ -146,8 +238,6 @@ pub struct VehicleFluids {
     pub dripping: [f32; 3],
 
     pub funnel_mounted_on: Option<ServicePointKind>,
-    pub dipstick_pulled_timer: f32,
-    pub dipstick_last_reading: String,
 
     pub pouring_active: bool,
     pub active_pour_kind: Option<FluidKind>,
@@ -175,8 +265,6 @@ impl Default for VehicleFluids {
             dripping: [0.0; 3],
 
             funnel_mounted_on: None,
-            dipstick_pulled_timer: 0.0,
-            dipstick_last_reading: "OK (4.8 / 5.5 L)".to_owned(),
 
             pouring_active: false,
             active_pour_kind: None,
@@ -225,19 +313,6 @@ impl VehicleFluids {
             + self.fuel_right_liters
             + self.dripping.iter().sum::<f32>()
     }
-
-    pub fn dipstick_status(&self) -> String {
-        let ratio = self.oil_liters / self.oil_max_liters;
-        if self.oil_liters < 0.25 {
-            format!("DRY! ({:.1} L)", self.oil_liters)
-        } else if ratio < 0.55 {
-            format!("LOW ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
-        } else if ratio <= 0.96 {
-            format!("OK ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
-        } else {
-            format!("OVERFULL ({:.1} / {:.1} L)", self.oil_liters, self.oil_max_liters)
-        }
-    }
 }
 
 /// Gravity-driven slender droplet spawned from pouring canisters or leaking engine fittings.
@@ -275,6 +350,10 @@ pub struct FluidAssets {
     oil_puddle_mats: [Handle<StandardMaterial>; 4],
     coolant_puddle_mats: [Handle<StandardMaterial>; 4],
     fuel_puddle_mats: [Handle<StandardMaterial>; 4],
+    /// A cylinder one metre long and one in radius, for the film on the dipstick and its marks.
+    rod_mesh: Handle<Mesh>,
+    film_mat: Handle<StandardMaterial>,
+    mark_mat: Handle<StandardMaterial>,
 }
 
 /// Unified fluids, gravity liquid streams, leaks, drain-pan catching, and organic wet puddles.
@@ -292,6 +371,7 @@ impl Plugin for FluidSystemPlugin {
                     tick_fluid_leaks_and_streams,
                     simulate_droplets_and_puddles,
                     update_fluid_levels,
+                    wet_the_dipstick,
                 ),
             );
     }
@@ -497,6 +577,17 @@ fn setup_fluid_assets(
         oil_puddle_mats,
         coolant_puddle_mats,
         fuel_puddle_mats,
+        rod_mesh: meshes.add(Cylinder::new(1.0, 1.0)),
+        film_mat: mats.add(StandardMaterial {
+            base_color: Color::srgb(0.22, 0.11, 0.01),
+            perceptual_roughness: 0.08,
+            ..default()
+        }),
+        mark_mat: mats.add(StandardMaterial {
+            base_color: Color::srgb(0.85, 0.05, 0.02),
+            perceptual_roughness: 0.4,
+            ..default()
+        }),
     });
 }
 
@@ -683,10 +774,6 @@ fn tick_fluid_leaks_and_streams(
     mut timer: Local<f32>,
 ) {
     let dt = time.delta_secs();
-    if fluids.dipstick_pulled_timer > 0.0 {
-        fluids.dipstick_pulled_timer = (fluids.dipstick_pulled_timer - dt).max(0.0);
-    }
-
     let off = |name: &str| {
         registry
             .parts_by_name
