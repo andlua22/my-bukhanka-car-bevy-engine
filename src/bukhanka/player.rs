@@ -23,6 +23,7 @@ use super::cab_controls::CabControl;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
+use super::storage::LidPick;
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
 use super::wrench::{Fit, tool_fits};
 use super::hands::{CarryClass, can_jump, carry, look_factor, move_factor};
@@ -504,6 +505,7 @@ struct RaycastWorldQueries<'w, 's> {
     shapes_q: Query<'w, 's, &'static Collider>,
     root_marker_q: Query<'w, 's, (), With<super::assets::BukhankaRoot>>,
     registry: Res<'w, BukhankaRegistry>,
+    lids_q: Query<'w, 's, &'static LidPick>,
 }
 
 /// Opaque installed body/mechanical panels that hide everything mounted BEHIND them from the crosshair ray.
@@ -1041,6 +1043,16 @@ fn update_interaction_raycast(
         return;
     };
 
+    // A shut lid lies within its box's own shape: the crosshair takes the lid where it is as near.
+    let box_at = all_hits
+        .iter()
+        .find(|h| h.entity == hit_ent && rq.items_q.get(hit_ent).is_ok_and(|(_, _, store)| store.is_some()))
+        .map(|h| h.distance);
+    let lid = box_at.and_then(|near| {
+        all_hits.iter().find(|h| h.distance <= near + 0.03 && rq.lids_q.get(h.entity).is_ok_and(|l| l.0 == hit_ent))
+    });
+    let hit_ent = lid.map_or(hit_ent, |h| h.entity);
+
     let mut cur = hit_ent;
     for _ in 0..4 {
         // A tyre and its rim are one wheel to the crosshair: the tyre's proxy covers the rim.
@@ -1295,7 +1307,13 @@ fn update_interaction_raycast(
                     .iter()
                     .filter_map(|e| rq.items_q.get(*e).ok().map(|(p, _, _)| p.weight_kg))
                     .sum();
-                sub = format!("{} items ({:.1}/{:.1} kg)  |  F: Pack/Unpack  |  B: Wear", sc.stored_items.len(), kg, sc.max_kg);
+                let wear = if item.kind == WorkshopKind::Backpack { "  |  B: Wear" } else { "" };
+                sub = format!(
+                    "{}/{} inside, {kg:.1}/{:.0} kg  |  E: {lift}  |  Open the lid, then F: Pack/Take out{wear}",
+                    sc.stored_items.len(),
+                    sc.slots.len(),
+                    sc.max_kg
+                );
             }
             // A part off the van says how far gone it is, so a worn one is not taken for new.
             if let Ok(condition) = rq.conds_q.get(cur) {
@@ -2518,6 +2536,191 @@ mod tests {
         assert_eq!(r.hand(), Some(item));
     }
 
+    /// The toolbox with its lid and slots, the backpack with its flap and slots, and things to
+    /// pack, as the workshop scene names them. They float where they are put.
+    fn add_storage(r: &mut Rig) -> Entity {
+        r.app
+            .register_type::<Aabb>()
+            .register_type::<Mesh3d>()
+            .insert_resource(Gravity(Vec3::ZERO));
+        let mut mesh = |size: Vec3| {
+            let shape = Mesh::from(Cuboid::from_size(size));
+            r.app.world_mut().resource_mut::<Assets<Mesh>>().add(shape)
+        };
+        let mut scene = World::new();
+        let top = scene.spawn((Transform::IDENTITY, Visibility::default())).id();
+        let node = |scene: &mut World, name: &str, tf: Transform, parent: Entity| {
+            scene.spawn((Name::new(name.to_owned()), tf, Visibility::default(), ChildOf(parent))).id()
+        };
+        let mut slab = |scene: &mut World, node: Entity, name: &str, at: Vec3, size: Vec3| {
+            let part = scene
+                .spawn((Name::new(name.to_owned()), Transform::from_translation(at), Visibility::default(), ChildOf(node)))
+                .id();
+            let (lo, hi) = (size * -0.5, size * 0.5);
+            scene.entity_mut(part).insert((Aabb::from_min_max(lo, hi), Mesh3d(mesh(size))));
+        };
+        let v = Vec3::new;
+
+        let toolbox = node(&mut scene, "Tool_Toolbox_Metal", Transform::from_xyz(-3.0, 1.0, 3.0), top);
+        slab(&mut scene, toolbox, "Tool_Toolbox_Metal.Red", v(0.0, 0.09, 0.0), v(0.48, 0.18, 0.249));
+        let lid = node(&mut scene, "Part_Toolbox_Lid", Transform::from_xyz(0.0, 0.175, -0.115), toolbox);
+        let col = node(&mut scene, "Col_Toolbox_Lid", Transform::IDENTITY, lid);
+        slab(&mut scene, col, "Col_Toolbox_Lid.Mat", v(0.0, 0.0545, 0.115), v(0.486, 0.109, 0.236));
+        for n in 0..8 {
+            let lane = n < 4;
+            let at = if lane {
+                v(-0.006, 0.033, 0.075 - 0.05 * n as f32)
+            } else {
+                v(0.15 + 0.055 * ((n - 4) / 2) as f32, 0.114, if n % 2 == 0 { 0.052 } else { -0.052 })
+            };
+            let turn = Quat::from_rotation_y(if lane { FRAC_PI_2 } else { 0.0 });
+            let name = format!("Anchor_Slot_Toolbox_{:02}", n + 1);
+            node(&mut scene, &name, Transform::from_translation(at).with_rotation(turn), toolbox);
+        }
+
+        let bag = node(&mut scene, "Item_Backpack_Canvas", Transform::from_xyz(-4.5, 1.0, 3.0), top);
+        slab(&mut scene, bag, "Item_Backpack_Canvas.Canvas", v(0.0, 0.2215, 0.0), v(0.366, 0.443, 0.283));
+        let flap = node(&mut scene, "Part_Backpack_Flap", Transform::from_xyz(0.0, 0.405, -0.085), bag);
+        let col = node(&mut scene, "Col_Backpack_Flap", Transform::IDENTITY, flap);
+        slab(&mut scene, col, "Col_Backpack_Flap.Mat", v(0.0, -0.0585, 0.1025), v(0.355, 0.195, 0.216));
+        for n in 0..10 {
+            let at = v(-0.119 + 0.0595 * (n % 5) as f32, 0.2, if n < 5 { 0.056 } else { 0.019 });
+            let name = format!("Anchor_Slot_Backpack_{:02}", n + 1);
+            node(&mut scene, &name, Transform::from_translation(at).with_rotation(Quat::from_rotation_x(FRAC_PI_2)), bag);
+        }
+
+        for (name, x, size) in [
+            ("Tool_Wrench_13mm", -2.0, v(0.03, 0.02, 0.18)),
+            ("Tool_Socket_13mm", -1.4, v(0.03, 0.03, 0.03)),
+            ("Tool_Hammer", -0.8, v(0.15, 0.03, 0.33)),
+        ] {
+            let tool = node(&mut scene, name, Transform::from_xyz(x, 1.0, 3.0), top);
+            slab(&mut scene, tool, &format!("{name}.Steel"), Vec3::ZERO, size);
+        }
+
+        let scene = r.app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(scene));
+        let world = r.app.world_mut();
+        world.spawn((
+            ModuleSceneRoot { module: VehicleModule::ToolsWorkshop, parsed: false },
+            WorldAssetRoot(scene),
+            Transform::IDENTITY,
+            Visibility::default(),
+        ));
+        let origin = world.spawn(Transform::IDENTITY).id();
+        r.run(5);
+        origin
+    }
+
+    fn press(r: &mut Rig, key: KeyCode) {
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        r.run(3);
+    }
+
+    /// Aims at a point of a thing from above and in front of it.
+    fn look_at(r: &mut Rig, thing: Entity, local: Vec3) -> InteractionTarget {
+        r.aim(thing, local + Vec3::new(0.0, 0.7, 0.6), local)
+    }
+
+    fn switched_off(r: &Rig, e: Entity) -> bool {
+        r.app.world().get::<ColliderDisabled>(e).is_some()
+    }
+
+    fn inside(r: &Rig, thing: Entity, container: Entity) -> bool {
+        r.app.world().get::<ChildOf>(thing).is_some_and(|c| c.parent() == container)
+    }
+
+    #[test]
+    fn the_toolbox_opens_by_its_lid_and_holds_what_is_put_in_its_slots() {
+        let mut r = Rig::new();
+        let origin = add_storage(&mut r);
+        let [toolbox, lid, wrench, socket] =
+            ["Tool_Toolbox_Metal", "Part_Toolbox_Lid", "Tool_Wrench_13mm", "Tool_Socket_13mm"].map(|n| named(&mut r, n));
+        let slot = |r: &Rig, n: usize| r.app.world().get::<StorageContainer>(toolbox).unwrap().slots[n];
+        take(&mut r, origin, wrench);
+
+        // Shut, the top of the box is its lid and the side of it the box.
+        let (top, side) = (Vec3::new(0.0, 0.28, 0.0), Vec3::new(0.0, 0.09, 0.12));
+        let t = look_at(&mut r, toolbox, top);
+        assert_eq!((t.kind, t.entity), (InteractKind::Hinge, Some(lid)), "{t:?}");
+        let t = r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), side);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(toolbox)), "{t:?}");
+
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(r.hand(), Some(wrench), "nothing goes into a shut box");
+        look_at(&mut r, toolbox, top);
+        r.click();
+        assert!(r.app.world().get::<HingePart>(lid).unwrap().is_open);
+        r.run(90);
+        r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), side);
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(r.hand(), None);
+        assert!(inside(&r, wrench, toolbox));
+        assert!(r.app.world().get::<Transform>(wrench).unwrap().translation.distance(slot(&r, 0).translation) < 1e-4);
+        assert!(r.app.world().get::<RigidBody>(wrench).is_none() && switched_off(&r, wrench));
+        assert_eq!(r.app.world().get::<Visibility>(wrench), Some(&Visibility::Inherited));
+        // Looked at straight down into the open box, what lies there does not take the crosshair.
+        let t = r.aim(toolbox, Vec3::new(-0.006, 0.8, 0.09), Vec3::new(-0.006, 0.033, 0.075));
+        assert_ne!(t.entity, Some(wrench), "{t:?}");
+
+        // A socket goes into the tray.
+        take(&mut r, origin, socket);
+        look_at(&mut r, toolbox, side);
+        press(&mut r, KeyCode::KeyF);
+        assert!(r.app.world().get::<Transform>(socket).unwrap().translation.distance(slot(&r, 4).translation) < 1e-4);
+
+        // The last one in comes out first, a thing of its own again.
+        r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), side);
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(r.hand(), Some(socket));
+        assert!(!inside(&r, socket, toolbox) && !switched_off(&r, socket));
+        assert!(r.app.world().get::<RigidBody>(socket).is_some());
+        put_down(&mut r);
+        r.run(5);
+        let at = r.global(socket).translation;
+        let t = r.aim(origin, at + Vec3::new(0.0, 0.6, 0.5), at);
+        assert_eq!(t.entity, Some(socket), "{t:?}");
+
+        // The box goes where it is carried, with what is in it.
+        r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), side);
+        r.click();
+        assert_eq!(r.hand(), Some(toolbox));
+        r.aim(origin, Vec3::new(-6.0, 1.6, -4.0), Vec3::new(-9.0, 1.6, -4.0));
+        r.run(3);
+        let held = r.global(toolbox);
+        assert!(r.global(wrench).translation.distance(held.transform_point(slot(&r, 0).translation)) < 0.01);
+        assert!(r.app.world().resource::<HandsState>().held_kg > 5.3, "the wrench weighs in the hand");
+    }
+
+    #[test]
+    fn a_toolbox_full_of_tools_rides_in_the_van_and_stays_packed() {
+        let mut r = Rig::new();
+        let origin = add_storage(&mut r);
+        let [toolbox, lid, wrench] = ["Tool_Toolbox_Metal", "Part_Toolbox_Lid", "Tool_Wrench_13mm"].map(|n| named(&mut r, n));
+        r.app.world_mut().get_mut::<HingePart>(lid).unwrap().is_open = true;
+        take(&mut r, origin, wrench);
+        r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), Vec3::new(0.0, 0.09, 0.12));
+        press(&mut r, KeyCode::KeyF);
+        assert!(inside(&r, wrench, toolbox));
+
+        // Set down on the floor of the bay, it becomes the van's cargo.
+        let van = r.global(r.root);
+        let at = van.transform_point(Vec3::new(0.0, layout::FLOOR_Y + 0.005, -0.9));
+        r.app.world_mut().get_mut::<Position>(toolbox).unwrap().0 = at;
+        r.app.world_mut().get_mut::<Rotation>(toolbox).unwrap().0 = van.rotation;
+        r.run(120);
+        assert!(r.app.world().get::<CargoLocked>(toolbox).is_some());
+        r.move_van();
+        assert!(inside(&r, wrench, toolbox) && switched_off(&r, wrench));
+
+        // F at the box near the driver's seat packs and unpacks, it does not sit the player down.
+        let t = r.aim(toolbox, Vec3::new(0.0, 0.8, -0.7), Vec3::new(0.0, 0.09, -0.1));
+        assert!(t.entity.is_some(), "{t:?}");
+        press(&mut r, KeyCode::KeyF);
+        assert_eq!(r.hand(), Some(wrench), "{t:?}");
+        assert!(!r.app.world().resource::<EngineSimState>().driving_mode);
+        assert!(!switched_off(&r, wrench));
+    }
+
     #[test]
     fn the_pump_and_the_spares_are_loose_items_that_lie_on_their_broad_side() {
         let mut r = Rig::new();
@@ -2923,6 +3126,91 @@ mod tests {
         let left = r.global(spare).translation;
         let middle = lay + Vec3::X * 0.5;
         assert!(left.abs_diff_eq(middle, 0.2), "the worn one is where the van's own was seen: {left}");
+    }
+
+    #[test]
+    fn a_spare_takes_the_old_parts_slot_and_the_old_part_is_solid_again_on_its_mount() {
+        use crate::bukhanka::gearbox_sim::spawn_assembly_socket;
+        let mut r = Rig::new();
+        add_storage(&mut r);
+        let [toolbox, lid] = ["Tool_Toolbox_Metal", "Part_Toolbox_Lid"].map(|n| named(&mut r, n));
+        r.app.world_mut().get_mut::<HingePart>(lid).unwrap().is_open = true;
+        let (root, spot) = (r.root, Vec3::new(-8.0, 1.0, 0.0));
+        let item = |label: &str, kind| PhysicalItem {
+            label: label.to_owned(),
+            kind,
+            weight_kg: 0.1,
+            volume_l: 0.1,
+            size: ItemSizeClass::Small,
+            stowed_in: None,
+            hung_on: None,
+        };
+        // The van's own filter, off and in the hand, and a socket where it was.
+        let old = r
+            .app
+            .world_mut()
+            .spawn((
+                Name::new("Part_UMZ417_FuelFilter"),
+                DetachablePart {
+                    name: "Part_UMZ417_FuelFilter".to_owned(),
+                    module: VehicleModule::EngineUmz417,
+                    installed: false,
+                    required_bolts: Vec::new(),
+                    mass_kg: 0.1,
+                    mount_parent: Some(root),
+                    mount_local_tf: Transform::from_translation(spot),
+                },
+                item("Fuel Filter", WorkshopKind::VehiclePart),
+                Collider::cuboid(0.1, 0.1, 0.1),
+                RigidBody::Kinematic,
+                Sensor,
+                CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                Transform::from_xyz(-3.0, 1.6, 3.0),
+                Visibility::default(),
+            ))
+            .id();
+        let spare = r
+            .app
+            .world_mut()
+            .spawn((
+                Name::new("Item_Spare_FuelFilter"),
+                item("Spare Fuel Filter", WorkshopKind::Spare),
+                Collider::cuboid(0.1, 0.1, 0.1),
+                RigidBody::Kinematic,
+                Sensor,
+                CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+                Transform::from_xyz(-1.0, 1.6, 3.0),
+                Visibility::default(),
+            ))
+            .id();
+        spawn_assembly_socket(
+            &mut r.app.world_mut().commands(),
+            old,
+            "Part_UMZ417_FuelFilter".to_owned(),
+            Some(root),
+            Transform::from_translation(spot),
+        );
+        r.app.world_mut().flush();
+
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(old);
+        r.aim(toolbox, Vec3::new(0.0, 0.12, 0.9), Vec3::new(0.0, 0.09, 0.12));
+        press(&mut r, KeyCode::KeyF);
+        assert!(inside(&r, old, toolbox) && switched_off(&r, old));
+        let slot = *r.app.world().get::<Transform>(old).unwrap();
+
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(spare);
+        r.run(3);
+        let t = r.aim(root, spot + Vec3::new(-0.8, 0.2, 0.0), spot);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        r.run(5);
+        assert!(r.hand().is_none() && r.installed(old));
+        assert!(!inside(&r, old, toolbox) && !switched_off(&r, old));
+        assert!(inside(&r, spare, toolbox) && switched_off(&r, spare));
+        assert_eq!(*r.app.world().get::<Transform>(spare).unwrap(), slot);
+        assert_eq!(r.app.world().get::<StorageContainer>(toolbox).unwrap().stored_items, vec![spare]);
+        let t = r.aim(root, spot + Vec3::new(-0.8, 0.2, 0.0), spot);
+        assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(old)), "{t:?}");
     }
 
     #[test]

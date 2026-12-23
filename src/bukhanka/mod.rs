@@ -24,6 +24,7 @@ pub mod part_spec;
 pub mod player;
 pub mod player_character;
 pub mod shelf_items;
+pub mod storage;
 pub mod socket_behaviour;
 pub mod surface;
 pub mod suspension_physics;
