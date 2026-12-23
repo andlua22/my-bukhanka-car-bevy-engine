@@ -15,6 +15,9 @@ use super::fluids::{
     spawn_pour_stream,
 };
 use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
+use super::detach::{
+    DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, item_material, let_go,
+};
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
 use super::tire_physics::FootPumpProp;
@@ -611,6 +614,15 @@ fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
     }
 }
 
+/// Where a part just taken off is held, in front of the camera on the very same tick.
+fn held_transform(cam_q: &Query<&GlobalTransform, With<super::player::PlayerCamera>>, name: &str) -> Transform {
+    cam_q.single().map_or(Transform::IDENTITY, |camera| {
+        let camera = camera.compute_transform();
+        let (offset, turn) = held_pose_for_part(name);
+        Transform::from_translation(camera.transform_point(offset)).with_rotation(camera.rotation * turn)
+    })
+}
+
 fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
     match kind {
         // Hand wrenches & ratchet held naturally forward-left toward crosshair like a real mechanic!
@@ -743,6 +755,7 @@ fn place_workshop_props(
     mut jack: ResMut<JackState>,
     children_q: Query<&Children>,
     nodes_q: Query<(Option<&Name>, Option<&Transform>, Option<&Aabb>)>,
+    hulls: HullSources,
 ) {
     if queue.entities.is_empty() {
         return;
@@ -764,6 +777,19 @@ fn place_workshop_props(
             |item| item.label.to_owned(),
         );
 
+        // The hull of its own `Col_*` proxy, set down where the box of its mesh would have rested.
+        let poses = |e: Entity| nodes_q.get(e).ok().and_then(|(_, t, _)| t.copied());
+        let body = hulls.item(ent, mass, item_material(&name, kind), &poses).unwrap_or_else(|| LooseBody {
+            collider: Collider::cuboid(col_sz.x, col_sz.y, col_sz.z),
+            mass_kg: mass,
+            com: Vec3::ZERO,
+            inertia: box_inertia(mass, col_sz),
+            material: item_material(&name, kind),
+        });
+        let lowest = |c: &Collider| c.aabb(Vec3::ZERO, transform.rotation, 0.0).min.y;
+        let mut transform = transform;
+        transform.translation.y += lowest(&Collider::cuboid(col_sz.x, col_sz.y, col_sz.z)) - lowest(&body.collider);
+
         // Unparent from GLB scene root so each item is an independent world-space RigidBody!
         commands.entity(ent).remove::<ChildOf>().insert((
             Name::new(name.clone()),
@@ -778,15 +804,10 @@ fn place_workshop_props(
                 hung_on: None,
             },
             RigidBody::Dynamic,
-            Collider::cuboid(col_sz.x, col_sz.y, col_sz.z),
             // Items collide with World & other Items, NEVER pushing/launching the Player!
             CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
-            Mass(mass),
-            Friction::new(0.85),
-            Restitution::new(0.05),
-            LinearDamping(3.0),
-            AngularDamping(4.0),
         ));
+        body.insert(&mut commands.entity(ent));
 
         if let Some(fc) = fluid_opt {
             commands.entity(ent).insert(fc);
@@ -994,6 +1015,7 @@ struct MechQueries<'w, 's> {
     proxies_q: Query<'w, 's, &'static ChildOf, With<ParsedColliderProxy>>,
     detached: MessageWriter<'w, PartDetached>,
     installed: MessageWriter<'w, PartInstalled>,
+    hulls: HullSources<'w, 's>,
 }
 
 fn sync_bolt_mesh_transform(
@@ -1472,13 +1494,13 @@ fn handle_mechanic_interactions(
                         .iter()
                         .all(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness < 0.05));
                 if is_detachable_hinge && all_loose {
-                    Some((p.name.clone(), p.mass_kg, p.mount_parent, p.mount_local_tf, p.required_bolts.clone()))
+                    Some((p.name.clone(), p.mount_parent, p.mount_local_tf))
                 } else {
                     None
                 }
             });
 
-            if let Some((name, mass_kg, mount_parent, mount_local_tf, req_bolts)) = detach_info {
+            if let Some((name, mount_parent, mount_local_tf)) = detach_info {
                 if name == "Part_Body_EngineDoghouse" && !cab.all_doghouse_unlatched() {
                     let rem = cab.latched_count();
                     hands.notify(format!("Unlatch all 4 doghouse latches first ({rem} left)!"));
@@ -1490,61 +1512,15 @@ fn handle_mechanic_interactions(
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
-                if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
-                    p.installed = false;
-                }
-                mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
                 // The opening stays open and a swing under way stops: the hands move the panel now.
                 if let Ok(mut h) = mq.hinges_q.get_mut(t_ent) {
                     (h.is_open, h.progress) = (true, 1.0);
                 }
-                for b_ent in req_bolts {
-                    commands.entity(b_ent).insert((
-                        Visibility::Hidden,
-                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                    ));
+                let at = held_transform(&cam_q, &name);
+                let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+                if detach_part(&mut commands, world, &mq.hulls, t_ent, at, true).is_none() {
+                    return;
                 }
-                let init_tf = cam_q
-                    .single()
-                    .map(|g| {
-                        let ctf = g.compute_transform();
-                        let (bo, br) = held_pose_for_part(&name);
-                        Transform::from_translation(ctf.transform_point(bo))
-                            .with_rotation(ctf.rotation * br)
-                    })
-                    .unwrap_or(Transform::IDENTITY);
-                let (_cat, half, _snap_r) = super::socket_behaviour::part_socket_spec(&name);
-                let col_sz = half.clamp(Vec3::splat(0.05), Vec3::new(0.95, 0.65, 0.55));
-                commands.entity(t_ent).remove::<ChildOf>();
-                commands.entity(t_ent).insert((
-                    init_tf,
-                    Position(init_tf.translation),
-                    Rotation(init_tf.rotation),
-                    LinearVelocity::ZERO,
-                    AngularVelocity::ZERO,
-                    PhysicalItem {
-                        label: name.clone(),
-                        kind: WorkshopKind::VehiclePart,
-                        weight_kg: mass_kg,
-                        volume_l: (mass_kg * 0.55).clamp(0.4, 24.0),
-                        size: ItemSizeClass::Heavy,
-                        stowed_in: None,
-                        hung_on: None,
-                    },
-                    RigidBody::Kinematic,
-                    Sensor,
-                    SleepingDisabled,
-                    Mass(mass_kg.max(1.0)),
-                ));
-                commands.entity(t_ent).insert((
-                    Friction::new(0.85),
-                    Restitution::new(0.05),
-                    LinearDamping(3.0),
-                    AngularDamping(4.0),
-                    Collider::cuboid(col_sz.x * 2.0, col_sz.y * 2.0, col_sz.z * 2.0),
-                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                    Visibility::Visible,
-                ));
                 spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
                 hands.main_hand = Some(t_ent);
                 hands.push_sfx(MechanicSfx::MetalDrop);
@@ -1633,18 +1609,7 @@ fn handle_mechanic_interactions(
             if let Ok(req_bolts) = mq.parts_q.get(part_ent).map(|p| p.required_bolts.clone()) {
                 cur_child_bolts = req_bolts;
             }
-            commands.entity(part_ent).remove::<(
-                PhysicalItem,
-                RigidBody,
-                SleepingDisabled,
-                LinearVelocity,
-                AngularVelocity,
-                Mass,
-                Friction,
-                Restitution,
-                LinearDamping,
-                AngularDamping,
-            )>();
+            commands.entity(part_ent).remove::<LooseComponents>();
             commands.entity(part_ent).insert((
                 mount_tf,
                 Visibility::Inherited,
@@ -1674,7 +1639,7 @@ fn handle_mechanic_interactions(
                         sync_bolt_mesh_transform(&b, &mut mq.bolt_tf_q);
                     }
                 }
-                commands.entity(b_ent).insert((
+                commands.entity(b_ent).remove::<ColliderDisabled>().insert((
                     Visibility::Inherited,
                     Sensor,
                     CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
@@ -1727,37 +1692,12 @@ fn handle_mechanic_interactions(
                     return;
                 }
                 if hands.main_hand.is_none() {
-                    let (name, mass_kg, mount_parent, mount_local_tf, req_bolts) = (
-                        p.name.clone(),
-                        p.mass_kg,
-                        p.mount_parent,
-                        p.mount_local_tf,
-                        p.required_bolts.clone(),
-                    );
-                    if let Ok(mut pm) = mq.parts_q.get_mut(t_ent) {
-                        pm.installed = false;
+                    let (name, mount_parent, mount_local_tf) = (p.name.clone(), p.mount_parent, p.mount_local_tf);
+                    let at = held_transform(&cam_q, &name);
+                    let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+                    if detach_part(&mut commands, world, &mq.hulls, t_ent, at, true).is_none() {
+                        return;
                     }
-                    mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
-                    for b_ent in req_bolts {
-                        commands.entity(b_ent).insert((Visibility::Hidden, CollisionLayers::new(SimLayer::Item, LayerMask::NONE)));
-                    }
-                    commands.entity(t_ent).remove::<ChildOf>().insert((
-                        PhysicalItem {
-                            label: name.clone(),
-                            kind: WorkshopKind::VehiclePart,
-                            weight_kg: mass_kg,
-                            volume_l: 14.0,
-                            size: ItemSizeClass::Heavy,
-                            stowed_in: None,
-                            hung_on: None,
-                        },
-                        RigidBody::Kinematic,
-                        Sensor,
-                        SleepingDisabled,
-                        Collider::cuboid(0.45, 0.72, 0.52),
-                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                        Visibility::Visible,
-                    ));
                     spawn_assembly_socket(&mut commands, t_ent, name, mount_parent, mount_local_tf);
                     hands.main_hand = Some(t_ent);
                     hands.push_sfx(MechanicSfx::MetalDrop);
@@ -1864,7 +1804,7 @@ fn handle_mechanic_interactions(
             }
         }
         InteractKind::Part => {
-            let Ok((name, mass_kg, mount_parent, mount_local_tf, installed, req_bolts_len, all_loose)) =
+            let Ok((name, mount_parent, mount_local_tf, installed, req_bolts_len, all_loose)) =
                 mq.parts_q.get(t_ent).map(|p| {
                     let loose = p
                         .required_bolts
@@ -1872,7 +1812,6 @@ fn handle_mechanic_interactions(
                         .all(|be| mq.bolts_q.get(*be).is_ok_and(|(b, _)| b.tightness < 0.05));
                     (
                         p.name.clone(),
-                        p.mass_kg,
                         p.mount_parent,
                         p.mount_local_tf,
                         p.installed,
@@ -1999,71 +1938,13 @@ fn handle_mechanic_interactions(
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
-                if let Ok(mut p) = mq.parts_q.get_mut(t_ent) {
-                    p.installed = false;
-                }
-                mq.detached.write(PartDetached { part: t_ent, name: name.clone() });
-                // Hide & deactivate bolt sockets attached to this detached part so floating bolts don't hover in your face!
-                // Keep internal differential cover/pinion bolts visible on detached solid axles.
-                if !is_axle_drop {
-                    let req_bolts = mq.parts_q.get(t_ent).map(|p| p.required_bolts.clone()).unwrap_or_default();
-                    for b_ent in req_bolts {
-                        commands.entity(b_ent).insert((
-                            Visibility::Hidden,
-                            CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                        ));
-                    }
-                }
-                // Snap initial world position right into the camera's front on the VERY same tick!
-                let init_tf = cam_q
-                    .single()
-                    .map(|g| {
-                        let ctf = g.compute_transform();
-                        let (bo, br) = held_pose_for_part(&name);
-                        Transform::from_translation(ctf.transform_point(bo))
-                            .with_rotation(ctf.rotation * br)
-                    })
-                    .unwrap_or(Transform::IDENTITY);
-                let size = if mass_kg < 2.0 {
-                    ItemSizeClass::Small
-                } else if mass_kg < 10.0 {
-                    ItemSizeClass::Medium
-                } else {
-                    ItemSizeClass::Heavy
+                // Bolt sockets of a detached part go with it unseen; the differential covers of a
+                // dropped axle stay.
+                let at = held_transform(&cam_q, &name);
+                let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+                let Some(body) = detach_part(&mut commands, world, &mq.hulls, t_ent, at, !is_axle_drop) else {
+                    return;
                 };
-                let (_cat, half, _snap_r) = super::socket_behaviour::part_socket_spec(&name);
-                let col_sz = half.clamp(Vec3::splat(0.05), Vec3::new(0.95, 0.65, 0.55));
-                commands.entity(t_ent).remove::<ChildOf>();
-                commands.entity(t_ent).insert((
-                    init_tf,
-                    Position(init_tf.translation),
-                    Rotation(init_tf.rotation),
-                    LinearVelocity::ZERO,
-                    AngularVelocity::ZERO,
-                    PhysicalItem {
-                        // Keep full Part_* name so `held_pose_for_part` matches accurately & HUD shows clean name!
-                        label: name.clone(),
-                        kind: WorkshopKind::VehiclePart,
-                        weight_kg: mass_kg,
-                        volume_l: (mass_kg * 0.55).clamp(0.15, 18.0),
-                        size,
-                        stowed_in: None,
-                        hung_on: None,
-                    },
-                    RigidBody::Kinematic,
-                    Sensor,
-                    SleepingDisabled,
-                    Mass(mass_kg.max(0.25)),
-                ));
-                commands.entity(t_ent).insert((
-                    Friction::new(0.85),
-                    Restitution::new(0.05),
-                    LinearDamping(3.0),
-                    AngularDamping(4.0),
-                    Collider::cuboid(col_sz.x * 2.0, col_sz.y * 2.0, col_sz.z * 2.0),
-                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                    Visibility::Visible,
-                ));
                 spawn_assembly_socket(&mut commands, t_ent, name.clone(), mount_parent, mount_local_tf);
                 let clean_nm = name
                     .trim_start_matches("Part_Body_")
@@ -2077,15 +1958,10 @@ fn handle_mechanic_interactions(
                     let axle_pos = (engine.veh_pos + veh_rot * mount_local_tf.translation - Vec3::Y * 0.08)
                         .max(Vec3::new(-999.0, 0.22, -999.0));
                     let axle_tf = Transform::from_translation(axle_pos).with_rotation(veh_rot);
-                    commands.entity(t_ent).remove::<(Sensor, SleepingDisabled)>().insert((
-                        RigidBody::Dynamic,
-                        axle_tf,
-                        Position(axle_pos),
-                        Rotation(veh_rot),
-                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
-                    ));
+                    let_go(&mut commands, t_ent, axle_tf);
                     hands.push_sfx(MechanicSfx::DoorSlam);
-                    hands.notify(format!("Unmounted {clean_nm} ({mass_kg:.0} kg) — dropped onto floor! Green socket reinstalls."));
+                    let kg = body.mass_kg;
+                    hands.notify(format!("Unmounted {clean_nm} ({kg:.0} kg) — dropped onto floor! Green socket reinstalls."));
                 } else if tool_unscrew_drop {
                     // A pane lands at the player's feet, not inside the van it came out of.
                     let ahead = if pried_glass { 0.30 } else { 0.72 };
@@ -2096,14 +1972,8 @@ fn handle_mechanic_interactions(
                             Transform::from_translation(ctf.transform_point(Vec3::new(0.18, -0.22, -ahead)))
                                 .with_rotation(ctf.rotation)
                         })
-                        .unwrap_or(init_tf);
-                    commands.entity(t_ent).remove::<(Sensor, SleepingDisabled)>().insert((
-                        RigidBody::Dynamic,
-                        drop_tf,
-                        Position(drop_tf.translation),
-                        Rotation(drop_tf.rotation),
-                        CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
-                    ));
+                        .unwrap_or(at);
+                    let_go(&mut commands, t_ent, drop_tf);
                     hands.use_anim_timer = 0.35;
                     hands.push_sfx(MechanicSfx::RatchetClick);
                     hands.notify(if pried_glass {
