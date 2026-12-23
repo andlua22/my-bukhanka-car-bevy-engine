@@ -432,6 +432,8 @@ pub(crate) fn update_mouse_look_and_cab_cam(
     let target_eye = eye.min(max_eye) + bob_y;
     cam_tf.translation.y = cam_tf.translation.y.lerp(target_eye, (dt * 11.0).min(1.0));
     cam_tf.translation.x = cam_tf.translation.x.lerp(bob_x, (dt * 10.0).min(1.0));
+    // Seated, the eye leans with the van; on foot it is over the body again.
+    cam_tf.translation.z = 0.0;
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -377,8 +377,18 @@ fn hand_target(
         return holding(Aim::Gear, knob, hand_rot(fwd, body.facing * Vec3::NEG_Y), Curl::Knob);
     }
 
-    // The thing held or dragged: a heavy one takes both hands, a light one the right.
-    if let Some(held) = w.hands.carried()
+    // Bolts in the left hand: the hand is under them wherever they are drawn.
+    if left
+        && let Some(bolts) = w.hands.off_hand
+        && let Ok(at) = helper.compute_global_transform(bolts)
+    {
+        let rot = cam_rot * Quat::from_euler(EulerRot::XYZ, -0.10, 0.20, 0.05);
+        return holding(Aim::Item(bolts), at.translation(), rot, Curl::Handle);
+    }
+
+    // The thing held or dragged: a heavy one takes both hands, a light one the right. At the wheel
+    // the left hand stays on it.
+    if let Some(held) = w.hands.carried().filter(|_| !(driving && left))
         && let Ok((item, anchors, collider)) = w.items.get(held)
         && let Ok(at) = helper.compute_global_transform(held)
     {
@@ -427,11 +437,6 @@ fn hand_target(
             }
             let curl = if handle { Curl::Handle } else { Curl::Tool };
             return holding(Aim::Item(held), point, hand_rot(fingers, palm), curl);
-        }
-        if w.hands.off_hand.is_some() {
-            // The bolts are held up beside the tool.
-            let rot = Quat::from_euler(EulerRot::XYZ, -0.10, 0.20, 0.05);
-            return seen(Aim::Rest, Vec3::new(-0.24, -0.24, -0.42), rot, Curl::Handle);
         }
         let rot = Quat::from_euler(EulerRot::XYZ, -0.35, 0.25, 0.10);
         return seen(Aim::Rest, Vec3::new(-0.32, -0.40, -0.34), rot, Curl::Relaxed);
@@ -530,7 +535,9 @@ fn animate_fp_body_and_hands(
                     let on = |p: Option<Vec3>| p.map_or(rest, |p| p + van.rotation() * Vec3::new(0.0, -0.02, -0.14));
                     on(pad("Part_Pedal_Gas", GAS_PAD)).lerp(on(pad("Part_Pedal_Brake", PEDAL_PAD)), mem.brake)
                 };
-                let (knee, ankle) = two_bone(hip, foot, van.rotation() * Vec3::new(-0.2, 1.0, 0.0), THIGH_M, SHIN_M);
+                // Knees out to their own sides, round the wheel.
+                let pole = Vec3::new(if left { 0.5 } else { -0.5 }, 0.5, 0.0);
+                let (knee, ankle) = two_bone(hip, foot, van.rotation() * pole, THIGH_M, SHIN_M);
                 *leg = (hip, knee, ankle, turn * Quat::from_rotation_x(0.5));
             }
         }
@@ -759,6 +766,32 @@ mod tests {
         let hand = pose(&mut app, FpSegment::Hand { left: true });
         let got = hand.transform_point(GRIP_IN_HAND);
         assert!(got.distance(want) < 0.01, "{got} {want}");
+        // A tool in the right hand leaves the left one on the wheel.
+        let spanner = app
+            .world_mut()
+            .spawn((
+                PhysicalItem {
+                    label: "Spanner".to_owned(),
+                    kind: WorkshopKind::Wrench(13),
+                    weight_kg: 0.3,
+                    volume_l: 0.2,
+                    size: ItemSizeClass::Small,
+                    stowed_in: None,
+                    hung_on: None,
+                },
+                Transform::from_xyz(3.0, 1.2, 2.0),
+                Visibility::Visible,
+            ))
+            .id();
+        app.world_mut().resource_mut::<HandsState>().main_hand = Some(spanner);
+        for _ in 0..12 {
+            app.update();
+        }
+        let got = pose(&mut app, FpSegment::Hand { left: true }).transform_point(GRIP_IN_HAND);
+        assert!(got.distance(want) < 0.01, "left hand left the wheel: {got} {want}");
+        let right = pose(&mut app, FpSegment::Hand { left: false }).transform_point(GRIP_IN_HAND);
+        let held = app.world().get::<Transform>(spanner).unwrap().translation;
+        assert!(right.distance(held) < 0.45, "the right hand goes for the tool: {right}");
         // The head turns; the body does not.
         let torso = pose(&mut app, FpSegment::Torso).translation();
         let knee = pose(&mut app, FpSegment::Shin { left: false }).translation();
@@ -766,6 +799,46 @@ mod tests {
         app.update();
         assert_eq!(pose(&mut app, FpSegment::Torso).translation(), torso);
         assert_eq!(pose(&mut app, FpSegment::Shin { left: false }).translation(), knee);
+    }
+
+    #[test]
+    fn the_seated_legs_pass_clear_of_the_wheel() {
+        let (mut app, _) = standing(0.0);
+        let root = app.world_mut().spawn((Transform::default(), Visibility::Visible)).id();
+        // Where the model has them.
+        let wheel = Transform::from_xyz(0.60, 1.278, 1.52).with_rotation(Quat::from_xyzw(-0.4383711, 0.0, 0.0, 0.89879414));
+        part(&mut app, "Part_Body_SteeringWheel", wheel, root);
+        for (name, x) in [("Part_Pedal_Clutch", 0.74), ("Part_Pedal_Brake", 0.62), ("Part_Pedal_Gas", 0.50)] {
+            part(&mut app, name, Transform::from_xyz(x, 1.03, 1.78), root);
+        }
+        app.world_mut().resource_mut::<BukhankaRegistry>().root = Some(root);
+        app.world_mut().resource_mut::<EngineSimState>().driving_mode = true;
+        let into_wheel = wheel.to_matrix().inverse();
+        for (clutch, brake) in [(0.0, false), (1.0, false), (0.0, true), (1.0, true)] {
+            app.world_mut().resource_mut::<EngineSimState>().clutch = clutch;
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            if brake {
+                keys.press(KeyCode::KeyS);
+            }
+            for _ in 0..20 {
+                app.update();
+            }
+            for left in [true, false] {
+                for (segment, length, thick) in
+                    [(FpSegment::Thigh { left }, THIGH_M, 0.075), (FpSegment::Shin { left }, SHIN_M, 0.060)]
+                {
+                    let bone = pose(&mut app, segment);
+                    for step in 0..=40 {
+                        let at = bone.transform_point(Vec3::Y * length * (step as f32 / 40.0 - 0.5));
+                        let local = into_wheel.transform_point3(at);
+                        // The rim's tube ends 0.214 from the hub; the spokes are inside it.
+                        let over = local.y.abs() < thick * 0.8 && Vec2::new(local.x, local.z).length() < 0.214 + thick * 0.8;
+                        assert!(!over, "clutch {clutch}, brake {brake}: {segment:?} is in the wheel at {local}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
