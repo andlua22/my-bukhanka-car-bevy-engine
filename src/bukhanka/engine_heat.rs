@@ -82,3 +82,25 @@ pub fn coolant_step(temp_c: f32, c: &Cooling, dt: f32) -> f32 {
     }
     (temp_c + (heat - loss) * dt).min(140.0)
 }
+
+/// Over this the head gasket has this long.
+pub const GASKET_TEMP_C: f32 = 125.0;
+pub const GASKET_SECONDS: f32 = 20.0;
+
+/// Seconds the gasket has now stood over `GASKET_TEMP_C` without a break.
+pub fn gasket_heat_s(spent: f32, temp_c: f32, dt: f32) -> f32 {
+    if temp_c > GASKET_TEMP_C { spent + dt } else { 0.0 }
+}
+
+/// Litres of coolant boiled away per second.
+pub fn boil_off_lps(temp_c: f32) -> f32 {
+    0.02 * (temp_c - 105.0).max(0.0) / 5.0
+}
+
+/// Litres a blown head gasket lets out per second.
+pub const BLOWN_GASKET_LPS: f32 = 0.03;
+
+/// Share of its torque a hot or damaged engine still makes.
+pub fn heat_torque_factor(overheating: bool, gasket_blown: bool) -> f32 {
+    (if overheating { 0.8 } else { 1.0 }) * if gasket_blown { 0.6 } else { 1.0 }
+}

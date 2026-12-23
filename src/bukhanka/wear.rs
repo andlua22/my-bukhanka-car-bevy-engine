@@ -14,6 +14,8 @@ pub enum ConsumableKind {
     /// Pistons and rods do not wear by distance; a bought one still goes in any of their places.
     Piston,
     ConRod,
+    /// Fails from heat, not distance.
+    HeadGasket,
 }
 
 /// Below this a spark plug does not fire.
@@ -39,6 +41,7 @@ pub fn kind_of(node: &str) -> Option<ConsumableKind> {
         n if n.starts_with("SparkPlug") => SparkPlug,
         n if n.starts_with("Piston") => Piston,
         n if n.starts_with("ConRod") => ConRod,
+        "HeadGasket" => HeadGasket,
         _ => return None,
     })
 }
@@ -64,7 +67,7 @@ pub fn life_km(kind: ConsumableKind, dusty: bool) -> Option<f32> {
         SparkPlug => 90.0,
         Rotor => 110.0,
         VBelt => 130.0,
-        Piston | ConRod => return None,
+        Piston | ConRod | HeadGasket => return None,
     })
 }
 

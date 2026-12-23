@@ -4,7 +4,9 @@ use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, VehicleModule};
-use my_golf_4_car::bukhanka::engine_heat::{Cooling, bearing_wear_per_s, coolant_step, oil_pressure_bar, seized};
+use my_golf_4_car::bukhanka::engine_heat::{
+    Cooling, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, heat_torque_factor, oil_pressure_bar, seized,
+};
 use my_golf_4_car::bukhanka::fluids::{
     FluidContainer, FluidDroplet, FluidKind, FluidSystemPlugin, OilDrainPanMarker, SpillDecal, VehicleFluids,
     DIPSTICK_MAX_M, DIPSTICK_MIN_M, DipstickFilm, dipstick_wet_m, drain_flow_lps,
@@ -301,4 +303,19 @@ fn a_broken_belt_or_an_empty_radiator_boils() {
     // And a stopped one cools to the air around it.
     let off = Cooling { running: false, rpm: 0.0, ..parked(-6.0, 0.0) };
     assert!(after(90.0, &off, 1800.0) < 0.0);
+}
+
+#[test]
+fn a_boiling_engine_loses_coolant_torque_and_then_its_head_gasket() {
+    assert_eq!(boil_off_lps(105.0), 0.0);
+    assert!((boil_off_lps(110.0) - 0.02).abs() < 1e-6 && (boil_off_lps(125.0) - 0.08).abs() < 1e-6);
+    assert_eq!(heat_torque_factor(false, false), 1.0);
+    assert!((heat_torque_factor(true, false) - 0.8).abs() < 1e-6);
+    let mut spent = 0.0;
+    for _ in 0..(19.0 / DT) as u32 {
+        spent = gasket_heat_s(spent, 126.0, DT);
+    }
+    assert!(spent < 20.0);
+    // A cool-off starts the count again.
+    assert_eq!(gasket_heat_s(spent, 124.0, DT), 0.0);
 }

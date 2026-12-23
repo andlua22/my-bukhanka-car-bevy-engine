@@ -5,7 +5,7 @@
 //! Positions are in Bevy axes: Bevy (x, y, z) = Blender (x, z, -y).
 
 use bevy::math::{Mat4, Quat, Vec3};
-use my_golf_4_car::bukhanka::shelf_items::{SHELF_ITEMS, rest_pose};
+use my_golf_4_car::bukhanka::shelf_items::{CODE_BUILT, SHELF_ITEMS, rest_pose};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -862,7 +862,7 @@ fn phase_0d_parts_are_exported() {
     }
     want("Col_Toolbox_Lid".into(), "Part_Toolbox_Lid");
     want("Col_Backpack_Flap".into(), "Part_Backpack_Flap");
-    for item in &SHELF_ITEMS {
+    for item in SHELF_ITEMS.iter().filter(|i| i.node != CODE_BUILT) {
         want(format!("Col_{}", item.node), item.node);
     }
     for (name, parent) in &wanted {
@@ -877,7 +877,7 @@ fn phase_0d_parts_are_exported() {
 
     // The game sets the pose of a loose item itself, and boxes these on their origin.
     let workshop = module("06_");
-    for item in &SHELF_ITEMS {
+    for item in SHELF_ITEMS.iter().filter(|i| i.node != CODE_BUILT) {
         let Some(n) = workshop.node(item.node) else {
             bad.push(format!("{} is missing from 06", item.node));
             continue;

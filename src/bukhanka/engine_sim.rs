@@ -1,6 +1,9 @@
 use bevy::prelude::*;
 
-use super::engine_heat::{CRANK_PARTS, Cooling, bearing_wear_per_s, coolant_step, oil_pressure_bar, seized};
+use super::engine_heat::{
+    CRANK_PARTS, Cooling, GASKET_SECONDS, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, oil_pressure_bar,
+    seized,
+};
 use super::assets::{
     AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
     BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind,
@@ -60,6 +63,9 @@ pub struct EngineSimState {
     pub headlights_on: bool,
     pub overheating: bool,
     pub oil_knocking: bool,
+    /// Seconds spent hot enough to cost the head gasket, and whether it has.
+    pub gasket_heat_s: f32,
+    pub gasket_blown: bool,
 
     pub gear: i8, // -1 R, 0 N, 1..=4
     /// Where the lever rests in neutral: the gears `Q` and `E` reach from there.
@@ -125,6 +131,8 @@ impl Default for EngineSimState {
             headlights_on: false,
             overheating: false,
             oil_knocking: false,
+            gasket_heat_s: 0.0,
+            gasket_blown: false,
 
             gear: 0,
             drive_mode: DriveMode::TwoWd,
@@ -625,6 +633,21 @@ fn step_umz417_engine(
     };
     sim.coolant_temp_c = coolant_step(sim.coolant_temp_c, &cooling, dt);
     sim.overheating = sim.coolant_temp_c > 105.0;
+
+    let boiled = (boil_off_lps(sim.coolant_temp_c) * dt).min(fluids.coolant_liters);
+    fluids.coolant_liters -= boiled;
+    fluids.boiled_off_l += boiled;
+
+    sim.gasket_heat_s = gasket_heat_s(sim.gasket_heat_s, sim.coolant_temp_c, dt);
+    sim.gasket_blown = false;
+    if let Some(&e) = registry.parts_by_name.get("Part_UMZ417_HeadGasket")
+        && let Ok((part, Some(mut c))) = parts_q.get_mut(e)
+    {
+        if sim.gasket_heat_s >= GASKET_SECONDS && part.installed {
+            c.condition = 0.0;
+        }
+        sim.gasket_blown = part.installed && c.condition <= 0.0;
+    }
 }
 
 fn step_4x4_vehicle_physics(

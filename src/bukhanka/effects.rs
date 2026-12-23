@@ -516,18 +516,20 @@ fn emit_engine_and_tire_particles(
         ));
     }
 
-    if sim.overheating {
+    // Steam from a boiling radiator, thicker the hotter; none from a dry one.
+    if sim.overheating && fluids.coolant_liters > 0.05 {
+        let boil = ((sim.coolant_temp_c - 105.0) / 20.0).clamp(0.1, 1.0);
         let steam_pos = root_tf.transform_point(Vec3::new(0.0, 1.32, 1.72));
         commands.spawn((
             PuffParticle {
-                vel: Vec3::new((t * 4.7).sin() * 0.25, 1.45, (t * 3.9).cos() * 0.25),
+                vel: Vec3::new((t * 4.7).sin() * 0.25, 0.7 + 0.9 * boil, (t * 3.9).cos() * 0.25),
                 age: 0.0,
-                max_age: 1.8,
-                grow: 2.8,
+                max_age: 0.8 + boil * 1.4,
+                grow: 1.0 + boil * 2.2,
             },
             Mesh3d(assets.puff_mesh.clone()),
             MeshMaterial3d(assets.smoke_white.clone()),
-            Transform::from_translation(steam_pos).with_scale(Vec3::splat(0.95)),
+            Transform::from_translation(steam_pos).with_scale(Vec3::splat(0.25 + 0.75 * boil)),
         ));
     }
 

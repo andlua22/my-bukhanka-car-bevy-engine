@@ -1502,6 +1502,7 @@ fn consumable_condition_label(name: &str) -> Option<&'static str> {
         "Part_UMZ417_FuelFilter" => Some("Inline Fuel Filter"),
         "Part_UMZ417_DistributorRotor" => Some("Distributor Rotor"),
         "Part_UMZ417_V_Belt" => Some("Alternator/Fan V-Belt"),
+        "Part_UMZ417_HeadGasket" => Some("Head Gasket"),
         n if n.starts_with("Part_UMZ417_SparkPlug_") => Some("Spark Plug"),
         n if n.starts_with("Part_UMZ417_Piston_") => Some("Piston"),
         n if n.starts_with("Part_UMZ417_ConRod_") => Some("Connecting Rod"),

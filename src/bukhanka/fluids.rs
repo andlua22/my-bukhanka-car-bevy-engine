@@ -4,6 +4,8 @@ use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use super::engine_heat::BLOWN_GASKET_LPS;
+use super::gearbox_sim::PartCondition;
 use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart};
 use super::environment::terrain_height_at;
 
@@ -236,6 +238,8 @@ pub struct VehicleFluids {
 
     /// Litres that have left a leak and are not yet in a falling drop, by `FluidKind::index`.
     pub dripping: [f32; 3],
+    /// Coolant that has boiled away as steam.
+    pub boiled_off_l: f32,
 
     pub funnel_mounted_on: Option<ServicePointKind>,
 
@@ -263,6 +267,7 @@ impl Default for VehicleFluids {
             fuel_leak_rate_lps: 0.0,
 
             dripping: [0.0; 3],
+            boiled_off_l: 0.0,
 
             funnel_mounted_on: None,
 
@@ -769,6 +774,7 @@ fn tick_fluid_leaks_and_streams(
     registry: Res<BukhankaRegistry>,
     bolts_q: Query<&BoltSocket>,
     parts_q: Query<&DetachablePart>,
+    cond_q: Query<&PartCondition>,
     gtf_q: Query<&GlobalTransform>,
     assets: Res<FluidAssets>,
     mut timer: Local<f32>,
@@ -783,6 +789,10 @@ fn tick_fluid_leaks_and_streams(
     };
     (fluids.oil_leak_rate_lps, fluids.coolant_leak_rate_lps, fluids.fuel_leak_rate_lps) =
         leak_rates(fluids.oil_liters / fluids.oil_max_liters, &bolts_q, off);
+    let part_of = |name: &str| registry.parts_by_name.get(name).copied();
+    if part_of("Part_UMZ417_HeadGasket").and_then(|e| cond_q.get(e).ok()).is_some_and(|c| c.condition <= 0.0) {
+        fluids.coolant_leak_rate_lps += BLOWN_GASKET_LPS;
+    }
     // With the plug slack or out, the oil leaves where the plug sits.
     let drain_open = off("Part_UMZ417_DrainPlug")
         || bolts_q.iter().any(|b| b.name.contains("DrainPlug") && b.tightness < 0.65);

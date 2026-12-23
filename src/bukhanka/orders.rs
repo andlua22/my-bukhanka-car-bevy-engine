@@ -82,6 +82,7 @@ pub fn shop_price(node: &str) -> Option<i32> {
         "Item_Spare_Rotor" => 90,
         "Item_Spare_OilFilter" => 120,
         "Item_Spare_AirFilter" => 180,
+        "Item_Spare_HeadGasket" => 250,
         "Item_Spare_VBelt" => 200,
         "Item_Spare_Piston" => 350,
         "Item_Spare_ConRod" => 400,

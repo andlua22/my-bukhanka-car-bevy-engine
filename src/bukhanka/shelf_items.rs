@@ -4,6 +4,7 @@
 //! chains on the shelf are the shop's display: buying one gives a copy of it to carry off.
 
 use avian3d::prelude::RigidBody;
+use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 
@@ -64,7 +65,7 @@ use ItemSizeClass::{Heavy, Small};
 
 /// Small parts on the second shelf, the chains on the lowest. A tyre is wider than the shelves are
 /// deep and taller than the gap between them, so the tyres lie on the floor past the end.
-pub const SHELF_ITEMS: [ShelfItem; 13] = [
+pub const SHELF_ITEMS: [ShelfItem; 14] = [
     ShelfItem {
         node: "Item_FootPump",
         label: "Foot Tire Pump (with Patch Kit)",
@@ -88,7 +89,41 @@ pub const SHELF_ITEMS: [ShelfItem; 13] = [
     spare("Item_Spare_Tire_Winter", "Winter Tyre", (20.0, 100.0, Heavy), [0.75, 0.24, 0.75], [4.40, 0.0, 2.18]),
     spare("Item_Spare_Tire_Studded", "Studded Winter Tyre", (21.5, 100.0, Heavy), [0.75, 0.24, 0.75], [4.40, 0.0, 2.96]),
     spare("Item_Spare_Chains", "Tyre Chains", (9.0, 8.0, Heavy), [0.45, 0.20, 0.45], [4.42, shelf_top(0), -0.45]),
+    spare(CODE_BUILT, "Spare Head Gasket", (0.3, 1.5, Small), [0.21, 0.04, 0.55], [4.38, shelf_top(1), -1.09]),
 ];
+
+/// The one spare the workshop's model has no node for; it is cut out here instead.
+pub const CODE_BUILT: &str = "Item_Spare_HeadGasket";
+
+/// Lays the code-built spare out with the things the workshop loads.
+fn cut_head_gasket(
+    mut commands: Commands,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+    mats: Option<ResMut<Assets<StandardMaterial>>>,
+    queue: Option<ResMut<WorkshopSpawnQueue>>,
+) {
+    let (Some(mut meshes), Some(mut mats), Some(mut queue)) = (meshes, mats, queue) else {
+        return;
+    };
+    let size = Vec3::new(0.204, 0.012, 0.544);
+    let graphite = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.16, 0.16, 0.17),
+        perceptual_roughness: 0.55,
+        metallic: 0.3,
+        ..default()
+    });
+    let spare = commands
+        .spawn((Name::new(CODE_BUILT), Transform::IDENTITY, Visibility::default()))
+        .with_child((
+            Mesh3d(meshes.add(Cuboid::from_size(size))),
+            MeshMaterial3d(graphite),
+            Aabb::from_min_max(size * -0.5, size * 0.5),
+            // The collider is deeper than the sheet: it lies on the underside of it.
+            Transform::from_xyz(0.0, -0.014, 0.0),
+        ))
+        .id();
+    queue.entities.push((CODE_BUILT.to_owned(), spare));
+}
 
 pub fn shelf_item(node: &str) -> Option<&'static ShelfItem> {
     SHELF_ITEMS.iter().find(|i| i.node == node)
@@ -196,7 +231,9 @@ pub struct ShopPlugin;
 
 impl Plugin for ShopPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ShopState>().add_systems(Update, stock_shelves);
+        app.init_resource::<ShopState>()
+            .add_systems(Startup, cut_head_gasket)
+            .add_systems(Update, stock_shelves);
     }
 }
 

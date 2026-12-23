@@ -1789,6 +1789,8 @@ fn update_diagnostics_tab(
             }
         }
         if sim.overheating { faults.push("Radiator OVERHEATING!".to_owned()); }
+        if sim.gasket_blown { faults.push("Head gasket BLOWN: fit a new one.".to_owned()); }
+        if sim.seized { faults.push("Engine SEIZED: new pistons and rods.".to_owned()); }
         if faults.is_empty() {
             **at = "All systems nominal — ready to drive!".to_owned();
             ac.0 = COL_SAGE;
