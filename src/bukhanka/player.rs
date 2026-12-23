@@ -25,7 +25,9 @@ use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
 use super::hands::{CarryClass, can_jump, carry, look_factor, move_factor};
-use super::gearbox_sim::{PartAssemblySocket, PartCondition, case_bolt_prefix, meant_by_a_bare_hand};
+use super::gearbox_sim::{
+    BLOCK_BOLTS, ENGINE_BLOCK, PartAssemblySocket, PartCondition, case_bolt_prefix, meant_by_a_bare_hand, rides_on_block,
+};
 use super::shelf_items::ShopDisplay;
 use super::wear::fits_socket;
 use super::inventory::{
@@ -698,7 +700,11 @@ fn update_interaction_raycast(
     all_hits.retain(|h| wall.is_none_or(|w| h.distance <= w));
     // An empty terminal is only there for a wire in the hand: otherwise what it sits on is meant.
     let holding_wire = rq.held_cable.held.is_some();
-    all_hits.retain(|h| holding_wire || rq.conns_q.get(h.entity).map_or(true, |c| rq.harness.occupied(&c.name)));
+    // A terminal none of whose wires can be pulled is not in the way either: the other ends hang.
+    let pullable_at = |terminal: &str| {
+        rq.harness.ends_at(terminal).any(|e| rq.harness.at(e.cable, e.end.other()).is_some())
+    };
+    all_hits.retain(|h| holding_wire || rq.conns_q.get(h.entity).map_or(true, |c| pullable_at(&c.name)));
     let doghouse_accessible = rq.registry.doghouse.is_none_or(|de| {
         let open = rq.hinges_q.get(de).is_ok_and(|h| h.progress > 0.35);
         let removed = rq.parts_q.get(de).is_ok_and(|(p, _)| !p.installed);
@@ -977,6 +983,27 @@ fn update_interaction_raycast(
             .unwrap_or(first.entity)
     });
 
+    // The frame's proxy is one box round the whole engine, and the block's one round all that is
+    // bolted to it: with the engine bay open or from below, what is behind them is meant.
+    let mounted_name = |e: Entity| {
+        part_of(e)
+            .and_then(|part| rq.parts_q.get(part).ok())
+            .filter(|(p, _)| p.installed)
+            .map(|(p, _)| p.name.as_str())
+    };
+    let engine_in_reach = !sim.driving_mode && (in_pit_or_under || (doghouse_accessible && !outside_closed_sides));
+    let first_hit = first_hit.map(|first| {
+        if !engine_in_reach || !matches!(mounted_name(first), Some("Part_Frame_Ladder" | ENGINE_BLOCK)) {
+            return first;
+        }
+        let behind = |wanted: &dyn Fn(&str) -> bool| {
+            all_hits.iter().map(|h| h.entity).find(|&e| mounted_name(e).is_some_and(wanted))
+        };
+        behind(&|n| n.starts_with("Part_UMZ417_") && n != ENGINE_BLOCK)
+            .or_else(|| behind(&|n| n == ENGINE_BLOCK))
+            .unwrap_or(first)
+    });
+
     // A cab door's proxy spans its window. With the screwdriver in hand the pane behind it is meant.
     let pane_in_door = first_hit
         .filter(|_| !sim.driving_mode && held_kind == Some(WorkshopKind::Screwdriver))
@@ -1127,7 +1154,10 @@ fn update_interaction_raycast(
             let (title, sub) = match fp.kind {
                 ServicePointKind::OilFiller => ("Oil Filler Cap".to_owned(), format!("Oil {:.1}/{:.1} L | Hold LMB/R with Oil Canister", fluids.oil_liters, fluids.oil_max_liters)),
                 ServicePointKind::OilDrainPlug => ("Oil Pan Drain Plug".to_owned(), if fluids.oil_drain_plug_open { "OPEN — leaking! E w/ 17/19mm to close".to_owned() } else { "Closed | E w/ 17/19mm Wrench to drain".to_owned() }),
-                ServicePointKind::OilDipstick => ("Oil Dipstick".to_owned(), format!("E: Pull & read | {}", fluids.dipstick_status())),
+                ServicePointKind::OilDipstick => (
+                    "Oil Dipstick".to_owned(),
+                    format!("E: Pull & read | {} | Shift+E: Take it out", fluids.dipstick_status()),
+                ),
                 ServicePointKind::RadiatorCap => ("Radiator Cap".to_owned(), format!("Coolant {:.1}/{:.1} L | Pour Coolant here", fluids.coolant_liters, fluids.coolant_max_liters)),
                 ServicePointKind::FuelFillerLeft => ("Left Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_left_liters, fluids.fuel_tank_max)),
                 ServicePointKind::FuelFillerRight => ("Right Fuel Tank Neck".to_owned(), format!("{:.1}/{:.0} L | Hold LMB/R w/ Jerrycan", fluids.fuel_right_liters, fluids.fuel_tank_max)),
@@ -1445,11 +1475,25 @@ fn update_interaction_raycast(
             let on_case = case_bolt_prefix(&part.name).into_iter().flat_map(|prefix| {
                 rq.registry.sockets_by_name.iter().filter(move |(name, _)| name.contains(prefix)).map(|(_, e)| e)
             });
-            let bolts: Vec<&Entity> = part.required_bolts.iter().chain(on_case).collect();
+            let block = part.name == ENGINE_BLOCK;
+            let bolts: Vec<&Entity> = if block {
+                let holds_it = |name: &str| BLOCK_BOLTS.iter().any(|b| name.contains(b));
+                rq.registry.sockets_by_name.iter().filter(|(name, _)| holds_it(name)).map(|(_, e)| e).collect()
+            } else {
+                part.required_bolts.iter().chain(on_case).collect()
+            };
+            let left_on_it = if block {
+                let mounted = |e: &Entity| rq.parts_q.get(*e).is_ok_and(|(p, _)| p.installed);
+                rq.registry.parts_by_name.iter().filter(|(n, e)| rides_on_block(n) && mounted(e)).count()
+            } else {
+                0
+            };
             let tot = bolts.len();
             let tight = bolts.iter().filter(|be| rq.bolts_q.get(***be).is_ok_and(|b| b.tightness >= 0.05)).count();
             let action_str = if !part.installed {
                 "E: Install".to_owned()
+            } else if left_on_it > 0 {
+                format!("{left_on_it} engine parts still on it")
             } else if tot == 0 || tight == 0 {
                 "Unbolted — E/Click: Pull off".to_owned()
             } else {
@@ -1523,6 +1567,7 @@ mod tests {
     const SPARE: Vec3 = Vec3::new(-4.0, 1.0, -1.5);
     const HUB: Vec3 = Vec3::new(-4.0, 1.0, 0.0);
     const PLUG: Vec3 = Vec3::new(-4.0, 1.0, 1.5);
+    const DIPSTICK: Vec3 = Vec3::new(-0.24, 1.06, 0.88);
     const HOSE: Vec3 = Vec3::new(-4.0, 1.0, 3.0);
     const PEDAL: Vec3 = Vec3::new(-4.0, 1.0, 4.5);
     /// Eye of someone in the cargo bay.
@@ -1622,6 +1667,7 @@ mod tests {
             let rim_box = slab(Vec3::new(0.44, 0.20, 0.44), Vec3::ZERO);
             let hub_box = slab(Vec3::new(0.20, 0.44, 0.44), Vec3::ZERO);
             let plug_box = slab(Vec3::new(0.03, 0.02, 0.03), Vec3::ZERO);
+            let stick_box = slab(Vec3::new(0.02, 0.10, 0.02), Vec3::ZERO);
             let hose_box = slab(Vec3::new(0.05, 0.05, 0.30), Vec3::ZERO);
             let pedal_box = slab(Vec3::new(0.09, 0.14, 0.05), Vec3::ZERO);
             let mut scene = World::new();
@@ -1689,6 +1735,8 @@ mod tests {
                 // The axis points down, out of the pan.
                 node("Socket_Bolt_M10_DrainPlug", Transform::from_xyz(0.0, -0.01, 0.0).with_rotation(Quat::from_rotation_x(2.0 * FRAC_PI_2)), plug);
                 node("Anchor_DrainPlug", at(PLUG), top);
+                let stick = node("Part_UMZ417_Dipstick", at(DIPSTICK), top);
+                proxy(&mut node, "Col_UMZ417_Dipstick", stick, stick_box);
                 let pedal = node("Part_Pedal_Brake", at(PEDAL), top);
                 proxy(&mut node, "Col_Pedal_Brake", pedal, pedal_box);
                 let hose = node("Part_UMZ417_RadiatorHose_Upper", at(HOSE), top);
@@ -3138,6 +3186,81 @@ mod tests {
         assert!(r.installed(mirror));
         assert_eq!(r.app.world().resource::<HandsState>().dragging, None);
         assert!(r.app.world().get::<crate::bukhanka::hands::Dragged>(mirror).is_none());
+    }
+
+    /// A part with a box for its proxy, mounted on the van.
+    fn boxed_part(r: &mut Rig, name: &str, at: Vec3, size: Vec3) -> Entity {
+        let part = DetachablePart {
+            name: name.to_owned(),
+            module: VehicleModule::EngineUmz417,
+            installed: true,
+            required_bolts: Vec::new(),
+            mass_kg: 1.0,
+            mount_parent: Some(r.root),
+            mount_local_tf: Transform::from_translation(at),
+        };
+        let root = r.root;
+        let world = r.app.world_mut();
+        let ent = world.spawn((part, Transform::from_translation(at), Visibility::default(), ChildOf(root))).id();
+        world.spawn((
+            Sensor,
+            Collider::cuboid(size.x, size.y, size.z),
+            CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+            Transform::IDENTITY,
+            ChildOf(ent),
+        ));
+        ent
+    }
+
+    #[test]
+    fn what_the_frame_and_the_block_cover_is_picked_through_them() {
+        let mut r = Rig::new();
+        let at = Vec3::new(0.0, 0.66, 1.06);
+        let frame = boxed_part(&mut r, "Part_Frame_Ladder", at, Vec3::new(1.5, 0.36, 3.0));
+        let block = boxed_part(&mut r, "Part_UMZ417_Block", at + Vec3::Y * 0.10, Vec3::new(0.5, 0.46, 0.7));
+        let pan = boxed_part(&mut r, "Part_UMZ417_OilPan", at - Vec3::Y * 0.06, Vec3::new(0.2, 0.1, 0.4));
+        // The rig's fluid points hang where no part is there to hold them.
+        let world = r.app.world_mut();
+        let points: Vec<Entity> =
+            world.query_filtered::<Entity, With<FluidServicePoint>>().iter(world).collect();
+        for point in points {
+            world.despawn(point);
+        }
+        r.run(3);
+        let root = r.root;
+        // From above, inside the van.
+        let above = |r: &mut Rig| r.aim(root, Vec3::new(0.0, 1.75, 1.06), at).entity;
+        assert_eq!(above(&mut r), Some(pan));
+        r.app.world_mut().get_mut::<DetachablePart>(pan).unwrap().installed = false;
+        assert_eq!(above(&mut r), Some(block));
+        r.app.world_mut().get_mut::<DetachablePart>(block).unwrap().installed = false;
+        assert_eq!(above(&mut r), Some(block), "a block that is off the van covers nothing");
+        r.app.world_mut().entity_mut(block).despawn();
+        r.app.world_mut().get_mut::<DetachablePart>(pan).unwrap().installed = true;
+        assert_eq!(above(&mut r), Some(pan), "through the frame alone");
+        // From outside, ahead of the nose, the frame is just the frame.
+        let ahead = r.aim(root, Vec3::new(0.0, 1.2, 3.6), at + Vec3::Z * 1.4).entity;
+        assert_eq!(ahead, Some(frame));
+    }
+
+    #[test]
+    fn the_dipstick_is_read_with_a_click_and_drawn_out_with_shift() {
+        let mut r = Rig::with_mechanicals();
+        r.run(3);
+        let (root, stick) = (r.root, r.part("Part_UMZ417_Dipstick"));
+        let eye = DIPSTICK + Vec3::new(0.0, 0.6, 0.0);
+        let t = r.aim(root, eye, DIPSTICK);
+        assert_eq!(t.kind, InteractKind::FluidPoint, "{t:?}");
+        r.click();
+        assert!(r.hand().is_none() && r.installed(stick));
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        assert_eq!(r.hand(), Some(stick));
+        assert!(!r.installed(stick));
+        let t = r.aim(root, eye, DIPSTICK);
+        assert_eq!(t.kind, InteractKind::AssemblySocket, "{t:?}");
+        r.click();
+        assert!(r.installed(stick) && r.hand().is_none());
     }
 }
 

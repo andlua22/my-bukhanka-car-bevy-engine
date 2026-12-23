@@ -405,8 +405,8 @@ fn report_failed_modules(
     }
 }
 
-/// Parts shut inside an engine cover, and the covers that must all be on to hide them. The block
-/// has no collider, so nothing else would keep them from the crosshair.
+/// Parts shut inside an engine cover, and the covers that must all be on to hide them. The ray
+/// looks past the block, so nothing else would keep them from the crosshair.
 const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
     ("Part_UMZ417_Crankshaft", &["Part_UMZ417_OilPan"]),
     ("Part_UMZ417_ConRod_1", &["Part_UMZ417_OilPan"]),
@@ -798,10 +798,10 @@ pub(crate) fn on_module_scene_ready(
                     source_name: n.to_owned(),
                 },
             ));
-            // CRITICAL: Hollow exterior shell & main engine housing must NEVER become solid convex
-            // bricks blocking interior clicks — interior seats/dash/doghouse now have tight rebuilt Col_* boxes!
-            let is_hollow_blocker = n == "Col_Body_MainShell"
-                || n == "Col_UMZ417_Block";
+            // CRITICAL: the hollow exterior shell must NEVER become a solid convex brick blocking
+            // interior clicks — interior seats/dash/doghouse now have tight rebuilt Col_* boxes!
+            // The block's box does cover what is bolted to it: the crosshair ray looks past it.
+            let is_hollow_blocker = n == "Col_Body_MainShell";
             // The windscreen is picked by its triangles: its bowed glass leaves the space behind it
             // free, a hull would not.
             if !is_hollow_blocker && n != "Col_Body_Windshield" {

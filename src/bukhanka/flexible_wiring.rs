@@ -70,7 +70,7 @@ impl CableEnd {
         self as usize
     }
 
-    fn other(self) -> Self {
+    pub fn other(self) -> Self {
         match self {
             Self::A => Self::B,
             Self::B => Self::A,

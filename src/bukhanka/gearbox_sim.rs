@@ -119,9 +119,48 @@ pub fn meant_by_a_bare_hand(part: &str, state: impl Fn(&str) -> Option<bool>, sl
     }
 }
 
+pub const ENGINE_BLOCK: &str = "Part_UMZ417_Block";
+/// What the block sits on: its two mounts and the joint with the bellhousing, from either side.
+pub const BLOCK_BOLTS: [&str; 3] = ["EngMount", "_Bellhousing_", "_Bell_"];
+
+/// Whether a part is carried by the engine block. The radiator, its hoses, the headlight bulbs and
+/// the fuel filter carry the engine's prefix but are held by the van.
+pub fn rides_on_block(part: &str) -> bool {
+    part.strip_prefix("Part_UMZ417_").is_some_and(|short| {
+        part != ENGINE_BLOCK && !["Radiator", "HeadlightBulb", "FuelFilter"].iter().any(|k| short.starts_with(k))
+    })
+}
+
+/// Engine parts for a message: the four of a kind are counted, and a long list is cut short.
+fn engine_list(parts: &[&str]) -> String {
+    const SHOWN: usize = 6;
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for part in parts {
+        let short = part.trim_start_matches("Part_UMZ417_");
+        let kind = short.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches('_').replace('_', " ");
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((kind, 1)),
+        }
+    }
+    let shown: Vec<String> = kinds
+        .iter()
+        .take(SHOWN)
+        .map(|(k, n)| if *n > 1 { format!("{k} x{n}") } else { k.clone() })
+        .collect();
+    let more: usize = kinds.iter().skip(SHOWN).map(|(_, n)| n).sum();
+    match more {
+        0 => shown.join(", "),
+        _ => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 /// Why a removed part cannot go back yet.
 pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Option<String> {
     let on = |n: &str| state(n) == Some(true);
+    if rides_on_block(part) && state(ENGINE_BLOCK) == Some(false) {
+        return Some("Fit the engine block first!".to_owned());
+    }
     if part == "Part_UMZ417_AirFilter_Element" && on("Part_UMZ417_AirFilter_Lid") {
         return Some("Remove Air Filter Lid first!".to_owned());
     }
@@ -356,6 +395,24 @@ pub fn check_removal_interlock(
             .count()
     };
 
+    // The block is lifted out bare: every engine part is a sibling of it and would be left in mid-air.
+    if part_name == ENGINE_BLOCK {
+        let mut left: Vec<&str> = registry
+            .parts_by_name
+            .keys()
+            .map(String::as_str)
+            .filter(|n| rides_on_block(n) && installed(n))
+            .collect();
+        left.sort_unstable();
+        if !left.is_empty() {
+            return Err(format!("Still on the engine ({}): {}.", left.len(), engine_list(&left)));
+        }
+        let tight: usize = BLOCK_BOLTS.iter().map(|&b| bolts_tight(b)).sum();
+        if tight > 0 {
+            return Err(format!("Undo {tight} engine mount and bellhousing bolts first (17mm)!"));
+        }
+    }
+
     // A tyre is levered off a wheel that lies on the ground.
     if super::wheels::is_tyre(part_name) && installed(&super::wheels::rim_of(part_name)) {
         return Err("Take the wheel off first: the tyre comes off its rim on the ground.".to_owned());
@@ -411,6 +468,16 @@ pub fn blocking_bolts_for_part(
     bolts_q: &Query<(&BoltSocket, Option<&Children>)>,
     registry: &BukhankaRegistry,
 ) -> Vec<Entity> {
+    // Of the block's own bolts only the mounts and the bellhousing hold it: the pushrod cover's do not.
+    if part_name == ENGINE_BLOCK {
+        return registry
+            .sockets_by_name
+            .iter()
+            .filter(|(k, _)| BLOCK_BOLTS.iter().any(|b| k.contains(b)))
+            .map(|(_, &e)| e)
+            .filter(|&e| bolts_q.get(e).is_ok_and(|(b, _)| b.tightness >= 0.05))
+            .collect();
+    }
     let mut out: Vec<Entity> = req_bolts
         .iter()
         .copied()
@@ -440,6 +507,8 @@ pub fn spawn_assembly_socket(
 ) {
     let (_cat, half, _snap_r) = super::socket_behaviour::part_socket_spec(&part_name);
     let r = (half.max_element() * 0.85).clamp(0.11, 0.42);
+    const BELT_MESH_Y: f32 = 0.81;
+    let part_name_is_belt = part_name == "Part_UMZ417_V_Belt";
     let sock = commands
         .spawn((
             Name::new(format!("AsmSocket_{part_name}")),
@@ -455,7 +524,12 @@ pub fn spawn_assembly_socket(
                 super::inventory::SimLayer::Vehicle,
                 [super::inventory::SimLayer::Player],
             ),
-            Collider::sphere(r),
+            // The belt's origin lies on the floor under the pulleys it runs on.
+            if part_name_is_belt {
+                Collider::compound(vec![(Vec3::Y * BELT_MESH_Y, Quat::IDENTITY, Collider::sphere(r))])
+            } else {
+                Collider::sphere(r)
+            },
         ))
         .id();
     if let Some(parent) = mount_parent {
@@ -686,6 +760,110 @@ mod tests {
         // A gear may be left out: the box closes without first.
         let no_first = |n: &str| Some(!matches!(n, "Part_Drive_Gear_1st" | TOP_COVER));
         assert!(install_blocker(TOP_COVER, no_first).is_none());
+    }
+
+    #[test]
+    fn the_block_is_lifted_only_bare_and_unbolted() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let mut registry = BukhankaRegistry::default();
+        let part = |world: &mut World, registry: &mut BukhankaRegistry, name: &str| {
+            let fitted = DetachablePart {
+                name: name.to_owned(),
+                module: super::super::assets::VehicleModule::EngineUmz417,
+                installed: true,
+                required_bolts: Vec::new(),
+                mass_kg: 1.0,
+                mount_parent: None,
+                mount_local_tf: Transform::IDENTITY,
+            };
+            let e = world.spawn(fitted).id();
+            registry.parts_by_name.insert(name.to_owned(), e);
+            e
+        };
+        part(&mut world, &mut registry, ENGINE_BLOCK);
+        let on_it: Vec<Entity> = ["Piston_1", "Piston_2", "OilPan"]
+            .iter()
+            .map(|n| part(&mut world, &mut registry, &format!("Part_UMZ417_{n}")))
+            .collect();
+        for stays in ["Radiator", "RadiatorHose_Lower", "HeadlightBulb_L", "FuelFilter"] {
+            part(&mut world, &mut registry, &format!("Part_UMZ417_{stays}"));
+        }
+        let mut bolts = Vec::new();
+        for name in [
+            "Socket_Bolt_M10_EngMount_L",
+            "Socket_Bolt_M10_Bellhousing_01",
+            "Socket_Bolt_M10_Bell_01",
+            "Socket_Bolt_M6_PushrodCover_01",
+        ] {
+            let socket = BoltSocket {
+                name: name.to_owned(),
+                wrench_mm: 17,
+                tightness: 1.0,
+                occupied: true,
+                bolt_entity: None,
+                rest_local_pos: Vec3::ZERO,
+                rest_local_rot: Quat::IDENTITY,
+                parent_part: None,
+                is_wheel_lug: None,
+                is_hose_clamp: false,
+            };
+            let e = world.spawn(socket).id();
+            registry.sockets_by_name.insert(name.to_owned(), e);
+            bolts.push(e);
+        }
+        world.insert_resource(registry);
+        let lift = |world: &mut World| {
+            world
+                .run_system_once(
+                    |parts: Query<&DetachablePart>,
+                     bolts: Query<(&BoltSocket, Option<&Children>)>,
+                     registry: Res<BukhankaRegistry>| {
+                        check_removal_interlock(ENGINE_BLOCK, &parts, &bolts, &registry)
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(lift(&mut world), Err("Still on the engine (3): OilPan, Piston x2.".to_owned()));
+        for e in on_it {
+            world.get_mut::<DetachablePart>(e).unwrap().installed = false;
+        }
+        assert_eq!(lift(&mut world), Err("Undo 3 engine mount and bellhousing bolts first (17mm)!".to_owned()));
+        // The pushrod cover's screws may stay tight.
+        for &e in &bolts[..3] {
+            world.get_mut::<BoltSocket>(e).unwrap().tightness = 0.0;
+        }
+        assert_eq!(lift(&mut world), Ok(()));
+    }
+
+    #[test]
+    fn a_long_list_of_engine_parts_is_cut_short() {
+        let parts: Vec<String> =
+            ["A", "B_1", "B_2", "C", "D", "E", "F", "G", "H"].iter().map(|n| format!("Part_UMZ417_{n}")).collect();
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        assert_eq!(engine_list(&parts), "A, B x2, C, D, E, F and 2 more");
+    }
+
+    #[test]
+    fn nothing_of_the_engine_goes_back_in_mid_air() {
+        let block_out = |n: &str| Some(n != ENGINE_BLOCK);
+        assert_eq!(install_blocker("Part_UMZ417_Piston_1", block_out).as_deref(), Some("Fit the engine block first!"));
+        assert_eq!(install_blocker("Part_UMZ417_RadiatorHose_Upper", block_out), None);
+        assert_eq!(install_blocker(ENGINE_BLOCK, block_out), None);
+    }
+
+    #[test]
+    fn the_belt_is_aimed_at_where_it_runs() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let spawn = |mut commands: Commands| {
+            let me = Entity::PLACEHOLDER;
+            spawn_assembly_socket(&mut commands, me, "Part_UMZ417_V_Belt".to_owned(), None, Transform::IDENTITY);
+        };
+        world.run_system_once(spawn).unwrap();
+        let collider = world.query::<&Collider>().single(&world).unwrap().clone();
+        let around = collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0);
+        assert!((around.center().y - 0.81).abs() < 1e-3, "{}", around.center());
     }
 }
 

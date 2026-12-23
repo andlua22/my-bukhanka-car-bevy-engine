@@ -22,7 +22,7 @@ use super::fluids::{
     spawn_pour_stream,
 };
 use super::gearbox_sim::{case_bolt_prefix, 
-    PartAssemblySocket, PartCondition, check_removal_interlock, install_blocker, spawn_assembly_socket,
+    ENGINE_BLOCK, PartAssemblySocket, PartCondition, check_removal_interlock, install_blocker, spawn_assembly_socket,
 };
 use super::orders::OrdersState;
 use super::wear::{interchangeable, kind_of};
@@ -631,7 +631,12 @@ pub(crate) fn structural_part_hint(name: &str) -> Option<(&'static str, &'static
 /// Smart per-part carry grip offset & rotation so every detached Bukhanka part
 /// (wiper, bumper, door, grille, headlight, wheel, spark plug, filter, gear) sits clearly in hand!
 fn held_pose_for_part(name: &str) -> (Vec3, Quat) {
-    if name.contains("Bumper") {
+    // The engine's two big castings are held well out, or they fill the view.
+    if name == ENGINE_BLOCK {
+        (Vec3::new(0.0, -0.45, -1.05), Quat::IDENTITY)
+    } else if name.contains("CylinderHead") {
+        (Vec3::new(0.0, -0.32, -0.88), Quat::IDENTITY)
+    } else if name.contains("Bumper") {
         (Vec3::new(0.0, -0.30, -1.18), Quat::from_euler(EulerRot::XYZ, 0.14, 0.0, 0.0))
     } else if name.contains("FrontGrille") {
         (Vec3::new(0.0, -0.22, -0.72), Quat::from_euler(EulerRot::XYZ, 0.12, 0.0, 0.0))
@@ -2067,9 +2072,12 @@ fn handle_mechanic_interactions(
             // Restore bolt sockets on the reinstalled part (finger-loose 0.0 so player tightens them!)
             // Keep internal differential cover/pinion bolts intact on live axles.
             let is_axle = part_label.starts_with("Part_Axle_");
+            let asm_is_block = part_label == "Part UMZ417 Block";
             for b_ent in cur_child_bolts {
                 if let Ok((mut b, _)) = mq.bolts_q.get_mut(b_ent) {
-                    if !is_axle {
+                    // The pushrod cover stays on the block while it is out of the van.
+                    let stayed = asm_is_block && b.name.contains("PushrodCover");
+                    if !is_axle && !stayed {
                         b.tightness = 0.0;
                         sync_bolt_mesh_transform(&b, &mut mq.bolt_tf_q);
                     }
@@ -2275,6 +2283,33 @@ fn handle_mechanic_interactions(
                     hands.notify("Use 17mm or 19mm Wrench on oil drain plug.");
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                 }
+            } else if target.title.contains("Dipstick")
+                && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight))
+            {
+                // Taken out altogether: it has no bolts, and its point would otherwise keep every click.
+                const DIPSTICK: &str = "Part_UMZ417_Dipstick";
+                let Some(&stick) = registry.parts_by_name.get(DIPSTICK) else {
+                    return;
+                };
+                let Ok((mount_parent, mount_tf, installed)) =
+                    mq.parts_q.get(stick).map(|p| (p.mount_parent, p.mount_local_tf, p.installed))
+                else {
+                    return;
+                };
+                if !installed || hands.main_hand.is_some() {
+                    hands.notify("Hands full! Drop (Q) current item before removing this part.");
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
+                }
+                let at = held_transform(&cam_q, DIPSTICK);
+                let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+                if detach_part(&mut commands, world, &mq.hulls, stick, at, true).is_none() {
+                    return;
+                }
+                spawn_assembly_socket(&mut commands, stick, DIPSTICK.to_owned(), mount_parent, mount_tf);
+                hands.main_hand = Some(stick);
+                hands.push_sfx(MechanicSfx::MetalDrop);
+                hands.notify("Drew the dipstick out.");
             } else if target.title.contains("Dipstick") {
                 fluids.dipstick_pulled_timer = 4.5;
                 fluids.dipstick_last_reading = fluids.dipstick_status();
@@ -2384,10 +2419,15 @@ fn handle_mechanic_interactions(
                         mq.bolt_warn.trigger(tight, 5.0);
                     }
                     hands.notify(msg);
+                    // A list of parts takes longer to read.
+                    if name == ENGINE_BLOCK {
+                        hands.toast_timer = 7.0;
+                    }
                     hands.push_sfx(MechanicSfx::ErrorBuzz);
                     return;
                 }
                 if !all_loose
+                    && name != ENGINE_BLOCK
                     && !name.contains("SparkPlug")
                     && !name.contains("Wiper")
                     && name != "Part_Axle_Rear"

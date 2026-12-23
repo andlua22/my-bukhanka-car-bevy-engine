@@ -642,6 +642,7 @@ fn animate_vehicle_mechanisms(
     registry: Res<BukhankaRegistry>,
     harness: Res<Harness>,
     mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
+    parts_q: Query<&super::assets::DetachablePart>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let t = time.elapsed_secs();
@@ -714,7 +715,9 @@ fn animate_vehicle_mechanisms(
     };
     let freq = (sim.rpm / 20.0).max(8.0);
     let shake_rot = Quat::from_rotation_z((t * freq).sin() * shake_amp * 2.5);
+    // A block that has been lifted out lies as it was put down.
     if let Some(blk) = registry.engine_block
+        && parts_q.get(blk).is_ok_and(|p| p.installed)
         && let Ok(mut tf) = vib_q.get_mut(blk)
     {
         tf.rotation = shake_rot;

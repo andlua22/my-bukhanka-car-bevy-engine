@@ -576,14 +576,18 @@ pub(crate) fn gate_service_points(
     points_q: Query<(Entity, &FluidServicePoint, Has<ColliderDisabled>)>,
 ) {
     for (ent, point, disabled) in &points_q {
-        let name = match point.kind {
-            ServicePointKind::OilDrainPlug => "Part_UMZ417_DrainPlug",
-            ServicePointKind::OilDipstick => "Part_UMZ417_Dipstick",
+        // A plug with its bolt slack steps aside; a filler only goes with the part it is on.
+        let (name, yields_when_slack) = match point.kind {
+            ServicePointKind::OilDrainPlug => ("Part_UMZ417_DrainPlug", true),
+            ServicePointKind::OilDipstick => ("Part_UMZ417_Dipstick", false),
+            ServicePointKind::OilFiller => ("Part_UMZ417_ValveCover", false),
+            ServicePointKind::RadiatorCap => ("Part_UMZ417_Radiator", false),
             _ => continue,
         };
         let shut = registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok()).is_some_and(|p| {
             !p.installed
-                || (!p.required_bolts.is_empty()
+                || (yields_when_slack
+                    && !p.required_bolts.is_empty()
                     && p.required_bolts.iter().all(|&b| bolts_q.get(b).is_ok_and(|b| b.tightness < 0.05)))
         });
         if shut != disabled {
