@@ -262,6 +262,7 @@ fn spawn_action_btn(
                         sim.veh_roll = 0.0;
                         sim.handbrake = true;
                         sim.gear = 0;
+                        sim.lever_gap = (-1, 1);
                         if let Ok((mut p, mut r, mut lv, mut av)) = van_q.single_mut() {
                             p.0 = Vec3::new(0.0, 0.04, 0.0);
                             r.0 = Quat::IDENTITY;
@@ -1595,7 +1596,15 @@ fn update_drive_cluster(
             return;
         }
         if sim.gear == 0 {
-            **al = "NEUTRAL — press [E] for 1st gear, then [W] for throttle".to_owned();
+            let name = |gear: i8| match gear {
+                -1 => "reverse",
+                1 => "1st",
+                2 => "2nd",
+                3 => "3rd",
+                _ => "4th",
+            };
+            let (below, above) = sim.lever_gap;
+            **al = format!("NEUTRAL — [E] {} gear, [Q] {}, then [W] for throttle", name(above), name(below));
             return;
         }
         // Show a slipping clutch explicitly: otherwise "the engine revs but the van crawls"

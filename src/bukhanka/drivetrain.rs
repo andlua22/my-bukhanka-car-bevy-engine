@@ -83,6 +83,10 @@ pub struct DrivetrainState {
     pub engaged: bool,
     /// 0..1 mechanical bite point: ramps up when the pedal is released, drops instantly when pressed.
     pub clutch_engage: f32,
+    /// Speed of the gearbox input shaft, rad/s: what a gear about to go in has to match.
+    pub input_shaft_omega: f32,
+    /// How fast it runs down once the clutch is out and no gear holds it, rad/s².
+    shaft_coast: f32,
 }
 
 impl Default for DrivetrainState {
@@ -94,6 +98,8 @@ impl Default for DrivetrainState {
             wheels: [WheelDynamics::default(); 4],
             engaged: false,
             clutch_engage: 1.0,
+            input_shaft_omega: 0.0,
+            shaft_coast: 0.0,
         }
     }
 }
@@ -101,6 +107,11 @@ impl Default for DrivetrainState {
 impl DrivetrainState {
     pub fn wheel(&self, index: usize) -> &WheelDynamics {
         &self.wheels[index.min(3)]
+    }
+
+    /// Speed of the gearbox output as the driven wheels turn it, rad/s.
+    pub fn output_omega(&self, mode: DriveMode) -> f32 {
+        self.input_omega(driven_wheels(mode), transfer_mul(mode) * FINAL_DRIVE)
     }
 
     /// Average driven-wheel speed converted back to an engine-side rpm (what the tach shows
@@ -214,6 +225,20 @@ pub fn step_engine_and_clutch(
     state.engine_omega = state.engine_omega.clamp(0.0, REDLINE_RPM * std::f32::consts::TAU / 60.0 * 1.05);
     state.rpm = state.engine_omega * 60.0 / std::f32::consts::TAU;
     state.engaged = engaged;
+
+    // The input shaft turns with the engine, with the wheels through a gear, or on its own for the
+    // second it takes to run down.
+    if pedal < 0.5 {
+        state.input_shaft_omega = state.engine_omega;
+    } else if input.gear != 0 {
+        state.input_shaft_omega = input_omega;
+    }
+    if pedal < 0.5 || input.gear != 0 {
+        state.shaft_coast = state.input_shaft_omega.abs();
+    } else {
+        let lost = (state.shaft_coast * dt).min(state.input_shaft_omega.abs());
+        state.input_shaft_omega -= lost * state.input_shaft_omega.signum();
+    }
 
     // --- Axle torque -> per wheel (open differentials) -----------------------
     let axle_torque = if engaged {

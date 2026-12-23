@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart};
 use super::engine_sim::EngineSimState;
 use super::inventory::{HandsState, MechanicSfx};
+use super::suspension_physics::SuspensionState;
 
 /// Consumable / wearable part marker tracking `condition: 0.0..=1.0` (dirt, glazing, tooth wear).
 #[derive(Component, Debug, Clone)]
@@ -64,6 +65,156 @@ pub const GEARBOX_INTERNAL_PARTS: &[&str] = &[
     "Part_Drive_Synchro_3_4",
 ];
 
+const TOP_COVER: &str = "Part_Drive_Gearbox_TopCover";
+const RETAINER: &str = "Part_Drive_Gearbox_FrontRetainer";
+const CASE: &str = "Part_Drive_Gearbox_4Spd";
+const THROWOUT: &str = "Part_Drive_ThrowoutBearing";
+
+/// The order the gearbox comes apart in, outermost first; it goes together the other way. The
+/// parts are flat siblings in the model, so one taken out of turn would leave others hanging.
+const STRIP_ORDER: [&[&str]; 9] = [
+    &[TOP_COVER],
+    &[RETAINER],
+    &["Part_Drive_InputShaft"],
+    &["Part_Drive_Synchro_1_2", "Part_Drive_Synchro_3_4"],
+    &[
+        "Part_Drive_Gear_1st",
+        "Part_Drive_Gear_2nd",
+        "Part_Drive_Gear_3rd",
+        "Part_Drive_Gear_4th",
+        "Part_Drive_Gear_Reverse",
+    ],
+    &["Part_Drive_OutputShaft"],
+    &["Part_Drive_CounterShaft"],
+    &["Part_Drive_Bearing_Front", "Part_Drive_Bearing_Rear"],
+    &[CASE],
+];
+
+/// The parts further out than `part` that are still on, so that it cannot be taken out or put back.
+/// `state` says whether a part is on the van, or nothing for one that does not exist.
+fn in_the_way(part: &str, state: impl Fn(&str) -> Option<bool>) -> Vec<&'static str> {
+    let Some(depth) = STRIP_ORDER.iter().position(|rank| rank.contains(&part)) else {
+        return Vec::new();
+    };
+    STRIP_ORDER[..depth].iter().flat_map(|rank| rank.iter().copied()).filter(|&n| state(n) == Some(true)).collect()
+}
+
+fn listed(parts: &[&str]) -> String {
+    let names: Vec<String> =
+        parts.iter().map(|n| n.trim_start_matches("Part_Drive_").replace("Gearbox_", "").replace('_', " ")).collect();
+    names.join(", ")
+}
+
+/// Whether a part of the gearbox is what a bare hand reaching for it means. The bolts behind it
+/// and the housings around it give way: an internal shows only once the cover is off, a cover or
+/// retainer once its bolts are slack, the case once it is all that is left.
+pub fn meant_by_a_bare_hand(part: &str, state: impl Fn(&str) -> Option<bool>, slack: impl Fn(&str) -> bool) -> bool {
+    match part {
+        TOP_COVER => slack("GBTop"),
+        RETAINER => slack("GBRet"),
+        CASE => in_the_way(CASE, state).is_empty(),
+        // Behind the bellhousing until that comes off.
+        THROWOUT => state("Part_Drive_Bellhousing") != Some(true),
+        _ => GEARBOX_INTERNAL_PARTS.contains(&part),
+    }
+}
+
+/// Why a removed part cannot go back yet.
+pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Option<String> {
+    let on = |n: &str| state(n) == Some(true);
+    if part == "Part_UMZ417_AirFilter_Element" && on("Part_UMZ417_AirFilter_Lid") {
+        return Some("Remove Air Filter Lid first!".to_owned());
+    }
+    if part == "Part_UMZ417_DistributorRotor" && on("Part_UMZ417_DistributorCap") {
+        return Some("Remove Distributor Cap first!".to_owned());
+    }
+    if part != CASE && STRIP_ORDER.iter().any(|rank| rank.contains(&part)) && state(CASE) == Some(false) {
+        return Some("Fit the gearbox case first!".to_owned());
+    }
+    let outer = in_the_way(part, &state);
+    if !outer.is_empty() {
+        return Some(format!("Take off first: {}.", listed(&outer)));
+    }
+    // What carries the rest goes back before it: innermost first.
+    let depth = STRIP_ORDER.iter().position(|rank| rank.contains(&part))?;
+    let inner: Vec<&str> = STRIP_ORDER[depth + 1..]
+        .iter()
+        .rev()
+        .flat_map(|rank| rank.iter().copied())
+        .filter(|&n| CARRIERS.contains(&n) && state(n) == Some(false))
+        .collect();
+    (part != CASE && !inner.is_empty()).then(|| format!("Fit first: {}.", listed(&inner)))
+}
+
+/// The shafts and bearings everything else in the box sits on. A gear or a synchroniser may be
+/// left out and the box closed; these may not.
+const CARRIERS: [&str; 4] = [
+    "Part_Drive_OutputShaft",
+    "Part_Drive_CounterShaft",
+    "Part_Drive_Bearing_Front",
+    "Part_Drive_Bearing_Rear",
+];
+
+/// Where the lever rests in the neutral just above gear `n`: what `Q` and `E` reach from there.
+pub fn gap_above(n: i8) -> (i8, i8) {
+    match n {
+        1..=3 => (n, n + 1),
+        4.. => (3, 4),
+        _ => (-1, 1),
+    }
+}
+
+/// The name shared by the case's sockets that hold `part` on: they are not the part's own.
+pub fn case_bolt_prefix(part: &str) -> Option<&'static str> {
+    match part {
+        TOP_COVER => Some("GBTop"),
+        RETAINER => Some("GBRet"),
+        _ => None,
+    }
+}
+
+/// The gear wheel and the synchroniser behind a gear. Reverse has no synchroniser.
+pub fn gear_parts(gear: i8) -> (Option<&'static str>, Option<&'static str>) {
+    let wheel = match gear {
+        -1 => Some("Part_Drive_Gear_Reverse"),
+        1 => Some("Part_Drive_Gear_1st"),
+        2 => Some("Part_Drive_Gear_2nd"),
+        3 => Some("Part_Drive_Gear_3rd"),
+        4 => Some("Part_Drive_Gear_4th"),
+        _ => None,
+    };
+    let synchro = match gear {
+        1 | 2 => Some("Part_Drive_Synchro_1_2"),
+        3 | 4 => Some("Part_Drive_Synchro_3_4"),
+        _ => None,
+    };
+    (wheel, synchro)
+}
+
+/// How far apart the two sides of a gear may turn and still mesh, rad/s. With the clutch up
+/// nothing lets the input shaft give, so only matched revs go in.
+pub fn grind_limit(synchro: f32, clutch_down: bool) -> f32 {
+    if clutch_down { 40.0 + 160.0 * synchro.clamp(0.0, 1.0) } else { 15.0 }
+}
+
+/// Whether a gear of `ratio` refuses to go in, with the input shaft at `omega_in` and the
+/// gearbox output at `omega_out`, rad/s.
+pub fn grinds(omega_in: f32, omega_out: f32, ratio: f32, synchro: f32, clutch_down: bool) -> bool {
+    (omega_in - omega_out * ratio).abs() > grind_limit(synchro, clutch_down)
+}
+
+/// Below this a synchroniser no longer holds its gear.
+const POPS_OUT_BELOW: f32 = 0.40;
+
+/// Chance per second that the gear jumps out.
+pub fn popout_per_second(synchro: f32, liftoff: bool, bump: bool) -> f32 {
+    let worn = ((POPS_OUT_BELOW - synchro) / POPS_OUT_BELOW).clamp(0.0, 1.0);
+    0.25 * worn * (1.0 + 2.0 * f32::from(u8::from(liftoff)) + 2.0 * f32::from(u8::from(bump)))
+}
+
+/// Spring travel in one physics step that counts as a bump: 0.6 m/s.
+const BUMP_PER_STEP: f32 = 0.01;
+
 /// Live mechanical health and gear-shift grind diagnostics of the 4-speed gearbox.
 #[derive(Resource, Default, Debug, Clone)]
 pub struct GearboxState {
@@ -72,6 +223,8 @@ pub struct GearboxState {
     pub grind_sfx_cooldown: f32,
     /// Cached snapshot of installed + condition for every gearbox & consumable part.
     pub installed_cache: HashMap<String, (bool, f32)>,
+    /// State of the generator behind the pop-outs.
+    rng: u32,
 }
 
 impl GearboxState {
@@ -79,6 +232,35 @@ impl GearboxState {
         self.installed_cache
             .get(name)
             .is_some_and(|&(inst, cond)| inst && cond >= min_cond)
+    }
+
+    /// A part the van has and that is off it. Nothing is missing before the model has loaded.
+    pub fn missing(&self, name: &str) -> bool {
+        self.installed_cache.get(name).is_some_and(|&(on, _)| !on)
+    }
+
+    pub fn condition(&self, name: &str) -> f32 {
+        self.installed_cache.get(name).map_or(0.0, |&(on, c)| if on { c } else { 0.0 })
+    }
+
+    /// What the clutch pedal does: nothing without the bearing it pushes on.
+    pub fn pedal(&self, pedal: f32) -> f32 {
+        if self.missing(THROWOUT) { 0.0 } else { pedal }
+    }
+
+    /// An open top throws its oil out, and the gears run dry.
+    pub fn open_top(&self) -> bool {
+        self.missing(TOP_COVER) && !self.missing(CASE)
+    }
+
+    /// Evenly spread in 0..1.
+    fn roll(&mut self) -> f32 {
+        let mut x = if self.rng == 0 { 0x9E37_79B9 } else { self.rng };
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x >> 8) as f32 / (1_u32 << 24) as f32
     }
 
     pub fn part_installed(&self, name: &str) -> bool {
@@ -101,7 +283,7 @@ impl GearboxState {
             "Part_Drive_Bearing_Front",
             "Part_Drive_Bearing_Rear",
         ] {
-            if !self.part_ok(core, 0.12) {
+            if !self.part_ok(core, 0.15) {
                 return Err(format!("Gearbox GRINDS — missing/broken {core}!"));
             }
         }
@@ -200,8 +382,7 @@ pub fn check_removal_interlock(
         return Err("Unscrew Oil Filter Cartridge first (use Oil Filter Wrench)!".to_owned());
     }
 
-    // Gearbox order: GBTop bolts -> TopCover -> internal shafts/gears/synchros/bearings;
-    // GBRet bolts -> FrontRetainer -> ThrowoutBearing.
+    // Gearbox order: the cover and retainer bolts, then `STRIP_ORDER`.
     if part_name == "Part_Drive_Gearbox_TopCover" {
         let tight = bolts_tight("GBTop");
         if tight > 0 {
@@ -214,11 +395,10 @@ pub fn check_removal_interlock(
             return Err(format!("Unbolt {tight} front retainer M8 bolts first (13mm)!"));
         }
     }
-    if GEARBOX_INTERNAL_PARTS.contains(&part_name) && installed("Part_Drive_Gearbox_TopCover") {
-        return Err("Unbolt & lift Gearbox Top Cover first to access internals!".to_owned());
-    }
-    if part_name == "Part_Drive_Gearbox_4Spd" && installed("Part_Drive_Gearbox_TopCover") {
-        return Err("Unbolt Gearbox Top Cover & internal shafts before pulling case!".to_owned());
+    let state = |n: &str| registry.parts_by_name.get(n).and_then(|e| parts_q.get(*e).ok()).map(|p| p.installed);
+    let outer = in_the_way(part_name, state);
+    if !outer.is_empty() {
+        return Err(format!("Take off first: {}.", listed(&outer)));
     }
 
     Ok(())
@@ -236,12 +416,7 @@ pub fn blocking_bolts_for_part(
         .copied()
         .filter(|e| bolts_q.get(*e).is_ok_and(|(b, _)| b.tightness >= 0.05))
         .collect();
-    let prefix = match part_name {
-        "Part_Drive_Gearbox_TopCover" => Some("GBTop"),
-        "Part_Drive_Gearbox_FrontRetainer" => Some("GBRet"),
-        _ => None,
-    };
-    if let Some(pref) = prefix {
+    if let Some(pref) = case_bolt_prefix(part_name) {
         for (k, &e) in &registry.sockets_by_name {
             if k.contains(pref)
                 && !out.contains(&e)
@@ -322,6 +497,7 @@ fn step_gearbox_engagement_and_wear(
     mut sim: ResMut<EngineSimState>,
     mut hands: ResMut<HandsState>,
     mut cond_q: Query<(&DetachablePart, &mut PartCondition)>,
+    susp: Option<Res<SuspensionState>>,
 ) {
     let dt = time.delta_secs();
     if gb.grind_flash_timer > 0.0 {
@@ -344,39 +520,52 @@ fn step_gearbox_engagement_and_wear(
             gb.last_grind_msg = reason;
             gb.grind_flash_timer = 2.5;
             // Pop cleanly back out to neutral!
+            sim.lever_gap = gap_above(sim.gear - 1);
             sim.gear = 0;
         } else {
             gb.last_grind_msg = reason;
         }
     }
 
-    // Gradual realistic wear on engaged gear/synchro while driving (and extra wear if shifting without clutch!).
-    if sim.running && sim.veh_speed.abs() > 0.3 && sim.gear != 0 {
-        let load = (0.2 + sim.throttle * 0.8) * (1.0 + sim.mud_factor * 1.2);
-        let active_gear_name = match sim.gear {
-            -1 => "Part_Drive_Gear_Reverse",
-            1 => "Part_Drive_Gear_1st",
-            2 => "Part_Drive_Gear_2nd",
-            3 => "Part_Drive_Gear_3rd",
-            4 => "Part_Drive_Gear_4th",
-            _ => "",
-        };
-        let active_synchro = match sim.gear {
-            1 | 2 => "Part_Drive_Synchro_1_2",
-            3 | 4 => "Part_Drive_Synchro_3_4",
-            _ => "",
-        };
-        for (p, mut pc) in &mut cond_q {
-            if !p.installed {
-                continue;
-            }
-            if p.name == active_gear_name {
-                pc.condition = (pc.condition - dt * 0.00055 * load).max(0.0);
-            } else if p.name == active_synchro {
-                let clutch_penalty = if sim.clutch < 0.2 { 1.8 } else { 0.4 };
-                pc.condition = (pc.condition - dt * 0.00065 * load * clutch_penalty).max(0.0);
-            }
+    if !(sim.running && sim.veh_speed.abs() > 0.3 && sim.gear != 0 && gb.pedal(sim.clutch) < 0.5) {
+        return;
+    }
+    let (wheel, synchro) = gear_parts(sim.gear);
+
+    // A worn synchroniser lets go of its gear, most readily off the throttle and over bumps.
+    if let Some(synchro) = synchro {
+        let bump = susp.as_ref().is_some_and(|s| {
+            s.wheels.iter().any(|w| w.grounded && (w.compression - w.prev_compression).abs() > BUMP_PER_STEP)
+        });
+        let p = popout_per_second(gb.condition(synchro), sim.throttle < 0.1, bump);
+        if p > 0.0 && gb.roll() < p * dt {
+            sim.lever_gap = gap_above(sim.gear - 1);
+            sim.gear = 0;
+            hands.notify("The gear jumps out!");
+            hands.push_sfx(MechanicSfx::GearGrind);
+            return;
         }
+    }
+
+    let load = (0.2 + sim.throttle * 0.8) * (1.0 + sim.mud_factor * 1.2);
+    let dry = if gb.open_top() { 6.0 } else { 1.0 };
+    // Without its retainer the input shaft's bearing takes the shaft's wobble.
+    let loose_input = if gb.missing(RETAINER) { 4.0 } else { 1.0 };
+    for (p, mut pc) in &mut cond_q {
+        if !p.installed {
+            continue;
+        }
+        let name = p.name.as_str();
+        let rate = if Some(name) == wheel {
+            0.00055
+        } else if Some(name) == synchro {
+            0.00065
+        } else if name == "Part_Drive_Bearing_Front" {
+            0.0002 * loose_input
+        } else {
+            continue;
+        };
+        pc.condition = (pc.condition - dt * rate * load * dry).max(0.0);
     }
 }
 
@@ -397,4 +586,106 @@ mod tests {
             assert_eq!(gb.check_gear_engage(3), Ok(()), "the other gears do not need it");
         }
     }
+
+    fn whole() -> GearboxState {
+        GearboxState { installed_cache: GEARBOX_PARTS.iter().map(|&n| (n.to_owned(), (true, 1.0))).collect(), ..default() }
+    }
+
+    #[test]
+    fn each_gear_needs_its_shafts_bearings_wheel_and_synchro() {
+        let core = [
+            "Part_Drive_Gearbox_4Spd",
+            "Part_Drive_InputShaft",
+            "Part_Drive_CounterShaft",
+            "Part_Drive_OutputShaft",
+            "Part_Drive_Bearing_Front",
+            "Part_Drive_Bearing_Rear",
+        ];
+        for gear in [-1_i8, 1, 2, 3, 4] {
+            let (wheel, synchro) = gear_parts(gear);
+            let needed: Vec<&str> = core.iter().copied().chain(wheel).chain(synchro).collect();
+            for &part in GEARBOX_PARTS {
+                for broken in [(false, 1.0), (true, 0.14)] {
+                    let mut gb = whole();
+                    gb.installed_cache.insert(part.to_owned(), broken);
+                    assert_eq!(gb.check_gear_engage(gear).is_err(), needed.contains(&part), "gear {gear}, {part} {broken:?}");
+                }
+            }
+            assert_eq!(whole().check_gear_engage(gear), Ok(()));
+        }
+    }
+
+    #[test]
+    fn it_comes_apart_from_the_outside_in_and_goes_back_the_other_way() {
+        let mut off: Vec<&str> = Vec::new();
+        let order: Vec<&str> = STRIP_ORDER.iter().flat_map(|rank| rank.iter().copied()).collect();
+        for &part in &order {
+            let state = |n: &str| Some(!off.contains(&n));
+            assert_eq!(in_the_way(part, state), Vec::<&str>::new(), "{part} after {off:?}");
+            off.push(part);
+        }
+        for &part in order.iter().rev() {
+            assert_eq!(install_blocker(part, |n| Some(!off.contains(&n))), None, "{part} into {off:?}");
+            off.retain(|&n| n != part);
+        }
+        // Out of turn, the message says what is still in front.
+        let cover_off = |n: &str| Some(n != TOP_COVER);
+        assert_eq!(
+            in_the_way("Part_Drive_Gear_1st", cover_off),
+            ["Part_Drive_Gearbox_FrontRetainer", "Part_Drive_InputShaft", "Part_Drive_Synchro_1_2", "Part_Drive_Synchro_3_4"],
+        );
+        assert_eq!(in_the_way(CASE, cover_off).len(), GEARBOX_PARTS.len() - 3, "all but the case, cover and bearing");
+        assert!(install_blocker("Part_Drive_Gear_1st", |_| Some(true)).is_some_and(|m| m.contains("TopCover")));
+        // The box can be closed with a gear left out.
+        assert_eq!(install_blocker(TOP_COVER, |n| Some(n != TOP_COVER && n != "Part_Drive_Gear_1st")), None);
+    }
+
+    #[test]
+    fn a_gear_grinds_past_what_its_synchro_can_match() {
+        assert_eq!(grind_limit(1.0, true), 200.0);
+        assert_eq!(grind_limit(0.0, true), 40.0);
+        assert_eq!(grind_limit(1.0, false), 15.0);
+        assert!(!grinds(200.0, 0.0, 3.78, 1.0, true) && grinds(201.0, 0.0, 3.78, 1.0, true));
+        // Matched revs go in without the clutch, mismatched ones do not.
+        assert!(!grinds(100.0 * 2.52 + 14.0, 100.0, 2.52, 1.0, false));
+        assert!(grinds(100.0 * 2.52 + 16.0, 100.0, 2.52, 1.0, false));
+        // Reverse turns the other way: rolling forward it will not have it.
+        assert!(grinds(0.0, 20.0, -3.60, 0.0, true));
+    }
+
+    #[test]
+    fn a_worn_synchro_lets_go_more_often_off_the_throttle_and_over_bumps() {
+        assert_eq!(popout_per_second(0.40, true, true), 0.0);
+        assert_eq!(popout_per_second(1.0, true, true), 0.0);
+        assert!((popout_per_second(0.20, false, false) - 0.125).abs() < 1e-6);
+        assert!((popout_per_second(0.20, true, false) - 0.375).abs() < 1e-6);
+        assert!((popout_per_second(0.0, true, true) - 1.25).abs() < 1e-6);
+        let mut gb = whole();
+        let mean = (0..10_000).map(|_| gb.roll()).sum::<f32>() / 10_000.0;
+        assert!((mean - 0.5).abs() < 0.02, "{mean}");
+    }
+
+    #[test]
+    fn without_the_throwout_bearing_the_pedal_does_nothing() {
+        let mut gb = GearboxState::default();
+        assert_eq!(gb.pedal(1.0), 1.0, "nothing is missing before the van has loaded");
+        gb = whole();
+        assert_eq!(gb.pedal(1.0), 1.0);
+        gb.installed_cache.insert(THROWOUT.to_owned(), (false, 1.0));
+        assert_eq!(gb.pedal(1.0), 0.0);
+    }
+
+    #[test]
+    fn the_bearings_and_shafts_go_back_before_what_sits_on_them() {
+        // The box stripped to its bare case.
+        let bare = |n: &str| Some(n == CASE);
+        let blocker = install_blocker("Part_Drive_InputShaft", bare).unwrap();
+        assert!(blocker.starts_with("Fit first: Bearing"), "{blocker}");
+        assert!(install_blocker(TOP_COVER, bare).is_some());
+        assert!(install_blocker("Part_Drive_Bearing_Rear", bare).is_none());
+        // A gear may be left out: the box closes without first.
+        let no_first = |n: &str| Some(!matches!(n, "Part_Drive_Gear_1st" | TOP_COVER));
+        assert!(install_blocker(TOP_COVER, no_first).is_none());
+    }
 }
+

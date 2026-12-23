@@ -169,6 +169,7 @@ fn step_dynamic_suspension_and_tires(
     parts_q: Query<&DetachablePart>,
     mut susp: ResMut<SuspensionState>,
     mut drive: ResMut<DrivetrainState>,
+    gearbox: Option<Res<super::gearbox_sim::GearboxState>>,
     mut body_q: Query<
         (
             Entity,
@@ -377,7 +378,7 @@ fn step_dynamic_suspension_and_tires(
         drivetrain::EngineInputs {
             running: sim.running,
             throttle: sim.throttle,
-            clutch_pedal: sim.clutch,
+            clutch_pedal: gearbox.map_or(sim.clutch, |g| g.pedal(sim.clutch)),
             gear: sim.gear,
             drive_mode: sim.drive_mode,
             starter_cranking: sim.starter_cranking,

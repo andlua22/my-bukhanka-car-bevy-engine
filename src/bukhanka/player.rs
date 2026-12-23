@@ -24,7 +24,7 @@ use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
-use super::gearbox_sim::{PartAssemblySocket, PartCondition};
+use super::gearbox_sim::{PartAssemblySocket, PartCondition, case_bolt_prefix, meant_by_a_bare_hand};
 use super::shelf_items::ShopDisplay;
 use super::wear::fits_socket;
 use super::inventory::{
@@ -776,6 +776,26 @@ fn update_interaction_raycast(
     let mut best_bolt: Option<(Entity, f32, f32, f32)> = None; // (ent, score, perp_dist, ray_t)
     // Terminals crowd together: of those under the crosshair, the one nearest its middle.
     let mut best_wire: Option<(Entity, f32)> = None; // (ent, perp_dist)
+    let holds = |collider: Entity, point: Vec3| {
+        rq.shapes_q.get(collider).ok().zip(rq.gtf_q.get(collider).ok()).is_some_and(|(shape, at)| {
+            let at = at.compute_transform();
+            shape.contains_point(at.translation, at.rotation, point)
+        })
+    };
+    // A part met nearer along the ray is in the way, unless it is a housing around this one.
+    let part_in_front = |hit: Entity, part: Entity| {
+        let Some((shape, at)) = rq.shapes_q.get(hit).ok().zip(rq.gtf_q.get(hit).ok()) else {
+            return false;
+        };
+        let at = at.compute_transform();
+        let centre = shape.aabb(at.translation, at.rotation, 0.0).center();
+        all_hits.iter().take_while(|e| e.entity != hit).any(|e| {
+            rq.root_marker_q.get(e.entity).is_err()
+                && rq.bolts_q.get(e.entity).is_err()
+                && part_of(e.entity).is_some_and(|p| p != part)
+                && !holds(e.entity, centre)
+        })
+    };
     for h in &all_hits {
         if occlude && solid_blocked {
             break;
@@ -791,6 +811,29 @@ fn update_interaction_raycast(
                 break;
             }
             if !sim.driving_mode {
+                if hands.main_hand.is_none()
+                    && rq.parts_q.get(c).is_ok_and(|(p, _)| {
+                        p.installed
+                            && meant_by_a_bare_hand(
+                                &p.name,
+                                |n| {
+                                    let part = rq.registry.parts_by_name.get(n)?;
+                                    rq.parts_q.get(*part).ok().map(|(p, _)| p.installed)
+                                },
+                                |bolts| {
+                                    rq.registry
+                                        .sockets_by_name
+                                        .iter()
+                                        .filter(|(name, _)| name.contains(bolts))
+                                        .all(|(_, &b)| rq.bolts_q.get(b).is_ok_and(|b| b.tightness < 0.05))
+                                },
+                            )
+                    })
+                    && !part_in_front(h.entity, c)
+                {
+                    kind_prio = Some((c, 0, true));
+                    break;
+                }
                 if open_housing
                     && rq.parts_q.get(c).is_ok_and(|(p, _)| p.installed && p.name == "Part_UMZ417_AirFilter_Element")
                 {
@@ -1398,12 +1441,13 @@ fn update_interaction_raycast(
             let cond_str = cond_opt
                 .map(|c| format!("  |  Cond {}%", c.pct()))
                 .unwrap_or_default();
-            let tot = part.required_bolts.len();
-            let tight = part
-                .required_bolts
-                .iter()
-                .filter(|be| rq.bolts_q.get(**be).is_ok_and(|b| b.tightness >= 0.05))
-                .count();
+            // The cover and the retainer are held by sockets that belong to the case.
+            let on_case = case_bolt_prefix(&part.name).into_iter().flat_map(|prefix| {
+                rq.registry.sockets_by_name.iter().filter(move |(name, _)| name.contains(prefix)).map(|(_, e)| e)
+            });
+            let bolts: Vec<&Entity> = part.required_bolts.iter().chain(on_case).collect();
+            let tot = bolts.len();
+            let tight = bolts.iter().filter(|be| rq.bolts_q.get(***be).is_ok_and(|b| b.tightness >= 0.05)).count();
             let action_str = if !part.installed {
                 "E: Install".to_owned()
             } else if tot == 0 || tight == 0 {
@@ -2875,5 +2919,114 @@ mod tests {
         let t = r.aim(root, from, spot);
         assert_eq!(t.entity, Some(element), "{t:?}");
         let _ = base;
+    }
+
+    #[test]
+    fn a_cover_with_its_bolts_slack_is_picked_over_a_bolt_beside_the_line_of_sight() {
+        let mut r = Rig::new();
+        let (root, spot) = (r.root, Vec3::new(-8.0, 1.0, 0.0));
+        let cover = r
+            .app
+            .world_mut()
+            .spawn((
+                DetachablePart {
+                    name: "Part_Drive_Gearbox_TopCover".to_owned(),
+                    module: VehicleModule::TransmissionDrivetrain,
+                    installed: true,
+                    required_bolts: Vec::new(),
+                    mass_kg: 1.6,
+                    mount_parent: Some(root),
+                    mount_local_tf: Transform::from_translation(spot),
+                },
+                Transform::from_translation(spot),
+                Visibility::default(),
+                Sensor,
+                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                Collider::cuboid(0.22, 0.04, 0.22),
+                ChildOf(root),
+            ))
+            .id();
+        let bolt = |r: &mut Rig, name: &str, at: Vec3| {
+            let socket = BoltSocket {
+                name: name.to_owned(),
+                wrench_mm: 17,
+                tightness: 1.0,
+                occupied: true,
+                bolt_entity: None,
+                rest_local_pos: at,
+                rest_local_rot: Quat::IDENTITY,
+                parent_part: None,
+                is_wheel_lug: None,
+                is_hose_clamp: false,
+            };
+            let e = r
+                .app
+                .world_mut()
+                .spawn((
+                    socket,
+                    Transform::from_translation(at),
+                    Visibility::default(),
+                    Sensor,
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                    Collider::sphere(0.04),
+                    ChildOf(root),
+                ))
+                .id();
+            r.app.world_mut().resource_mut::<BukhankaRegistry>().sockets_by_name.insert(name.to_owned(), e);
+            e
+        };
+        // Another housing's bolt in front of the cover, near the line of sight but not on it.
+        bolt(&mut r, "Socket_Bolt_M10_Bell_01", spot + Vec3::new(0.0, 0.15, 0.035));
+        r.run(3);
+        let from = spot + Vec3::Y * 0.6 + Vec3::X * 0.001;
+        let t = r.aim(root, from, spot);
+        assert_eq!(t.entity, Some(cover), "{t:?}");
+        // While one of its own bolts is tight, the bolt wins as it did before.
+        bolt(&mut r, "Socket_Bolt_M8_GBTop_01", spot + Vec3::new(0.09, 0.03, 0.09));
+        r.run(3);
+        let t = r.aim(root, from, spot);
+        assert_ne!(t.entity, Some(cover), "{t:?}");
+    }
+
+    #[test]
+    fn a_nearer_part_keeps_the_click_from_a_gearbox_part_unless_it_is_a_housing_around_it() {
+        let mut r = Rig::new();
+        let (root, spot) = (r.root, Vec3::new(-8.0, 1.0, 0.0));
+        let part = |r: &mut Rig, name: &str, at: Vec3, size: Vec3| {
+            let e = r
+                .app
+                .world_mut()
+                .spawn((
+                    DetachablePart {
+                        name: name.to_owned(),
+                        module: VehicleModule::TransmissionDrivetrain,
+                        installed: true,
+                        required_bolts: Vec::new(),
+                        mass_kg: 1.0,
+                        mount_parent: Some(root),
+                        mount_local_tf: Transform::from_translation(at),
+                    },
+                    Transform::from_translation(at),
+                    Visibility::default(),
+                    Sensor,
+                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                    Collider::cuboid(size.x, size.y, size.z),
+                    ChildOf(root),
+                ))
+                .id();
+            r.app.world_mut().resource_mut::<BukhankaRegistry>().parts_by_name.insert(name.to_owned(), e);
+            e
+        };
+        let cover = part(&mut r, "Part_Drive_Gearbox_TopCover", spot, Vec3::new(0.22, 0.04, 0.22));
+        let from = spot + Vec3::Y * 0.9 + Vec3::X * 0.001;
+        // A housing whose pick volume takes the cover in is no obstacle, though the ray meets it first.
+        part(&mut r, "Part_Drive_Bellhousing", spot + Vec3::Y * 0.1, Vec3::new(0.4, 0.5, 0.4));
+        r.run(3);
+        assert_eq!(r.aim(root, from, spot).entity, Some(cover));
+        // A part that merely stands in front of the cover is what the hand meets.
+        let mount = part(&mut r, "Part_Drive_GearboxMount", spot + Vec3::Y * 0.45, Vec3::new(0.2, 0.05, 0.2));
+        r.run(3);
+        let t = r.aim(root, from, spot);
+        assert_ne!(t.entity, Some(cover), "{t:?} {mount:?}");
     }
 }

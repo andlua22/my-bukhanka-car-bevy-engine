@@ -4,10 +4,11 @@ use super::assets::{
     AnimCoolingFan, AnimGaugeNeedle, AnimLever, AnimSteeringWheel,
     BoltSocket, BukhankaRegistry, DetachablePart, GaugeKind, LeverKind,
 };
+use super::drivetrain::{DrivetrainState, gear_ratio};
 use super::environment::{MudPatchZones, is_in_mud};
 use super::fluids::{FuelTankSelect, VehicleFluids};
 use super::flexible_wiring::{GROUND, Harness};
-use super::gearbox_sim::{GearboxState, PartCondition};
+use super::gearbox_sim::{GearboxState, PartCondition, gap_above, gear_parts, grinds};
 use super::surface::Surface;
 use super::wear::{
     BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, oil_pressure_factor, worn,
@@ -60,6 +61,8 @@ pub struct EngineSimState {
     pub oil_knocking: bool,
 
     pub gear: i8, // -1 R, 0 N, 1..=4
+    /// Where the lever rests in neutral: the gears `Q` and `E` reach from there.
+    pub lever_gap: (i8, i8),
     pub drive_mode: DriveMode,
     pub handbrake: bool,
 
@@ -104,6 +107,7 @@ pub struct EngineSimState {
 impl Default for EngineSimState {
     fn default() -> Self {
         Self {
+            lever_gap: (-1, 1),
             driving_mode: false,
             ignition_on: false,
             starter_cranking: false,
@@ -164,7 +168,11 @@ pub struct EngineSimPlugin;
 
 impl Plugin for EngineSimPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<EngineSimState>().init_resource::<Harness>().add_systems(
+        app.init_resource::<EngineSimState>()
+            .init_resource::<Harness>()
+            .init_resource::<GearboxState>()
+            .init_resource::<DrivetrainState>()
+            .add_systems(
             Update,
             (
                 handle_driving_inputs,
@@ -223,6 +231,74 @@ pub fn gauge_value(kind: GaugeKind, sim: &EngineSimState, fuel: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
 
+/// What a gear change costs the synchroniser; without the clutch it is 1.8 times that.
+const SHIFT_WEAR: f32 = 0.002;
+/// What a refused, grinding one costs.
+const GRIND_WEAR: f32 = 0.02;
+
+/// Moves the lever to `want`: into the gear if the box has the parts and the two sides are close
+/// enough in speed, otherwise into neutral.
+fn shift(
+    step: i8,
+    clutch_down: bool,
+    sim: &mut EngineSimState,
+    hands: &mut super::inventory::HandsState,
+    gb: &GearboxState,
+    drive: &DrivetrainState,
+    parts: &mut Query<(&DetachablePart, &mut PartCondition)>,
+) {
+    let from = sim.gear;
+    let want = match from {
+        0 if step > 0 => sim.lever_gap.1,
+        0 => sim.lever_gap.0,
+        _ => (from + step).clamp(-1, 4),
+    };
+    if want == from {
+        return;
+    }
+    // The lever passes through neutral between two gears. With the clutch down it goes straight
+    // on; without it, it stops there for the revs to be matched.
+    if want == 0 || (from != 0 && !clutch_down) {
+        sim.lever_gap = gap_above(if step > 0 { from } else { from - 1 });
+        sim.gear = 0;
+        return;
+    }
+    // The neutral beyond the refused gear, and the one short of it.
+    let beyond = gap_above(if step > 0 { want } else { want - 1 });
+    let short = gap_above(if step > 0 { want - 1 } else { want });
+    let mut refuse = |sim: &mut EngineSimState, gap: (i8, i8), message: String| {
+        hands.notify(message);
+        hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
+        sim.lever_gap = gap;
+        sim.gear = 0;
+    };
+    // A gear that is not there lets the lever go by.
+    if let Err(message) = gb.check_gear_engage(want) {
+        refuse(sim, beyond, message);
+        return;
+    }
+    let (wheel, synchro) = gear_parts(want);
+    let condition = synchro.map_or(0.0, |n| gb.condition(n));
+    let (input, output) = (drive.input_shaft_omega, drive.output_omega(sim.drive_mode));
+    let grinding = grinds(input, output, gear_ratio(want), condition, clutch_down);
+    let wear = if grinding { GRIND_WEAR } else { SHIFT_WEAR * if clutch_down { 1.0 } else { 1.8 } };
+    // Reverse has no synchroniser: its own teeth take it.
+    let worn = synchro.or(if grinding { wheel } else { None });
+    for (part, mut pc) in parts.iter_mut() {
+        if part.installed && Some(part.name.as_str()) == worn {
+            pc.condition = (pc.condition - wear).max(0.0);
+        }
+    }
+    if !grinding {
+        sim.gear = want;
+    } else if clutch_down && step > 0 && input < output * gear_ratio(want) {
+        // The clutch is down and the van is too fast for this gear: the next one up may go in.
+        refuse(sim, beyond, "GRIND! Too fast for that gear.".to_owned());
+    } else {
+        refuse(sim, short, "GRIND! Match the revs or press the clutch.".to_owned());
+    }
+}
+
 fn handle_driving_inputs(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -230,6 +306,8 @@ fn handle_driving_inputs(
     mut fluids: ResMut<VehicleFluids>,
     mut hands: ResMut<super::inventory::HandsState>,
     gb: Res<GearboxState>,
+    drive: Res<DrivetrainState>,
+    mut gearbox_q: Query<(&DetachablePart, &mut PartCondition)>,
 ) {
     if sim.cab_toggle_cooldown > 0.0 {
         sim.cab_toggle_cooldown = (sim.cab_toggle_cooldown - time.delta_secs()).max(0.0);
@@ -262,27 +340,15 @@ fn handle_driving_inputs(
     }
     sim.starter_cranking = sim.ignition_on && keys.pressed(KeyCode::KeyX) && !sim.seized;
 
-    if keys.just_pressed(KeyCode::KeyQ) {
-        let want = (sim.gear - 1).clamp(-1, 4);
-        if want != 0 && !gb.check_gear_engage(want).is_ok() {
-            let msg = gb.check_gear_engage(want).unwrap_err();
-            hands.notify(msg);
-            hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
-            sim.gear = 0;
-        } else {
-            sim.gear = want;
-        }
+    if keys.just_pressed(KeyCode::ShiftLeft) && gb.pedal(1.0) < 0.5 {
+        hands.notify("The clutch pedal does nothing: no throwout bearing.");
     }
-    if keys.just_pressed(KeyCode::KeyE) {
-        let want = (sim.gear + 1).clamp(-1, 4);
-        if want != 0 && !gb.check_gear_engage(want).is_ok() {
-            let msg = gb.check_gear_engage(want).unwrap_err();
-            hands.notify(msg);
-            hands.push_sfx(super::inventory::MechanicSfx::GearGrind);
-            sim.gear = 0;
-        } else {
-            sim.gear = want;
-        }
+    let step = i8::from(keys.just_pressed(KeyCode::KeyE)) - i8::from(keys.just_pressed(KeyCode::KeyQ));
+    if step != 0 {
+        // The key itself: `sim.clutch` follows it only later in the frame.
+        let pedal = if keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+        let clutch_down = gb.pedal(pedal) > 0.5;
+        shift(step, clutch_down, &mut sim, &mut hands, &gb, &drive, &mut gearbox_q);
     }
     if keys.just_pressed(KeyCode::KeyT) {
         sim.drive_mode = sim.drive_mode.next();
@@ -323,7 +389,8 @@ pub const COLD_START_CATCH_CHANCE: f32 = 0.72;
 fn step_umz417_engine(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    drive: Res<super::drivetrain::DrivetrainState>,
+    drive: Res<DrivetrainState>,
+    gb: Res<GearboxState>,
     ground: Res<super::surface::SurfaceState>,
     cab: Res<super::cab_controls::CabControlsState>,
     mut sim: ResMut<EngineSimState>,
@@ -484,7 +551,7 @@ fn step_umz417_engine(
             // tachometer's wave is not part of it.
             let crank = drive.rpm - sim.misfire_count as f32 * 55.0;
             if sim.gear != 0
-                && sim.clutch < 0.5
+                && gb.pedal(sim.clutch) < 0.5
                 && sim.throttle < 0.15
                 && crank < 420.0
                 && !sim.starter_cranking
@@ -706,5 +773,100 @@ mod tests {
         assert!((gauge_value(GaugeKind::Oil, &sim, 0.75) - 0.5).abs() < 1e-6);
         assert!((gauge_value(GaugeKind::Fuel, &sim, 0.75) - 0.75).abs() < 1e-6);
         assert!((gauge_value(GaugeKind::Ammeter, &sim, 0.75) - 25.0 / 60.0).abs() < 1e-6);
+    }
+
+    /// The real input system on a driving van: a missed shift grinds, a matched one goes in.
+    #[test]
+    fn a_missed_shift_grinds_and_a_matched_one_goes_in_without_the_clutch() {
+        use crate::bukhanka::assets::VehicleModule;
+        use crate::bukhanka::gearbox_sim::GEARBOX_PARTS;
+        use crate::bukhanka::inventory::HandsState;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<HandsState>()
+            .init_resource::<VehicleFluids>()
+            .init_resource::<DrivetrainState>()
+            .insert_resource(EngineSimState { driving_mode: true, running: true, gear: 1, ..default() })
+            .add_systems(Update, handle_driving_inputs);
+        let mut gearbox = GearboxState::default();
+        let mut synchro = Entity::PLACEHOLDER;
+        for &name in GEARBOX_PARTS {
+            gearbox.installed_cache.insert(name.to_owned(), (true, 1.0));
+            let part = DetachablePart {
+                name: name.to_owned(),
+                module: VehicleModule::TransmissionDrivetrain,
+                installed: true,
+                required_bolts: Vec::new(),
+                mass_kg: 1.0,
+                mount_parent: None,
+                mount_local_tf: Transform::IDENTITY,
+            };
+            let entity = app.world_mut().spawn((part, PartCondition { label: "Gearbox part", condition: 1.0 })).id();
+            if name == "Part_Drive_Synchro_1_2" {
+                synchro = entity;
+            }
+        }
+        app.insert_resource(gearbox);
+        let shift_up = |app: &mut App, engine_omega: f32| {
+            // 100 rad/s at the gearbox output; the input shaft follows the engine, clutch up.
+            let mut drive = app.world_mut().resource_mut::<DrivetrainState>();
+            for wheel in &mut drive.wheels {
+                wheel.omega = 100.0 / 4.11;
+            }
+            drive.input_shaft_omega = engine_omega;
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::KeyE);
+            keys.clear();
+        };
+        let condition = |app: &App| app.world().get::<PartCondition>(synchro).unwrap().condition;
+        let gear = |app: &App| app.world().resource::<EngineSimState>().gear;
+
+        // With the clutch up the lever first comes to rest between the gears, at no cost.
+        shift_up(&mut app, 378.0);
+        assert_eq!(gear(&app), 0);
+        assert_eq!(condition(&app), 1.0);
+
+        // Still at first gear's revs, second wants 252: grind, neutral, a bitten synchro.
+        shift_up(&mut app, 378.0);
+        assert_eq!(gear(&app), 0);
+        assert!((condition(&app) - 0.98).abs() < 1e-6, "{}", condition(&app));
+
+        // The revs have come down: the same key takes second, at 1.8 shifts' worth of wear.
+        shift_up(&mut app, 260.0);
+        assert_eq!(gear(&app), 2);
+        assert!((condition(&app) - (0.98 - 0.0036)).abs() < 1e-6, "{}", condition(&app));
+
+        // Rolling at this speed with the clutch down and the input shaft run down, first and
+        // second are too low: the lever passes on to third.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        {
+            let mut sim = app.world_mut().resource_mut::<EngineSimState>();
+            (sim.gear, sim.lever_gap) = (0, (-1, 1));
+        }
+        for reached in [0, 0, 3] {
+            shift_up(&mut app, 0.0);
+            assert_eq!(gear(&app), reached);
+        }
+
+        // With first gear out of the box, the lever goes by it to second.
+        app.world_mut().resource_mut::<GearboxState>().installed_cache.insert("Part_Drive_Gear_1st".to_owned(), (false, 1.0));
+        {
+            let mut sim = app.world_mut().resource_mut::<EngineSimState>();
+            (sim.gear, sim.lever_gap) = (0, (-1, 1));
+            let mut drive = app.world_mut().resource_mut::<DrivetrainState>();
+            drive.wheels.iter_mut().for_each(|w| w.omega = 0.0);
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        assert_eq!((gear(&app), app.world().resource::<EngineSimState>().lever_gap), (0, (1, 2)));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        assert_eq!(gear(&app), 2);
     }
 }

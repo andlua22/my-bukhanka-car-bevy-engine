@@ -21,7 +21,9 @@ use super::fluids::{
     FluidAssets, FluidContainer, FluidKind, OilDrainPanMarker, SpillDecal, VehicleFluids,
     spawn_pour_stream,
 };
-use super::gearbox_sim::{PartAssemblySocket, PartCondition, check_removal_interlock, spawn_assembly_socket};
+use super::gearbox_sim::{case_bolt_prefix, 
+    PartAssemblySocket, PartCondition, check_removal_interlock, install_blocker, spawn_assembly_socket,
+};
 use super::orders::OrdersState;
 use super::wear::{interchangeable, kind_of};
 use super::detach::{
@@ -1918,6 +1920,14 @@ fn handle_mechanic_interactions(
             let Ok((_, asm)) = mq.asm_q.get(t_ent) else {
                 return;
             };
+            let state = |n: &str| {
+                registry.parts_by_name.get(n).and_then(|&e| mq.parts_q.get(e).ok()).map(|p| p.installed)
+            };
+            if let Some(reason) = install_blocker(&asm.part_name, state) {
+                hands.notify(reason);
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
+            }
             // Any wheel goes where a wheel is missing. All five are alike, so what moves is the
             // tyre's condition: the wheel of this place goes back on with what was in the hand, and
             // the hand's wheel is left where that one lay, with its tyre.
@@ -2077,8 +2087,14 @@ fn handle_mechanic_interactions(
                 hands.notify("Wheel on. Bolt its nuts; the one you took off lies where it was.");
                 return;
             }
-            let next = if sealed_glass { "Its rubber seal holds it." } else { "Tighten its bolts." };
-            hands.notify(format!("Installed {}! {next}", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
+            let bolted = case_bolt_prefix(&asm.part_name).is_some()
+                || mq.parts_q.get(part_ent).is_ok_and(|p| !p.required_bolts.is_empty());
+            let next = match (sealed_glass, bolted) {
+                (true, _) => " Its rubber seal holds it.",
+                (_, true) => " Tighten its bolts.",
+                _ => "",
+            };
+            hands.notify(format!("Installed {}!{next}", part_label.trim_start_matches("Part ").trim_start_matches("Body ").trim_start_matches("UMZ417 ").trim_start_matches("Drive ")));
         }
         InteractKind::DriverSeat => {
             // Shift+E/Click on an unbolted driver seat pulls it out into hands; normal E/Click sits to drive!

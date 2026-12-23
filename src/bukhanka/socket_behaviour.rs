@@ -10,7 +10,7 @@ use bevy::shader::ShaderRef;
 use super::assets::{
     BoltSocket, BukhankaRegistry, BukhankaRoot, DetachablePart, HingeKind, HingePart, WheelCorner,
 };
-use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, PartAssemblySocket};
+use super::gearbox_sim::{PartAssemblySocket, install_blocker};
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, JackState, PhysicalItem, SimLayer, WorkshopKind,
 };
@@ -977,14 +977,6 @@ fn update_socket_ghost_visuals(
 
     let cam_pos = cam_q.single().map(|g| g.translation()).unwrap_or(Vec3::ZERO);
 
-    let installed = |n: &str| {
-        registry
-            .parts_by_name
-            .get(n)
-            .and_then(|e| parts_q.get(*e).ok())
-            .is_some_and(|p| p.installed)
-    };
-
     // Despawn ghosts whose sockets no longer exist.
     let mut active_ghost_sockets = Vec::new();
     for (ge, gv, _, _) in &ghosts_q {
@@ -1048,15 +1040,9 @@ fn update_socket_ghost_visuals(
                 && held_part_name.as_deref().is_some_and(super::wheels::is_wheel));
 
         // Check prerequisite blocking reinstall!
-        let blocker = if asm.part_name == "Part_UMZ417_AirFilter_Element" && installed("Part_UMZ417_AirFilter_Lid") {
-            Some("Remove Air Filter Lid first!")
-        } else if asm.part_name == "Part_UMZ417_DistributorRotor" && installed("Part_UMZ417_DistributorCap") {
-            Some("Remove Distributor Cap first!")
-        } else if GEARBOX_INTERNAL_PARTS.contains(&asm.part_name.as_str()) && installed("Part_Drive_Gearbox_TopCover") {
-            Some("Remove Gearbox Top Cover first!")
-        } else {
-            None
-        };
+        let blocker = install_blocker(&asm.part_name, |n| {
+            registry.parts_by_name.get(n).and_then(|e| parts_q.get(*e).ok()).map(|p| p.installed)
+        });
 
         let (_, rot, _) = sgtf.to_scale_rotation_translation();
         gtf.translation = sgtf.translation();
@@ -1069,7 +1055,7 @@ fn update_socket_ghost_visuals(
                 *gvis = Visibility::Visible;
                 if is_aimed || dist < snap_r + 0.9 {
                     hint.label = Some(format!("Socket: {cat}"));
-                    hint.sub = Some(msg.to_owned());
+                    hint.sub = Some(msg.clone());
                     hint.color_kind = SocketColorKind::Amber;
                 }
             } else {

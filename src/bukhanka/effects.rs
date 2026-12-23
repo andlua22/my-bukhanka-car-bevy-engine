@@ -473,6 +473,7 @@ fn emit_engine_and_tire_particles(
     fluids: Res<VehicleFluids>,
     registry: Res<BukhankaRegistry>,
     wiring: Res<super::flexible_wiring::FlexibleWiringState>,
+    gearbox: Res<super::gearbox_sim::GearboxState>,
     gtf_q: Query<&GlobalTransform>,
     assets: Res<EffectsAssets>,
     mut acc: Local<f32>,
@@ -528,6 +529,27 @@ fn emit_engine_and_tire_particles(
             MeshMaterial3d(assets.smoke_white.clone()),
             Transform::from_translation(steam_pos).with_scale(Vec3::splat(0.95)),
         ));
+    }
+
+    // With the cover off a turning gearbox flings its oil out.
+    if sim.running
+        && gearbox.open_top()
+        && let Some(case) = registry.parts_by_name.get("Part_Drive_Gearbox_4Spd").and_then(|&e| gtf_q.get(e).ok())
+    {
+        for k in 0..3 {
+            let ang = t * 11.0 + k as f32 * 2.1;
+            commands.spawn((
+                PuffParticle {
+                    vel: Vec3::new(ang.cos() * 0.7, 0.9, ang.sin() * 0.7),
+                    age: 0.0,
+                    max_age: 0.5,
+                    grow: 0.4,
+                },
+                Mesh3d(assets.puff_mesh.clone()),
+                MeshMaterial3d(assets.mud_spray.clone()),
+                Transform::from_translation(case.translation() + Vec3::Y * 0.14).with_scale(Vec3::splat(0.12)),
+            ));
+        }
     }
 
     // A live lead hanging off the engine snaps a spark from its end.

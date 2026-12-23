@@ -10,7 +10,7 @@ use super::atmos_weather::RainReactiveSurface;
 use super::body_layout;
 use super::cargo::spawn_cargo_bay;
 use super::cab_controls::{AnimPedal, AnimWiper, CabControl, CabControlKind, PedalKind};
-use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, PartCondition};
+use super::gearbox_sim::{GEARBOX_INTERNAL_PARTS, meant_by_a_bare_hand, PartCondition};
 use super::part_spec::part_mass_kg;
 
 /// All 7 modular UAZ-452 + Workshop glTF assets exported from Blender (`assets/models/`).
@@ -434,11 +434,17 @@ pub(crate) fn shut_enclosed_proxies(
     let part = |name: &str| registry.parts_by_name.get(name).copied();
     let mounted = |name: &str| part(name).and_then(|e| parts_q.get(e).ok()).is_some_and(|p| p.installed);
     let gearbox = GEARBOX_INTERNAL_PARTS.iter().map(|&n| (n, &["Part_Drive_Gearbox_TopCover"][..]));
-    for (name, covers) in gearbox.chain(ENCLOSED_ENGINE_PARTS.iter().copied()) {
+    let inside = gearbox
+        .chain(ENCLOSED_ENGINE_PARTS.iter().copied())
+        .map(|(name, covers)| (name, mounted(name) && covers.iter().all(|c| mounted(c))));
+    // The gearbox case is a box around all that is in it: it takes the ray once they are out.
+    const CASE: &str = "Part_Drive_Gearbox_4Spd";
+    let state = |n: &str| part(n).and_then(|e| parts_q.get(e).ok()).map(|p| p.installed);
+    let case = (CASE, mounted(CASE) && !meant_by_a_bare_hand(CASE, state, |_| true));
+    for (name, shut) in inside.chain([case]) {
         let Some(children) = part(name).and_then(|e| children_q.get(e).ok()) else {
             continue;
         };
-        let shut = mounted(name) && covers.iter().all(|c| mounted(c));
         // A proxy is a node, and its primitive child may carry a collider of its own.
         let proxies = children.iter().filter(|&c| proxies_q.contains(c));
         let prims = proxies.clone().filter_map(|c| children_q.get(c).ok()).flat_map(|c| c.iter());
@@ -792,10 +798,9 @@ pub(crate) fn on_module_scene_ready(
                     source_name: n.to_owned(),
                 },
             ));
-            // CRITICAL: Hollow exterior shell & main engine/gearbox housings must NEVER become solid convex
+            // CRITICAL: Hollow exterior shell & main engine housing must NEVER become solid convex
             // bricks blocking interior clicks — interior seats/dash/doghouse now have tight rebuilt Col_* boxes!
             let is_hollow_blocker = n == "Col_Body_MainShell"
-                || n == "Col_Drive_Gearbox_4Spd"
                 || n == "Col_UMZ417_Block";
             // The windscreen is picked by its triangles: its bowed glass leaves the space behind it
             // free, a hull would not.
