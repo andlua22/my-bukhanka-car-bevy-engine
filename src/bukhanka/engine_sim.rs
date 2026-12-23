@@ -563,7 +563,9 @@ fn step_umz417_engine(
         heater_on: cab.heater_fan_on,
         engine_running: sim.running,
         coolant_c: sim.coolant_temp_c,
-        wipers_on: cab.wiper_mode != super::cab_controls::WiperMode::Off,
+        wipers_on: cab.wiper_mode != super::cab_controls::WiperMode::Off
+            && cab.ignition_pos != super::cab_controls::IgnitionPos::Off
+            && sim.battery_volts > 9.0,
         dt,
     });
     sim.cabin_temp_c = climate.cabin_c;

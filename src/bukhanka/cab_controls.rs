@@ -27,11 +27,15 @@ impl IgnitionPos {
     }
 }
 
-/// 3-step windshield wiper switch state toggled via `Part_Switch_Wipers`.
+/// Time from the start of one intermittent stroke to the start of the next.
+const WIPER_INTERVAL_S: f32 = 4.0;
+
+/// 4-step windshield wiper switch state toggled via `Part_Switch_Wipers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WiperMode {
     #[default]
     Off,
+    Intermittent,
     Slow,
     Fast,
 }
@@ -40,6 +44,7 @@ impl WiperMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "OFF",
+            Self::Intermittent => "INTERMITTENT",
             Self::Slow => "SLOW",
             Self::Fast => "FAST",
         }
@@ -47,10 +52,46 @@ impl WiperMode {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Off => Self::Slow,
+            Self::Off => Self::Intermittent,
+            Self::Intermittent => Self::Slow,
             Self::Slow => Self::Fast,
             Self::Fast => Self::Off,
         }
+    }
+
+    /// Strokes a minute, there and back, while one is under way.
+    pub fn strokes_per_min(self) -> f32 {
+        match self {
+            Self::Fast => 65.0,
+            _ => 45.0,
+        }
+    }
+}
+
+impl CabControlsState {
+    /// Moves the wiper motor. A stroke once begun is finished, so switching off parks the blades.
+    pub fn run_wipers(&mut self, dt: f32) {
+        self.wiper_wait_s = (self.wiper_wait_s - dt).max(0.0);
+        // A phase of exactly zero is parked.
+        if self.wiper_phase == 0.0 {
+            let start = match self.wiper_mode {
+                WiperMode::Off => false,
+                WiperMode::Intermittent => self.wiper_wait_s <= 0.0,
+                WiperMode::Slow | WiperMode::Fast => true,
+            };
+            if !start {
+                return;
+            }
+            self.wiper_wait_s = WIPER_INTERVAL_S;
+        }
+        self.wiper_phase += dt * self.wiper_mode.strokes_per_min() * std::f32::consts::TAU / 60.0;
+        if self.wiper_phase >= std::f32::consts::TAU {
+            self.wiper_phase = match self.wiper_mode {
+                WiperMode::Slow | WiperMode::Fast => self.wiper_phase - std::f32::consts::TAU,
+                WiperMode::Off | WiperMode::Intermittent => 0.0,
+            };
+        }
+        self.wiper_angle = super::body_layout::WIPER_SWEEP * 0.5 * (1.0 - self.wiper_phase.cos());
     }
 }
 
@@ -141,6 +182,8 @@ pub struct CabControlsState {
     pub wiper_mode: WiperMode,
     pub wiper_phase: f32,
     pub wiper_angle: f32,
+    /// Until the next intermittent stroke.
+    pub wiper_wait_s: f32,
     pub heater_fan_on: bool,
     pub cabin_light_on: bool,
     pub doghouse_latched: [bool; 4],
@@ -157,6 +200,7 @@ impl Default for CabControlsState {
             wiper_mode: WiperMode::Off,
             wiper_phase: 0.0,
             wiper_angle: 0.0,
+            wiper_wait_s: 0.0,
             heater_fan_on: false,
             cabin_light_on: false,
             doghouse_latched: [true; 4],
@@ -511,22 +555,9 @@ pub(crate) fn animate_cab_controls_and_wipers(
         }
     }
 
-    // Animate wipers smoothly across the windscreen plane!
-    let sweep_speed = match cab.wiper_mode {
-        WiperMode::Off => 0.0,
-        WiperMode::Slow => 2.1,
-        WiperMode::Fast => 4.2,
-    };
-    if powered && sweep_speed > 0.0 {
-        cab.wiper_phase += dt * sweep_speed;
-        // Smooth sine arc from parked down-left to sweeping across the windscreen.
-        cab.wiper_angle = (0.5 - 0.5 * cab.wiper_phase.cos()) * 0.95;
-    } else {
-        // Park smoothly back to rest position when switched off or power cut.
-        cab.wiper_angle = cab.wiper_angle.lerp(0.0, (dt * 4.5).min(1.0));
-        if cab.wiper_angle < 0.01 {
-            cab.wiper_phase = 0.0;
-        }
+    // Without power the motor stops where it is.
+    if powered {
+        cab.run_wipers(dt);
     }
 
     // The spindle axes are in vehicle space, so they go on the left of the rest rotation.
@@ -553,7 +584,8 @@ pub(crate) fn animate_cab_controls_and_wipers(
             CabControlKind::WipersSwitch => {
                 let ang = match cab.wiper_mode {
                     WiperMode::Off => 0.32,
-                    WiperMode::Slow => 0.0,
+                    WiperMode::Intermittent => 0.11,
+                    WiperMode::Slow => -0.11,
                     WiperMode::Fast => -0.34,
                 };
                 (ctrl.rest_pos, ctrl.rest_rot * Quat::from_rotation_x(ang))
@@ -731,5 +763,67 @@ mod tests {
         app.world_mut().resource_mut::<CabControlsState>().window_crank_l_turns = 0.0;
         app.update();
         assert!((y(&app, driver) - 0.14).abs() < 1e-4, "a loose pane followed the crank");
+    }
+}
+
+#[cfg(test)]
+mod wiper_tests {
+    use super::*;
+    use super::super::body_layout::WIPER_SWEEP;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    /// Runs `seconds` and returns when each stroke left the park, and the widest angle.
+    fn run(cab: &mut CabControlsState, seconds: f32) -> (Vec<f32>, f32) {
+        let (mut starts, mut widest) = (Vec::new(), 0.0_f32);
+        for tick in 0..(seconds / DT) as u32 {
+            let was = cab.wiper_angle;
+            cab.run_wipers(DT);
+            // Nothing jumps: the fastest the blade goes is about 0.1 rad a tick.
+            assert!((cab.wiper_angle - was).abs() < 0.11, "{was} to {}", cab.wiper_angle);
+            if was < 0.01 && cab.wiper_angle >= 0.01 {
+                starts.push(tick as f32 * DT);
+            }
+            widest = widest.max(cab.wiper_angle);
+        }
+        (starts, widest)
+    }
+
+    #[test]
+    fn slow_and_fast_wipe_forty_five_and_sixty_five_times_a_minute() {
+        for (mode, want) in [(WiperMode::Slow, 45), (WiperMode::Fast, 65)] {
+            let mut cab = CabControlsState { wiper_mode: mode, ..default() };
+            let (mut peaks, mut was, mut rising) = (0, 0.0, true);
+            for _ in 0..3600 {
+                cab.run_wipers(DT);
+                if rising && cab.wiper_angle < was {
+                    peaks += 1;
+                }
+                (rising, was) = (cab.wiper_angle >= was, cab.wiper_angle);
+                assert!(was <= WIPER_SWEEP + 1e-5, "{was}");
+            }
+            assert!((peaks - want as i32).abs() <= 1, "{mode:?}: {peaks}");
+        }
+    }
+
+    #[test]
+    fn intermittent_wipes_once_every_four_seconds_and_rests_parked() {
+        let mut cab = CabControlsState { wiper_mode: WiperMode::Intermittent, ..default() };
+        let (starts, widest) = run(&mut cab, 13.0);
+        assert_eq!(starts.len(), 4, "{starts:?}");
+        assert!(starts.windows(2).all(|w| (w[1] - w[0] - 4.0).abs() < 0.05), "{starts:?}");
+        assert!(widest > WIPER_SWEEP - 0.01, "{widest}");
+        run(&mut cab, 2.0);
+        assert!(cab.wiper_angle < 0.01 && cab.wiper_phase == 0.0, "{}", cab.wiper_angle);
+    }
+
+    #[test]
+    fn switching_off_mid_stroke_finishes_it_and_parks() {
+        let mut cab = CabControlsState { wiper_mode: WiperMode::Slow, ..default() };
+        run(&mut cab, 0.5);
+        assert!(cab.wiper_angle > 0.3, "{}", cab.wiper_angle);
+        cab.wiper_mode = WiperMode::Off;
+        let (starts, _) = run(&mut cab, 3.0);
+        assert!(starts.is_empty() && cab.wiper_phase == 0.0 && cab.wiper_angle < 0.01);
     }
 }

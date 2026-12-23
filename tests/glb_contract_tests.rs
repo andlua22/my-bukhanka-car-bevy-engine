@@ -5,6 +5,7 @@
 //! Positions are in Bevy axes: Bevy (x, y, z) = Blender (x, z, -y).
 
 use bevy::math::{Mat4, Quat, Vec3};
+use my_golf_4_car::bukhanka::body_layout::{WIPER_SWEEP, wiper_axis, wiper_sign};
 use my_golf_4_car::bukhanka::shelf_items::{CODE_BUILT, SHELF_ITEMS, rest_pose};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1000,4 +1001,132 @@ fn glb_names_are_frozen() {
          Renaming or removing breaks saves. If the change is meant: {update}",
         diff.join("\n  ")
     );
+}
+
+/// World-space triangles of the primitives of `node` whose material is `material`.
+fn skin(glb: &Glb, bytes: &[u8], node: &str, material: &str) -> Vec<[Vec3; 3]> {
+    let node = glb.nodes.iter().find(|n| n.name == node).unwrap_or_else(|| panic!("no node {node}"));
+    let mesh = &list(&glb.json, "meshes")[node.mesh.expect("the node has no mesh")];
+    // The binary chunk follows the JSON one.
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let bin = &bytes[20 + json_len + 8..];
+    let accessor = |index: u64, width: usize| -> (usize, usize, usize, u64) {
+        let a = &list(&glb.json, "accessors")[index as usize];
+        let view = &list(&glb.json, "bufferViews")[a["bufferView"].as_u64().unwrap() as usize];
+        let kind = a["componentType"].as_u64().unwrap();
+        let size = match kind {
+            5121 => 1,
+            5123 => 2,
+            _ => 4,
+        };
+        let start = view["byteOffset"].as_u64().unwrap_or(0) + a["byteOffset"].as_u64().unwrap_or(0);
+        let stride = view["byteStride"].as_u64().map_or(size * width, |s| s as usize);
+        (start as usize, stride, a["count"].as_u64().unwrap() as usize, kind)
+    };
+    let mut triangles = Vec::new();
+    for primitive in list(mesh, "primitives") {
+        let index = primitive["material"].as_u64().unwrap() as usize;
+        if list(&glb.json, "materials")[index]["name"].as_str() != Some(material) {
+            continue;
+        }
+        let (at, stride, count, _) = accessor(primitive["attributes"]["POSITION"].as_u64().unwrap(), 3);
+        let points: Vec<Vec3> = (0..count)
+            .map(|i| {
+                let float = |c: usize| {
+                    f32::from_le_bytes(bin[at + i * stride + c * 4..][..4].try_into().unwrap())
+                };
+                node.world.transform_point3(Vec3::new(float(0), float(1), float(2)))
+            })
+            .collect();
+        let (at, stride, count, kind) = accessor(primitive["indices"].as_u64().unwrap(), 1);
+        let corner = |i: usize| -> Vec3 {
+            let here = &bin[at + i * stride..];
+            points[match kind {
+                5121 => here[0] as usize,
+                5123 => u16::from_le_bytes(here[..2].try_into().unwrap()) as usize,
+                _ => u32::from_le_bytes(here[..4].try_into().unwrap()) as usize,
+            }]
+        };
+        triangles.extend((0..count / 3).map(|t| [corner(t * 3), corner(t * 3 + 1), corner(t * 3 + 2)]));
+    }
+    assert!(!triangles.is_empty(), "{} has no {material}", node.name);
+    triangles
+}
+
+/// The closest point of a triangle to `p` (Ericson, Real-Time Collision Detection 5.1.5).
+fn closest_on(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    a + ab * (vb * denom) + ac * (vc * denom)
+}
+
+#[test]
+fn the_wipers_stay_on_the_glass() {
+    let bytes = std::fs::read(repo().join("assets/models").join(BODY)).unwrap();
+    let glb = glbs().iter().find(|g| g.file == BODY).unwrap();
+    let glass = skin(glb, &bytes, "Part_Body_Windshield", "MAT_Body_Glass");
+    // Which side of the glass is out: forward and a little up.
+    let out = Vec3::new(0.0, 0.55, 0.83);
+    for (node, plus_x) in [("Part_Body_Wiper_L", true), ("Part_Body_Wiper_R", false)] {
+        let pivot = glb.nodes.iter().find(|n| n.name == node).unwrap().world.w_axis.truncate();
+        let blade: Vec<Vec3> = skin(glb, &bytes, node, "MAT_Body_BlackTrim")
+            .into_iter()
+            .flatten()
+            .filter(|v| (v.x - pivot.x).abs() > 0.075)
+            .collect();
+        for step in 0..=14 {
+            let angle = WIPER_SWEEP * step as f32 / 14.0;
+            let turn = Quat::from_axis_angle(wiper_axis(plus_x), wiper_sign(plus_x) * angle);
+            let off: Vec<(f32, f32)> = blade
+                .iter()
+                .map(|&v| {
+                    let p = pivot + turn * (v - pivot);
+                    let near = glass
+                        .iter()
+                        .map(|&t| closest_on(p, t))
+                        .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
+                        .unwrap();
+                    ((v.x - pivot.x).abs(), (p - near).length().copysign((p - near).dot(out)))
+                })
+                .collect();
+            for &(_, gap) in &off {
+                assert!(gap > 0.001, "{node} at {angle}: {gap} from the glass");
+            }
+            // Along the blade, something at every station touches near enough to wipe.
+            for station in [0.08, 0.17, 0.257, 0.345, 0.434] {
+                let nearest = off
+                    .iter()
+                    .filter(|(along, _)| (along - station).abs() < 0.012)
+                    .map(|&(_, gap)| gap)
+                    .fold(f32::MAX, f32::min);
+                assert!(nearest < 0.013, "{node} at {angle}, {station} m out: {nearest} off the glass");
+            }
+        }
+    }
 }

@@ -79,10 +79,14 @@ pub fn partition_in_view(eye: Vec3, dir: Vec3) -> Option<f32> {
 }
 
 /// Vehicle-space spindle axis of a wiper. The glass is bowed, so each side has its own axis:
-/// measured on the model, the blade then stays 1.6 to 4.3 mm off the glass over the whole stroke.
+/// measured on the model, the blade then stays 1 to 12 mm off the glass over the whole stroke
+/// (`glb_contract_tests::the_wipers_stay_on_the_glass`).
 pub fn wiper_axis(plus_x: bool) -> Vec3 {
-    Vec3::new(if plus_x { 0.119 } else { -0.119 }, 0.385, 0.915).normalize()
+    Vec3::new(if plus_x { 0.22 } else { -0.22 }, 0.31, 0.925).normalize()
 }
+
+/// How far a wiper swings from parked, radians.
+pub const WIPER_SWEEP: f32 = 1.40;
 
 /// Sign of the angle that lifts the parked, inward-pointing blade up the glass.
 pub fn wiper_sign(plus_x: bool) -> f32 {
@@ -545,7 +549,7 @@ mod tests {
         // Parked blade tips and pivots of the exported model, in vehicle space.
         for (left, s) in [(true, 1.0), (false, -1.0)] {
             let arm = Vec3::new(s * 0.05, 1.43, 1.85) - Vec3::new(s * 0.48, 1.364, 1.837);
-            let up = Quat::from_axis_angle(wiper_axis(left), wiper_sign(left) * 0.95) * arm;
+            let up = Quat::from_axis_angle(wiper_axis(left), wiper_sign(left) * WIPER_SWEEP) * arm;
             assert!(up.y > arm.y + 0.2, "left {left}: {arm} -> {up}");
         }
     }
