@@ -19,6 +19,7 @@ use super::assets::{
     BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, WiringConnector,
 };
 use super::body_layout as layout;
+use super::body_layout::DoorwayCollider;
 use super::cab_controls::CabControl;
 use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
@@ -97,6 +98,7 @@ impl Plugin for FirstPersonPlayerPlugin {
             PostUpdate,
             update_mouse_look_and_cab_cam
                 .after(PhysicsSystems::Writeback)
+                .after(super::suspension_physics::sync_sim_state_from_dynamic_body)
                 .before(bevy::transform::TransformSystems::Propagate),
         );
     }
@@ -105,11 +107,23 @@ impl Plugin for FirstPersonPlayerPlugin {
 /// How fast a walker can change speed with oil under foot, m/s²: 0.6 of a g.
 const OIL_WALK_ACCELERATION: f32 = super::fluids::OIL_GRIP * 9.81;
 
+/// How high the middle of the body floats over the floor, standing and crouched, and the length
+/// between the caps of its capsule. Both leave the same 0.235 m under it, so a sill is stepped over
+/// either way.
+pub const STAND_FLOAT_M: f32 = 0.96;
+pub const CROUCH_FLOAT_M: f32 = 0.715;
+const STAND_LENGTH_M: f32 = 0.85;
+const CROUCH_LENGTH_M: f32 = 0.36;
+const BODY_RADIUS_M: f32 = 0.30;
+/// How far over the floor the eye is when crouched, and over the middle of the body when standing.
+const CROUCH_EYE_M: f32 = 1.04;
+const STAND_EYE_M: f32 = 0.68;
+
 pub fn player_walk_config() -> PlayerControlSchemeConfig {
     PlayerControlSchemeConfig {
         basis: TnuaBuiltinWalkConfig {
             speed: 4.3,
-            float_height: 0.96,
+            float_height: STAND_FLOAT_M,
             ..default()
         },
         jump: TnuaBuiltinJumpConfig {
@@ -128,7 +142,7 @@ pub fn player_body(config: Handle<PlayerControlSchemeConfig>, spawn_pos: Vec3) -
         RigidBody::Dynamic,
         GravityScale(1.0),
         LockedAxes::ROTATION_LOCKED,
-        Collider::capsule(0.30, 0.85),
+        Collider::capsule(BODY_RADIUS_M, STAND_LENGTH_M),
         // Collide ONLY with World & Vehicle so items/tools/wrenches can NEVER launch or trip the player!
         CollisionLayers::new(
             SimLayer::Player,
@@ -238,7 +252,7 @@ fn manage_cursor_capture(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn update_mouse_look_and_cab_cam(
+pub(crate) fn update_mouse_look_and_cab_cam(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -384,7 +398,8 @@ fn update_mouse_look_and_cab_cam(
         body_tf.translation = seat_world;
         phys_pos.0 = seat_world;
         cam_tf.rotation = cam_rot;
-        cam_tf.translation = Vec3::new(0.0, 0.68, 0.0);
+        // Over the seat as the van leans, not over the world.
+        cam_tf.translation = veh_rot * Vec3::new(0.0, STAND_EYE_M, 0.0);
         return;
     }
 
@@ -410,21 +425,30 @@ fn update_mouse_look_and_cab_cam(
     let p_local = veh_rot_inv * (phys_pos.0 - sim.veh_pos);
     let inside_van = p_local.x.abs() < 0.92 && p_local.z.abs() < 2.06 && p_local.y > 0.95 && p_local.y < 2.25;
     let max_eye = if inside_van {
-        (sim.veh_pos.y + 1.92 - phys_pos.0.y).clamp(0.02, 0.68)
+        (sim.veh_pos.y + 1.92 - phys_pos.0.y).clamp(0.02, STAND_EYE_M)
     } else {
-        0.68
+        STAND_EYE_M
     };
-    let target_eye = (if player.crouching { 0.08_f32 } else { 0.68_f32 }).min(max_eye) + bob_y;
+    let eye = if player.crouching { CROUCH_EYE_M - CROUCH_FLOAT_M } else { STAND_EYE_M };
+    let target_eye = eye.min(max_eye) + bob_y;
     cam_tf.translation.y = cam_tf.translation.y.lerp(target_eye, (dt * 11.0).min(1.0));
     cam_tf.translation.x = cam_tf.translation.x.lerp(bob_x, (dt * 10.0).min(1.0));
 }
 
-fn update_player_controls(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_player_controls(
+    mut commands: Commands,
+    spatial: SpatialQuery,
+    sensors: Query<(), With<Sensor>>,
+    doorways: Query<&DoorwayCollider>,
+    // Whether the body has its crouching capsule.
+    mut short: Local<bool>,
     keys: Res<ButtonInput<KeyCode>>,
     capture: Res<LookCaptureState>,
     hands: Res<HandsState>,
     sim: Res<EngineSimState>,
     mut query: Query<(
+        Entity,
         &mut FirstPersonPlayer,
         &mut TnuaController<PlayerControlScheme>,
         &Transform,
@@ -433,30 +457,66 @@ fn update_player_controls(
     slicks_q: Query<(&SpillDecal, &Transform)>,
     configs: Option<ResMut<Assets<PlayerControlSchemeConfig>>>,
 ) {
-    let Ok((mut player, mut controller, body, config)) = query.single_mut() else {
+    let Ok((me, mut player, mut controller, body, config)) = query.single_mut() else {
         return;
     };
+    let walking = !(sim.driving_mode || capture.menu_open || bevy_atmos::editor::open());
+    if walking {
+        let key = keys.pressed(KeyCode::KeyC) || keys.pressed(KeyCode::ControlLeft);
+        // How far below the middle of the body the floor is.
+        let filter = SpatialQueryFilter::from_mask(super::detach::SOLID_LAYERS).with_excluded_entities([me]);
+        let solid = |e: Entity| super::detach::stops_items(e, &sensors, &doorways);
+        let floor = spatial
+            .cast_ray_predicate(body.translation, Dir3::NEG_Y, 1.2, true, &filter, &solid)
+            .map(|hit| hit.distance);
+        // Getting up needs the room to stand in.
+        let mut blocked = false;
+        if *short && !key {
+            let up = STAND_FLOAT_M - floor.unwrap_or(CROUCH_FLOAT_M);
+            let standing = Collider::capsule(BODY_RADIUS_M - 0.01, STAND_LENGTH_M);
+            spatial.shape_intersections_callback(
+                &standing,
+                body.translation + Vec3::Y * up,
+                Quat::IDENTITY,
+                &filter,
+                |e| {
+                    blocked |= solid(e);
+                    !blocked
+                },
+            );
+        }
+        player.crouching = key || blocked;
+        if player.crouching != *short {
+            // The long capsule goes back once the legs have lifted the body clear of the floor.
+            let clear = floor.is_none_or(|d| d >= BODY_RADIUS_M + STAND_LENGTH_M * 0.5 + 0.01);
+            if player.crouching || clear {
+                let length = if player.crouching { CROUCH_LENGTH_M } else { STAND_LENGTH_M };
+                commands.entity(me).insert(Collider::capsule(BODY_RADIUS_M, length));
+                *short = player.crouching;
+            }
+        }
+    }
     if let Some(mut configs) = configs {
+        let float = if player.crouching { CROUCH_FLOAT_M } else { STAND_FLOAT_M };
         // On oil boots get away and stop no harder than the grip allows.
-        let feet = body.translation - Vec3::Y * player_walk_config().basis.float_height;
+        let feet = body.translation - Vec3::Y * float;
         let slippery = super::fluids::oil_at(feet, &slicks_q);
         let want = if slippery { OIL_WALK_ACCELERATION } else { player_walk_config().basis.acceleration };
-        if configs.get(&config.0).is_some_and(|c| c.basis.acceleration != want)
+        if configs.get(&config.0).is_some_and(|c| c.basis.acceleration != want || c.basis.float_height != float)
             && let Some(mut c) = configs.get_mut(&config.0)
         {
             c.basis.acceleration = want;
+            c.basis.float_height = float;
         }
     }
     controller.initiate_action_feeding();
-    if sim.driving_mode || capture.menu_open || bevy_atmos::editor::open() {
+    if !walking {
         controller.basis = TnuaBuiltinWalk {
             desired_motion: Vec3::ZERO,
             desired_forward: None,
         };
         return;
     }
-
-    player.crouching = keys.pressed(KeyCode::KeyC) || keys.pressed(KeyCode::ControlLeft);
 
     let mut local_move = Vec3::ZERO;
     if keys.pressed(KeyCode::KeyW) {

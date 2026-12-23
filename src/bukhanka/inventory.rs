@@ -360,6 +360,8 @@ pub struct HandsState {
     /// The stroke the held tool is making on a bolt.
     pub stroke: Option<ToolStroke>,
     pub pour_tilt: f32,
+    /// The switch just clicked, and how long the hand stays out to it.
+    pub touch: Option<(Entity, f32)>,
     pub toast_msg: String,
     pub toast_timer: f32,
     /// Brief one-shot SFX requests consumed by `EffectsPlugin`.
@@ -1112,6 +1114,9 @@ fn sync_held_item_transform(
     if hands.use_anim_timer > 0.0 {
         hands.use_anim_timer = (hands.use_anim_timer - dt).max(0.0);
     }
+    if let Some((control, left_s)) = hands.touch {
+        hands.touch = (left_s > dt).then_some((control, left_s - dt));
+    }
 
     let Some(held_ent) = hands.main_hand else {
         return;
@@ -1685,6 +1690,7 @@ fn handle_mechanic_interactions(
             match target.kind {
                 InteractKind::CabControl => {
                     if let Ok(ctrl) = mq.ctrls_q.get(t_ent) {
+                        hands.touch = Some((t_ent, super::player_character::TOUCH_S));
                         trigger_cab_control(
                             ctrl.kind,
                             &mut cab,
@@ -2304,6 +2310,7 @@ fn handle_mechanic_interactions(
         }
         InteractKind::CabControl => {
             if let Ok(ctrl) = mq.ctrls_q.get(t_ent) {
+                hands.touch = Some((t_ent, super::player_character::TOUCH_S));
                 trigger_cab_control(
                     ctrl.kind,
                     &mut cab,

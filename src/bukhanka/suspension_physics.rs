@@ -479,7 +479,7 @@ fn step_dynamic_suspension_and_tires(
     forces.apply_torque(Vec3::Y * (-ang_vel.y * 1_900.0));
 }
 
-fn sync_sim_state_from_dynamic_body(
+pub(crate) fn sync_sim_state_from_dynamic_body(
     time: Res<Time>,
     registry: Res<BukhankaRegistry>,
     mass: Res<super::vehicle_mass::VehicleMassReadout>,

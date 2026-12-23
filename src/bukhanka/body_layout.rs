@@ -371,6 +371,54 @@ mod tests {
         steps(&mut app, player, dir * speed, 119).0
     }
 
+    #[test]
+    fn crouching_shrinks_the_body_and_a_low_roof_keeps_it_down() {
+        use crate::bukhanka::engine_sim::EngineSimState;
+        use crate::bukhanka::inventory::HandsState;
+        use crate::bukhanka::player::{LookCaptureState, update_player_controls};
+        let (mut app, player) = van_and_player(None, Vec3::new(10.0, 1.0, 0.0));
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<LookCaptureState>()
+            .init_resource::<HandsState>()
+            .init_resource::<EngineSimState>()
+            .add_systems(Update, update_player_controls.in_set(TnuaUserControlsSystems));
+        // Runs a second and returns the height of the capsule, its middle and the lowest it went.
+        let second = |app: &mut App, crouch: bool| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            if crouch { keys.press(KeyCode::KeyC) } else { keys.release(KeyCode::KeyC) }
+            let mut lowest = f32::MAX;
+            for _ in 0..90 {
+                app.update();
+                lowest = lowest.min(app.world().get::<Transform>(player).unwrap().translation.y);
+            }
+            let collider = app.world().get::<Collider>(player).unwrap();
+            let size = collider.aabb(Vec3::ZERO, Quat::IDENTITY, 0.0).size().y;
+            (size, app.world().get::<Transform>(player).unwrap().translation.y, lowest)
+        };
+        let near = |(size, y, lowest): (f32, f32, f32), height: f32, middle: f32| {
+            assert!((size - height).abs() < 0.01 && (y - middle).abs() < 0.04, "{size} {y}");
+            assert!(lowest > CROUCH_LOWEST, "dipped to {lowest}");
+        };
+        const CROUCH_LOWEST: f32 = 0.66;
+        near(second(&mut app, false), 1.45, 0.96);
+        near(second(&mut app, true), 0.96, 0.715);
+        near(second(&mut app, false), 1.45, 0.96);
+        second(&mut app, true);
+        // A roof 1.35 m over the floor: room to crouch, none to stand.
+        let roof = app
+            .world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::cuboid(4.0, 0.2, 4.0),
+                CollisionLayers::new(SimLayer::World, [SimLayer::Player]),
+                Transform::from_xyz(10.0, 1.45, 0.0),
+            ))
+            .id();
+        near(second(&mut app, false), 0.96, 0.715);
+        app.world_mut().despawn(roof);
+        near(second(&mut app, false), 1.45, 0.96);
+    }
+
     /// A door that closes on a player in the doorway must not throw them up. The leaf becomes solid
     /// once they have stepped clear of it.
     #[test]
