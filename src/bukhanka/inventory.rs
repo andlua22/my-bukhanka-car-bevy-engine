@@ -25,7 +25,7 @@ use super::detach::{
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
 use super::tire_physics::FootPumpProp;
-use super::wheels::{is_tyre, is_wheel, tyre_of};
+use super::wheels::{index_of, is_tyre, is_wheel, tyre_of};
 
 /// Explicit Avian3D collision layers so dropped/held tools NEVER push or launch the player into the sky!
 #[derive(PhysicsLayer, Default, Clone, Copy, Debug)]
@@ -1013,6 +1013,7 @@ fn animate_hinge_followers(
 struct MechQueries<'w, 's> {
     jack_preview: Res<'w, super::socket_behaviour::JackPreviewState>,
     jack_pad_hint: ResMut<'w, super::socket_behaviour::JackPadHintState>,
+    susp: Option<Res<'w, super::suspension_physics::SuspensionState>>,
     bolt_warn: ResMut<'w, super::socket_behaviour::RemainingBoltsHighlight>,
     items_q: Query<'w, 's, (&'static mut PhysicalItem, Option<&'static mut FluidContainer>, Option<&'static mut Visibility>, Option<&'static mut Transform>)>,
     bolts_q: Query<'w, 's, (&'static mut BoltSocket, Option<&'static Children>)>,
@@ -1106,7 +1107,6 @@ fn apply_bolt_turn(
     held_kind: Option<WorkshopKind>,
     loosening: bool,
     from_hold: bool,
-    jack: &JackState,
     hands: &mut HandsState,
     mq: &mut MechQueries,
 ) -> BoltTurn {
@@ -1120,15 +1120,7 @@ fn apply_bolt_turn(
         }
         return BoltTurn::Refused;
     }
-    if let Some(corner) = bolt.is_wheel_lug {
-        if !jack.is_corner_lifted(corner, 0.14) {
-            if !from_hold {
-                mq.jack_pad_hint.trigger(corner, 5.0);
-                hands.notify("Axle on ground! Place a Bottle Jack (2T/5T) or Trolley Jack on the glowing GREEN pad & pump (G)!");
-                hands.push_sfx(MechanicSfx::ErrorBuzz);
-            }
-            return BoltTurn::Refused;
-        }
+    if bolt.is_wheel_lug.is_some() {
         if held_kind != Some(WorkshopKind::LugWrench) {
             if !from_hold {
                 hands.notify("Requires Cross Lug Wrench (Tool_LugWrench_Cross)!");
@@ -1185,12 +1177,22 @@ fn apply_bolt_turn(
     sync_bolt_mesh_transform(&bolt, &mut mq.bolt_tf_q);
     hands.use_anim_timer = 0.26;
     hands.push_sfx(MechanicSfx::RatchetClick);
-    hands.notify(format!(
+    let done = format!(
         "{} {}mm  |  Tightness {:.0}%",
         if loosening { "Loosened" } else { "Tightened" },
         bolt.wrench_mm,
         bolt.tightness * 100.0
-    ));
+    );
+    // Lugs always turn. A wheel that still carries the van is only warned about.
+    let carrying = bolt.is_wheel_lug.filter(|&corner| {
+        loosening && mq.susp.as_ref().is_none_or(|s| s.wheels[index_of(corner)].grounded)
+    });
+    if let Some(corner) = carrying {
+        mq.jack_pad_hint.trigger(corner, 5.0);
+        hands.notify(format!("{done}  |  The wheel is on the ground: jack it up (G) before the last nut!"));
+    } else {
+        hands.notify(done);
+    }
     BoltTurn::Turned
 }
 
@@ -1421,7 +1423,7 @@ fn handle_mechanic_interactions(
                 fit_bolt(&mut commands, b_ent, &mut hands, &mut mq);
                 return;
             }
-            let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, false, &jack, &mut hands, &mut mq);
+            let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, false, &mut hands, &mut mq);
             if matches!(turn, BoltTurn::Pull) {
                 pull_bolt(&mut commands, b_ent, &mut hands, &mut mq);
             }
@@ -1430,7 +1432,7 @@ fn handle_mechanic_interactions(
         } else if bolt_hold {
             hands.bolt_repeat_timer -= dt;
             if hands.bolt_repeat_timer <= 0.0 {
-                let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &jack, &mut hands, &mut mq);
+                let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &mut hands, &mut mq);
                 hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Turned) { 0.17 } else { 0.35 };
             }
             return;

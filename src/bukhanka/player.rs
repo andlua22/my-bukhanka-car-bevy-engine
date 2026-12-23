@@ -2449,6 +2449,22 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_nut_turns_with_the_wheel_on_the_ground_and_says_so() {
+        let mut r = Rig::with_mechanicals();
+        let (hub, root) = (r.part("Part_Wheel_Rim_FL"), r.root);
+        let nut = r.app.world().get::<DetachablePart>(hub).unwrap().required_bolts[0];
+        hold(&mut r, Some(WorkshopKind::LugWrench));
+        let at = HUB + Vec3::new(-0.12, 0.0, 0.0);
+        let t = r.aim(root, at + SIDE, at);
+        assert_eq!(t.entity, Some(nut), "{t:?}");
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        assert_eq!(r.app.world().get::<BoltSocket>(nut).unwrap().tightness, 0.75);
+        let said = r.app.world().resource::<HandsState>().toast_msg.clone();
+        assert!(said.contains("on the ground"), "{said}");
+    }
+
+    #[test]
     fn a_jack_sleeve_rises_half_as_far_as_its_piston() {
         let mut r = Rig::new();
         add_workshop(&mut r);

@@ -1100,7 +1100,6 @@ fn update_bolt_halo_visual(
     time: Res<Time>,
     target: Res<InteractionTarget>,
     hands: Res<HandsState>,
-    jack: Res<JackState>,
     items_q: Query<&PhysicalItem>,
     bolts_q: Query<(&BoltSocket, &GlobalTransform)>,
     parts_q: Query<&DetachablePart>,
@@ -1153,8 +1152,8 @@ fn update_bolt_halo_visual(
     let mat = if !holding_fastener_tool {
         // Preview the exact bolt mesh in soft cyan even empty-handed so you know which fastener you're aiming at!
         &assets.mat_cyan_xray
-    } else if let Some(corner) = bolt.is_wheel_lug {
-        if jack.is_corner_lifted(corner, 0.14) && held_kind == Some(WorkshopKind::LugWrench) {
+    } else if bolt.is_wheel_lug.is_some() {
+        if held_kind == Some(WorkshopKind::LugWrench) {
             &assets.mat_green_xray
         } else {
             &assets.mat_red_xray
