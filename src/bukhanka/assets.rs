@@ -407,7 +407,7 @@ fn report_failed_modules(
 
 /// Parts shut inside an engine cover, and the covers that must all be on to hide them. The ray
 /// looks past the block, so nothing else would keep them from the crosshair.
-const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
+pub(crate) const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
     ("Part_UMZ417_Flywheel", &["Part_Drive_Bellhousing"]),
     ("Part_UMZ417_Crankshaft", &["Part_UMZ417_OilPan"]),
     ("Part_UMZ417_ConRod_1", &["Part_UMZ417_OilPan"]),
@@ -423,6 +423,9 @@ const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
     ("Part_UMZ417_DistributorRotor", &["Part_UMZ417_DistributorCap"]),
 ];
 
+/// The nut at the front end of the crankshaft, ahead of the oil pan.
+const CRANK_PULLEY_NUT: &str = "Socket_Bolt_M12_CrankPulley_01";
+
 /// Switches off the proxy and bolt sockets of a mounted part while what encloses it is mounted too,
 /// so that gearbox and engine internals are not picked through their housing. A part off the van
 /// keeps its proxy, and its sockets stay as `detach` left them.
@@ -432,7 +435,7 @@ pub(crate) fn shut_enclosed_proxies(
     parts_q: Query<&DetachablePart>,
     children_q: Query<&Children>,
     proxies_q: Query<Has<ColliderDisabled>, With<ParsedColliderProxy>>,
-    sockets_q: Query<Has<ColliderDisabled>, With<BoltSocket>>,
+    sockets_q: Query<(&BoltSocket, Has<ColliderDisabled>)>,
     tucked_q: Query<(), With<super::storage::Tucked>>,
 ) {
     let part = |name: &str| registry.parts_by_name.get(name).copied();
@@ -450,7 +453,9 @@ pub(crate) fn shut_enclosed_proxies(
             continue;
         };
         for &socket in &fitted.required_bolts {
-            if sockets_q.get(socket).is_ok_and(|disabled| disabled != shut) {
+            let Ok((bolt, disabled)) = sockets_q.get(socket) else { continue };
+            let shut = shut && bolt.name != CRANK_PULLEY_NUT;
+            if disabled != shut {
                 if shut {
                     commands.entity(socket).insert(ColliderDisabled);
                 } else {
@@ -1610,6 +1615,10 @@ mod tests {
         };
         let bolts = app.world().get::<DetachablePart>(flywheel).unwrap().required_bolts.len();
         assert_eq!((shut(&app, flywheel), shut(&app, housing)), (bolts, 0));
+        // The crank's own nut is out in front of the oil pan.
+        let crank = part(&app, "Part_UMZ417_Crankshaft");
+        let bolts = app.world().get::<DetachablePart>(crank).unwrap().required_bolts.len();
+        assert_eq!(shut(&app, crank), bolts - 1);
         app.world_mut().get_mut::<DetachablePart>(housing).unwrap().installed = false;
         app.update();
         app.update();

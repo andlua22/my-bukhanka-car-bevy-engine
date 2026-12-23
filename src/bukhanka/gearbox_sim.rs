@@ -2,7 +2,7 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 use std::collections::HashMap;
 
-use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart};
+use super::assets::{BoltSocket, BukhankaRegistry, DetachablePart, ENCLOSED_ENGINE_PARTS};
 use super::engine_sim::EngineSimState;
 use super::inventory::{HandsState, MechanicSfx};
 use super::suspension_physics::SuspensionState;
@@ -166,6 +166,12 @@ pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Opti
     }
     if part == "Part_UMZ417_DistributorRotor" && on("Part_UMZ417_DistributorCap") {
         return Some("Remove Distributor Cap first!".to_owned());
+    }
+    // Behind all of its covers its bolts could not be reached.
+    if let Some((_, covers)) = ENCLOSED_ENGINE_PARTS.iter().find(|(n, _)| *n == part)
+        && covers.iter().all(|&c| on(c))
+    {
+        return Some(format!("Take off first: {}.", listed(covers)));
     }
     if part != CASE && STRIP_ORDER.iter().any(|rank| rank.contains(&part)) && state(CASE) == Some(false) {
         return Some("Fit the gearbox case first!".to_owned());
@@ -652,6 +658,19 @@ fn step_gearbox_engagement_and_wear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_does_not_go_in_behind_its_covers() {
+        let with = |off: &'static [&str]| move |n: &str| Some(!off.contains(&n));
+        let refused = install_blocker("Part_UMZ417_Flywheel", with(&["Part_UMZ417_Flywheel"]));
+        assert!(refused.is_some_and(|m| m.contains("Bellhousing")));
+        let off = &["Part_UMZ417_Flywheel", "Part_Drive_Bellhousing"];
+        assert_eq!(install_blocker("Part_UMZ417_Flywheel", with(off)), None);
+        assert!(install_blocker("Part_UMZ417_RockerShaft", with(&["Part_UMZ417_RockerShaft"])).is_some());
+        // A piston can still go in from below with the head on.
+        let below = &["Part_UMZ417_Piston_1", "Part_UMZ417_OilPan"];
+        assert_eq!(install_blocker("Part_UMZ417_Piston_1", with(below)), None);
+    }
 
     #[test]
     fn fourth_gear_needs_its_own_gear() {

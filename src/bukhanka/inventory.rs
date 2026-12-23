@@ -2234,7 +2234,7 @@ fn handle_mechanic_interactions(
                     && mq.names_q.get(held).is_ok_and(|n| interchangeable(n, &asm.part_name))
             });
             if stand_in.is_none() && other_tyre.is_none() && spare.is_none() && hands.carried() != Some(asm.part_entity) {
-                hands.notify(format!("Hold {} to install here!", asm.part_name.replace('_', " ")));
+                hands.notify(format!("Hold {} to install here!", super::player::short_label(&asm.part_name)));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
