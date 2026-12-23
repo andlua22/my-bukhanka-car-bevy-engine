@@ -991,7 +991,14 @@ fn update_interaction_raycast(
         let behind = |wanted: &dyn Fn(&str) -> bool| {
             all_hits.iter().map(|h| h.entity).find(|&e| mounted_name(e).is_some_and(wanted))
         };
-        behind(&|n| n.starts_with("Part_UMZ417_") && n != ENGINE_BLOCK)
+        // A thing lying loose in the bay, or else an engine part, whichever the ray meets first.
+        all_hits
+            .iter()
+            .map(|h| h.entity)
+            .find(|&e| {
+                rq.items_q.contains(e)
+                    || mounted_name(e).is_some_and(|n| n.starts_with("Part_UMZ417_") && n != ENGINE_BLOCK)
+            })
             .or_else(|| behind(&|n| n == ENGINE_BLOCK))
             .unwrap_or(first)
     });

@@ -408,6 +408,7 @@ fn report_failed_modules(
 /// Parts shut inside an engine cover, and the covers that must all be on to hide them. The ray
 /// looks past the block, so nothing else would keep them from the crosshair.
 const ENCLOSED_ENGINE_PARTS: &[(&str, &[&str])] = &[
+    ("Part_UMZ417_Flywheel", &["Part_Drive_Bellhousing"]),
     ("Part_UMZ417_Crankshaft", &["Part_UMZ417_OilPan"]),
     ("Part_UMZ417_ConRod_1", &["Part_UMZ417_OilPan"]),
     ("Part_UMZ417_ConRod_2", &["Part_UMZ417_OilPan"]),
