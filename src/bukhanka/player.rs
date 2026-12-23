@@ -1551,7 +1551,8 @@ fn update_interaction_raycast(
     }
 }
 
-fn short_label(raw: &str) -> String {
+/// A node name as a player reads it.
+pub(crate) fn short_label(raw: &str) -> String {
     raw.trim_start_matches("Part_UMZ417_")
         .trim_start_matches("Part_Drive_")
         .trim_start_matches("Part_Body_")

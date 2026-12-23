@@ -1103,7 +1103,7 @@ fn update_socket_ghost_visuals(
             tint_ghost_children(ge, &assets.mat_red, &gcq.children_q, &mut gcq.ghost_mats);
             *gvis = Visibility::Visible;
             hint.label = Some(format!("Wrong Socket ({cat})"));
-            hint.sub = Some(format!("Needs {}", asm.part_name.replace('_', " ")));
+            hint.sub = Some(format!("Needs {}", super::player::short_label(&asm.part_name)));
             hint.color_kind = SocketColorKind::Red;
         } else {
             // Hands empty or holding something unrelated: NO socket highlights at all.
