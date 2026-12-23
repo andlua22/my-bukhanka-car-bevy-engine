@@ -19,7 +19,7 @@ use super::flexible_wiring::{
 use super::impact_audio::QuietFor;
 use super::fluids::{
     CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE,
-    SpillDecal, VehicleFluids, pour_amount, ray_miss, spawn_fluid_droplet,
+    RAG_L, SpillDecal, VehicleFluids, pour_amount, puddle_radius, ray_miss, slick_scale, spawn_fluid_droplet, wipe_litres,
     spawn_pour_stream,
 };
 use super::gearbox_sim::{case_bolt_prefix, 
@@ -302,6 +302,43 @@ fn weigh_containers(
     }
 }
 
+/// The rag's cloth as it was clean, kept so that a soaked one can be darkened on a copy of its own.
+#[derive(Component)]
+struct RagCloth(Handle<StandardMaterial>);
+
+fn soil_rags(
+    mut commands: Commands,
+    rags: Query<(Entity, &PhysicalItem, &FluidContainer), Changed<FluidContainer>>,
+    children_q: Query<&Children>,
+    cloth_q: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RagCloth>)>,
+    materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    let Some(mut materials) = materials else {
+        return;
+    };
+    for (rag, _, held) in rags.iter().filter(|(_, item, _)| item.kind == WorkshopKind::Rag) {
+        let dirt = (held.liters / held.max_liters).clamp(0.0, 1.0);
+        let meshes: Vec<Entity> = std::iter::once(rag).chain(children_q.iter_descendants(rag)).collect();
+        for mesh in meshes {
+            let Ok((worn, cloth)) = cloth_q.get(mesh) else {
+                continue;
+            };
+            let clean = cloth.map_or_else(|| worn.0.clone(), |c| c.0.clone());
+            let Some(mut soiled) = materials.get(&clean).cloned() else {
+                continue;
+            };
+            soiled.base_color = soiled.base_color.mix(&held.kind.color().with_alpha(1.0).darker(0.2), dirt * 0.85);
+            soiled.perceptual_roughness = soiled.perceptual_roughness.lerp(0.25, dirt);
+            // The first time it is soiled the cloth gets a material of its own.
+            if cloth.is_none() {
+                commands.entity(mesh).insert((MeshMaterial3d(materials.add(soiled)), RagCloth(clean)));
+            } else if let Some(mut own) = materials.get_mut(&worn.0) {
+                *own = soiled;
+            }
+        }
+    }
+}
+
 /// State of the player's physical hands, worn backpack, tool animation & status feedback toast.
 #[derive(Resource, Default, Debug, Clone)]
 pub struct HandsState {
@@ -426,6 +463,7 @@ impl Plugin for PhysicalInventoryPlugin {
                     take_socket_off,
                     promote_off_hand,
                     weigh_containers,
+                    soil_rags,
                     update_carried_weight,
                 )
                     .chain(),
@@ -513,7 +551,17 @@ fn classify_workshop_item(name: &str) -> (WorkshopKind, f32, f32, ItemSizeClass,
             }),
         ),
         "Item_Funnel" => (WorkshopKind::Funnel, 0.18, 0.6, ItemSizeClass::Small, None),
-        "Item_Rag" => (WorkshopKind::Rag, 0.16, 0.3, ItemSizeClass::Small, None),
+        "Item_Rag" => (
+            WorkshopKind::Rag,
+            0.16,
+            0.3,
+            ItemSizeClass::Small,
+            Some(FluidContainer {
+                kind: FluidKind::MotorOil,
+                liters: 0.0,
+                max_liters: RAG_L,
+            }),
+        ),
         "Item_Backpack_Canvas" => (WorkshopKind::Backpack, 1.2, 14.0, ItemSizeClass::Medium, None),
         _ => (WorkshopKind::VehiclePart, 4.0, 4.0, ItemSizeClass::Heavy, None),
     }
@@ -961,6 +1009,7 @@ fn place_workshop_props(
                 WorkshopKind::Jerrycan20L => 4.0,
                 WorkshopKind::MotorOil5L => 0.4,
                 WorkshopKind::Coolant5L => 0.3,
+                WorkshopKind::Rag => 0.16,
                 _ => 1.4,
             };
             commands.entity(ent).insert((fc, ItemMass { empty_kg }));
@@ -1645,6 +1694,51 @@ fn handle_mechanic_interactions(
             }
         }
         return;
+    }
+
+    // The rag: held on a slick it soaks it up, held over the waste drum it is wrung out.
+    if interact_hold
+        && let Some(rag) = hands.main_hand
+        && let Some(t_ent) = target.entity
+        && let Ok((item, Some(mut cloth), _, _)) = mq.items_q.get_mut(rag)
+        && item.kind == WorkshopKind::Rag
+    {
+        let mut moved = 0.0;
+        if target.kind == InteractKind::Spill
+            && let Ok((spill_ent, mut spill, mut at)) = mq.spills_q.get_mut(t_ent)
+        {
+            moved = wipe_litres(spill.litres, dt, cloth.max_liters - cloth.liters);
+            if moved > 0.0 {
+                cloth.kind = spill.kind;
+                cloth.liters += moved;
+                spill.litres -= moved;
+                spill.radius = puddle_radius(spill.litres);
+                at.scale = slick_scale(spill.radius, spill.aspect);
+                if spill.litres <= 1e-6 {
+                    commands.entity(spill_ent).despawn();
+                    hands.notify("Wiped up.");
+                }
+            } else {
+                hands.notify("The rag is full: wring it out over the waste drum.");
+            }
+        } else if target.kind == InteractKind::FluidPoint
+            && let Ok(mut drum) = mq.drums_q.get_mut(t_ent)
+        {
+            moved = cloth.liters.min(0.5 * dt).min(drum.max_liters - drum.liters).max(0.0);
+            if moved > 0.0 {
+                cloth.liters -= moved;
+                drum.kind = cloth.kind;
+                drum.liters += moved;
+            }
+        }
+        if moved > 0.0 {
+            hands.use_anim_timer = 0.28;
+            fluids.drip_sound_accum += dt;
+            if fluids.drip_sound_accum > 0.4 {
+                fluids.drip_sound_accum = 0.0;
+                hands.push_sfx(MechanicSfx::WipeRag);
+            }
+        }
     }
 
     // Pouring: hold the button with a canister, or with the drain pan over the waste drum.
@@ -2593,22 +2687,8 @@ fn handle_mechanic_interactions(
             }
         }
         InteractKind::Spill => {
-            if held_kind == Some(WorkshopKind::Rag) {
-                if let Ok((se, mut spill, mut stf)) = mq.spills_q.get_mut(t_ent) {
-                    spill.radius = (spill.radius - 0.14).max(0.0);
-                    spill.litres = spill.litres.min(super::fluids::litres_at_radius(spill.radius));
-                    hands.use_anim_timer = 0.28;
-                    hands.push_sfx(MechanicSfx::WipeRag);
-                    if spill.radius <= 0.06 {
-                        commands.entity(se).despawn();
-                        hands.notify("Spill wiped clean with shop rag!");
-                    } else {
-                        stf.scale = super::fluids::slick_scale(spill.radius, spill.aspect);
-                        hands.notify("Wiping spill...");
-                    }
-                }
-            } else {
-                hands.notify("Hold Shop Rag (Item_Rag) to wipe this spill!");
+            if held_kind != Some(WorkshopKind::Rag) {
+                hands.notify("Take the shop rag to wipe this up.");
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
         }

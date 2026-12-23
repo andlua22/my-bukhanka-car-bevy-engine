@@ -931,6 +931,21 @@ pub fn litres_at_radius(radius: f32) -> f32 {
     std::f32::consts::PI * radius * radius * PUDDLE_DEPTH_M * 1000.0
 }
 
+/// Litres one rag holds.
+pub const RAG_L: f32 = 1.5;
+/// How fast wiping draws in the edge of a slick, m/s.
+const WIPE_M_PER_S: f32 = 0.25;
+
+/// What `dt` seconds of wiping take up from a slick of `spill_l` with room for `free_l` in the rag:
+/// the ring the edge loses, and the last of a slick too small to see.
+pub fn wipe_litres(spill_l: f32, dt: f32, free_l: f32) -> f32 {
+    let radius = puddle_radius(spill_l);
+    let ring = std::f32::consts::TAU * radius * WIPE_M_PER_S * dt * PUDDLE_DEPTH_M * 1000.0;
+    let take = ring.min(spill_l).min(free_l).max(0.0);
+    let left = spill_l - take;
+    if puddle_radius(left) < 0.06 && left <= free_l - take { spill_l } else { take }
+}
+
 /// Scale of the quad and the collider of a slick.
 pub fn slick_scale(radius: f32, aspect: f32) -> Vec3 {
     Vec3::new(radius / PUDDLE_CORE, 1.0, radius * aspect / PUDDLE_CORE)

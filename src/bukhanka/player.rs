@@ -1201,7 +1201,7 @@ fn update_interaction_raycast(
             *target = InteractionTarget {
                 entity: Some(cur),
                 title: format!("{} Spill", spill.kind.label()),
-                subtitle: "Hold Shop Rag (Item_Rag) & Click/E to wipe clean".to_owned(),
+                subtitle: "Hold LMB/R with the shop rag to wipe".to_owned(),
                 kind: InteractKind::Spill,
             };
             return;
@@ -1319,7 +1319,16 @@ fn update_interaction_raycast(
         if let Ok((item, fc_opt, sc_opt)) = rq.items_q.get(cur) {
             let lift = if carry(item.weight_kg) == CarryClass::Drag { "Drag" } else { "Pick up" };
             let mut sub = format!("{:.1} kg  |  E: {lift}", item.weight_kg);
-            if let Some(fc) = fc_opt {
+            if let Some(fc) = fc_opt
+                && item.kind == WorkshopKind::Rag
+            {
+                let state = match fc.liters / fc.max_liters {
+                    f if f <= 0.0 => "Clean",
+                    f if f < 0.999 => "Dirty",
+                    _ => "Soaked: wring it over the waste drum",
+                };
+                sub = format!("{state}  |  E: Pick up");
+            } else if let Some(fc) = fc_opt {
                 sub = format!("{:.1}/{:.1} L {}  |  E: Pick up", fc.liters, fc.max_liters, fc.kind.label());
             } else if let Some(sc) = sc_opt {
                 let kg: f32 = sc
@@ -3068,6 +3077,62 @@ mod tests {
         r.click();
         assert_eq!(r.hand(), Some(funnel));
         assert_eq!(r.app.world().resource::<VehicleFluids>().funnel_at, None);
+    }
+
+    #[test]
+    fn a_rag_held_on_a_slick_takes_it_up_and_is_wrung_into_the_drum() {
+        use crate::bukhanka::fluids::{RAG_L, SpillDecal, puddle_radius, slick_scale};
+        let mut r = Rig::new();
+        let at = Vec3::new(-8.0, 0.0, 0.0);
+        let slick = |r: &mut Rig, at: Vec3, litres: f32| {
+            let radius = puddle_radius(litres);
+            r.app.world_mut().spawn((
+                SpillDecal { kind: FluidKind::MotorOil, litres, radius, aspect: 1.0 },
+                Sensor,
+                Collider::cylinder(0.54, 0.025),
+                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+                Transform::from_translation(at).with_scale(slick_scale(radius, 1.0)),
+            )).id()
+        };
+        let first = slick(&mut r, at, 0.5);
+        let origin = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default())).id();
+        r.run(3);
+        hold(&mut r, Some(WorkshopKind::Rag));
+        let rag = r.hand().unwrap();
+        r.app.world_mut().entity_mut(rag).insert(FluidContainer { kind: FluidKind::MotorOil, liters: 0.0, max_liters: RAG_L });
+        let held = |r: &Rig| r.app.world().get::<FluidContainer>(rag).unwrap().liters;
+        let left = |r: &Rig, e: Entity| r.app.world().get::<SpillDecal>(e).map(|s| (s.litres, s.radius));
+        let t = r.aim(origin, at + Vec3::new(0.0, 1.3, 0.5), at);
+        assert_eq!((t.kind, t.entity), (InteractKind::Spill, Some(first)), "{t:?}");
+        // Half a second draws the 28 cm edge in by 12.5.
+        hold_button(&mut r, 29);
+        let (litres, radius) = left(&r, first).unwrap();
+        assert!((puddle_radius(0.5) - radius - 0.125).abs() < 0.015, "{radius}");
+        assert!((held(&r) + litres - 0.5).abs() < 1e-5);
+        hold_button(&mut r, 90);
+        assert!(left(&r, first).is_none() && (held(&r) - 0.5).abs() < 1e-5, "{}", held(&r));
+
+        // It takes a litre and a half and no more.
+        let second = slick(&mut r, at + Vec3::X * 2.0, 2.0);
+        r.run(3);
+        r.aim(origin, at + Vec3::new(2.0, 1.3, 0.5), at + Vec3::X * 2.0);
+        hold_button(&mut r, 120);
+        assert!((held(&r) - RAG_L).abs() < 1e-5);
+        assert!((left(&r, second).unwrap().0 - 1.0).abs() < 1e-5);
+
+        let drum_at = at + Vec3::new(-2.0, 0.44, 0.0);
+        let drum = r.app.world_mut().spawn((
+            FluidServicePoint { kind: ServicePointKind::WasteDrum },
+            FluidContainer { kind: FluidKind::MotorOil, liters: 0.0, max_liters: 200.0 },
+            RigidBody::Static,
+            Collider::cylinder(0.29, 0.88),
+            Transform::from_translation(drum_at),
+        )).id();
+        r.run(3);
+        r.aim(origin, drum_at + Vec3::new(0.0, 1.2, 0.7), drum_at + Vec3::Y * 0.2);
+        hold_button(&mut r, 200);
+        assert!(held(&r).abs() < 1e-5);
+        assert!((r.app.world().get::<FluidContainer>(drum).unwrap().liters - RAG_L).abs() < 1e-5);
     }
 
     #[test]
