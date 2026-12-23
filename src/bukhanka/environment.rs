@@ -12,6 +12,8 @@ use bevy::world_serialization::WorldInstanceReady;
 use bevy_atmos::AtmosSun;
 use bevy_atmos::wet::{Wet, WetMaterial};
 
+use super::surface::SurfaceState;
+
 /// `Garage_PartsShelf` boards and their posts on the right wall. `shelf_items` lays the spares on them.
 pub const SHELF_SIZE: Vec3 = Vec3::new(0.68, 0.04, 3.8);
 pub const SHELF_CENTRE_XZ: Vec2 = Vec2::new(4.42, -1.0);
@@ -85,6 +87,53 @@ pub struct MudPatchZones {
 /// The garage and the concrete apron in front of it: flat, and counted as sheltered.
 pub fn on_garage_pad(x: f32, z: f32) -> bool {
     x.abs() < 6.4 && z > -6.6 && z < 12.2
+}
+
+/// Snow cover over the yard's vertex colours.
+#[derive(Component)]
+struct SnowCover {
+    bare: Vec<[f32; 4]>,
+    /// The cover drawn now, in twentieths.
+    shown: u8,
+}
+
+/// What the terrain's vertex colour becomes under `depth` metres of snow. 10 cm hides the ground;
+/// thinner snow leaves the mud showing, as it does for the tyres.
+fn snowed(bare: [f32; 4], mud: f32, depth: f32) -> [f32; 4] {
+    let mut cover = (depth / 0.10).clamp(0.0, 1.0);
+    if depth < 0.10 {
+        cover *= 1.0 - (mud * 3.0).min(1.0);
+    }
+    // Brighter than white so that the soil texture under it still reads as snow.
+    let snow = [1.20, 1.28, 1.42, 1.0];
+    std::array::from_fn(|i| bare[i] + (snow[i] - bare[i]) * cover)
+}
+
+/// Repaints the terrain when the snow has changed by a twentieth. The collider is left alone.
+fn lay_snow_on_terrain(
+    surface: Res<SurfaceState>,
+    mud: Res<MudPatchZones>,
+    mut terrain: Query<(&Mesh3d, &mut SnowCover)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let shown = (surface.snow_depth / 0.10 * 20.0).round().min(20.0) as u8;
+    for (handle, mut cover) in &mut terrain {
+        if cover.shown == shown {
+            continue;
+        }
+        cover.shown = shown;
+        let Some(mut mesh) = meshes.get_mut(&handle.0) else { continue };
+        let depth = shown as f32 / 20.0 * 0.10;
+        let colours: Vec<[f32; 4]> = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("terrain positions")
+            .iter()
+            .zip(&cover.bare)
+            .map(|(p, &bare)| snowed(bare, is_in_mud(p[0], p[2], &mud), depth))
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
+    }
 }
 
 /// Exact world-space height query matching the uneven outdoor terrain & pit cutout.
@@ -182,7 +231,7 @@ impl Plugin for EnvironmentPlugin {
             })
             .add_systems(Startup, setup_garage_and_yard)
             .add_observer(on_workshop_lamp_ready)
-            .add_systems(Update, (animate_garage_gates, sync_shop_lights));
+            .add_systems(Update, (animate_garage_gates, sync_shop_lights, lay_snow_on_terrain));
     }
 }
 
@@ -827,10 +876,15 @@ fn setup_garage_and_yard(
 
     // 1. Uneven heightfield outdoor terrain (cut out under garage pit!).
     let terrain_mesh = with_tangents(build_terrain_mesh(&mud));
+    let bare = match terrain_mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x4(colours)) => colours.clone(),
+        _ => unreachable!("the terrain is built with vertex colours"),
+    };
     let terrain_col = Collider::trimesh_from_mesh(&terrain_mesh)
         .unwrap_or_else(|| Collider::cuboid(230.0, 0.2, 230.0));
     commands.spawn((
         Name::new("Outdoor_Terrain"),
+        SnowCover { bare, shown: 0 },
         Mesh3d(meshes.add(terrain_mesh)),
         MeshMaterial3d(terrain_mat),
         RigidBody::Static,
@@ -1492,6 +1546,31 @@ mod tests {
         }
         assert_eq!(found, 13);
         assert!(oil, "no oil stain");
+    }
+
+    #[test]
+    fn snow_whitens_the_yard_and_thaws_off_it_again() {
+        let mut app = built_yard();
+        app.init_resource::<SurfaceState>().add_systems(Update, lay_snow_on_terrain);
+        let colours = |app: &mut App| -> Vec<[f32; 4]> {
+            let world = app.world_mut();
+            let handle = world.query_filtered::<&Mesh3d, With<SnowCover>>().single(world).unwrap().0.clone();
+            match world.resource::<Assets<Mesh>>().get(&handle).unwrap().attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) => c.clone(),
+                _ => panic!("no colours"),
+            }
+        };
+        let bare = colours(&mut app);
+        app.world_mut().resource_mut::<SurfaceState>().snow_depth = 0.2;
+        app.update();
+        assert!(colours(&mut app).iter().all(|c| c[2] > 1.4));
+        app.world_mut().resource_mut::<SurfaceState>().snow_depth = 0.0;
+        app.update();
+        assert_eq!(colours(&mut app), bare);
+
+        let mud = [0.24, 0.19, 0.14, 1.0];
+        assert_eq!(snowed(mud, 0.5, 0.05), mud, "thin snow leaves the mud showing");
+        assert!(snowed(mud, 0.5, 0.12)[0] > 1.0);
     }
 
     #[test]

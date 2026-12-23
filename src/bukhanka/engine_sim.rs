@@ -136,9 +136,10 @@ impl Default for EngineSimState {
             // True LHD (+X LEFT side in Bevy facing +Z!) aligned ahead of rebuilt driver seat backrest!
             driver_cam_pos: Vec3::new(0.60, 1.50, 1.16),
             surface: super::surface::Surface::Asphalt,
-            ambient_temp_c: -6.0,
-            cabin_temp_c: -4.0,
-            windshield_frost: 0.25,
+            // A clear day, with the van in the garage.
+            ambient_temp_c: 12.0,
+            cabin_temp_c: super::climate::GARAGE_CABIN_TARGET_C,
+            windshield_frost: 0.0,
         }
     }
 }

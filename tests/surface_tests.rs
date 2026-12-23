@@ -5,7 +5,8 @@
 
 use bevy::prelude::*;
 use my_golf_4_car::bukhanka::environment::{MudPatchZones, build_terrain_mesh, terrain_height_at};
-use my_golf_4_car::bukhanka::surface::{Surface, SurfaceState, sample};
+use my_golf_4_car::bukhanka::atmos_weather::WeatherPreset;
+use my_golf_4_car::bukhanka::surface::{Surface, SurfaceState, preset_air_temp, sample, snow_step};
 use my_golf_4_car::bukhanka::tire_physics::TireCompound;
 
 fn no_mud() -> MudPatchZones {
@@ -200,4 +201,31 @@ fn the_wheel_ruts_and_mud_dips_are_in_the_mesh() {
         assert!(rise < 0.08, "step of {rise:.3} m at x {x:.1}");
         x += 0.1;
     }
+}
+
+#[test]
+fn a_new_game_starts_on_bare_ground_and_the_preset_sets_the_temperature() {
+    let start = SurfaceState::default();
+    assert_eq!(start.snow_depth, 0.0);
+    assert_eq!(start.air_temp_c, preset_air_temp(WeatherPreset::Clear));
+    assert_eq!(preset_air_temp(WeatherPreset::Clear), 12.0);
+    assert_eq!(preset_air_temp(WeatherPreset::Rain), 8.0);
+    assert_eq!(preset_air_temp(WeatherPreset::Snowfall), -6.0);
+}
+
+#[test]
+fn snow_builds_while_it_falls_melts_above_freezing_and_stays_below_it() {
+    let run = |mut depth: f32, snow: f32, rain: f32, temp: f32, seconds: u32| {
+        for _ in 0..seconds {
+            depth = snow_step(depth, snow, rain, temp, 1.0);
+        }
+        depth
+    };
+    assert!(run(0.0, 0.85, 0.0, -6.0, 60) > 0.10, "a minute of snowfall covers the ground");
+    assert_eq!(run(0.0, 0.85, 0.0, -6.0, 600), 0.40);
+    assert_eq!(run(0.2, 0.0, 0.0, -2.0, 600), 0.2);
+    let dry = run(0.2, 0.0, 0.0, 12.0, 60);
+    let wet = run(0.2, 0.0, 0.88, 8.0, 60);
+    assert!(wet < dry && dry < 0.2, "rain washes snow away faster: {wet} vs {dry}");
+    assert_eq!(run(0.2, 0.0, 0.0, 12.0, 600), 0.0);
 }

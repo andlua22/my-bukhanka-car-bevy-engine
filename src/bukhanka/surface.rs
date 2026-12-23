@@ -7,6 +7,7 @@
 use bevy::prelude::*;
 use bevy_atmos::weather::Weather;
 
+use super::atmos_weather::{AtmosControlState, WeatherPreset};
 use super::environment::MudPatchZones;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +91,8 @@ impl Default for SurfaceState {
     fn default() -> Self {
         Self {
             wetness: 0.0,
-            snow_depth: 0.12,
-            air_temp_c: -6.0,
+            snow_depth: 0.0,
+            air_temp_c: preset_air_temp(WeatherPreset::Clear),
         }
     }
 }
@@ -105,23 +106,40 @@ impl Plugin for SurfacePlugin {
     }
 }
 
-/// Snow falls when the weather says so and melts when it does not; rain washes it away faster.
-fn accumulate_snow_from_weather(time: Res<Time>, weather: Res<Weather>, mut state: ResMut<SurfaceState>) {
+/// The season is the weather preset's: only snowfall brings freezing air.
+pub fn preset_air_temp(preset: WeatherPreset) -> f32 {
+    match preset {
+        WeatherPreset::Clear => 12.0,
+        WeatherPreset::Overcast => 9.0,
+        WeatherPreset::FoggyMorning => 5.0,
+        WeatherPreset::Rain => 8.0,
+        WeatherPreset::Snowfall => -6.0,
+    }
+}
+
+/// Snow cover in metres after `dt` seconds. It builds while snow falls and melts above freezing,
+/// faster in rain.
+pub fn snow_step(depth: f32, snow: f32, rain: f32, air_temp_c: f32, dt: f32) -> f32 {
+    if snow > 0.05 {
+        (depth + snow * dt * 0.004).min(0.40)
+    } else if air_temp_c > 0.0 {
+        let melt = if rain > 0.3 { 0.0025 } else { 0.0015 * air_temp_c / 12.0 };
+        (depth - melt * dt).max(0.0)
+    } else {
+        depth
+    }
+}
+
+fn accumulate_snow_from_weather(
+    time: Res<Time>,
+    weather: Res<Weather>,
+    controls: Res<AtmosControlState>,
+    mut state: ResMut<SurfaceState>,
+) {
     let dt = time.delta_secs().min(0.1);
     state.wetness = weather.wetness.clamp(0.0, 1.0);
-    if weather.snow > 0.05 {
-        state.snow_depth = (state.snow_depth + weather.snow * dt * 0.004).min(0.40);
-        state.air_temp_c = -8.0;
-    } else if weather.rain > 0.3 {
-        state.snow_depth = (state.snow_depth - dt * 0.0025).max(0.0);
-        state.air_temp_c = 2.0;
-    } else {
-        // Gentle settling/thawing towards a thin winter crust.
-        let target = 0.06;
-        let step = (dt * 0.0015).min(1.0);
-        state.snow_depth += (target - state.snow_depth) * step;
-        state.air_temp_c = -4.0;
-    }
+    state.air_temp_c = preset_air_temp(controls.preset);
+    state.snow_depth = snow_step(state.snow_depth, weather.snow, weather.rain, state.air_temp_c, dt);
 }
 
 /// Black-ice patches on the curves and the entry of the main straight: (x, z, radius).
