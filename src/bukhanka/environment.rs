@@ -132,15 +132,14 @@ pub fn terrain_height_at(x: f32, z: f32) -> f32 {
     let rut_r = (-((dist_from_road + 0.72) / 0.28).powi(2)).exp();
     let road_ruts = -0.14 * (rut_l + rut_r) * in_road;
 
-    // Gentle mud dips on the track.
-    let mud_dip = if (Vec2::new(x, z) - Vec2::new(0.8, 22.0)).length() < 4.5
-        || (Vec2::new(x, z) - Vec2::new(5.6, 44.0)).length() < 5.0
-        || (Vec2::new(x, z) - Vec2::new(-14.0, 32.0)).length() < 5.5
-    {
-        -0.18
-    } else {
-        0.0
-    };
+    // Gentle mud dips on the track, sloping over a metre at their edges.
+    let mud_dip = [(0.8, 22.0, 4.5), (5.6, 44.0, 5.0), (-14.0, 32.0, 5.5)]
+        .into_iter()
+        .map(|(cx, cz, radius)| {
+            let past_edge = Vec2::new(x - cx, z - cz).length() - radius;
+            -0.18 * (1.0 - smooth_step(-0.5, 0.5, past_edge))
+        })
+        .fold(0.0, f32::min);
 
     let base_h = hills * (1.0 - in_road * 0.55) + test_hill + road_ruts + mud_dip;
     base_h * smooth_blend
@@ -550,20 +549,36 @@ fn make_pbr_tiles(
     }
 }
 
-fn build_terrain_mesh(mud: &MudPatchZones) -> Mesh {
-    let half = 115.0_f32;
-    let res = 120usize;
-    let step = (half * 2.0) / res as f32;
+/// Grid lines through every breakpoint, each stretch cut into equal cells no longer than its step.
+fn grid_lines(breaks: &[f32], step: impl Fn(f32) -> f32) -> Vec<f32> {
+    let mut lines = vec![breaks[0]];
+    for pair in breaks.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let cells = ((to - from) / step((from + to) * 0.5) - 1e-3).ceil().max(1.0) as usize;
+        lines.extend((1..=cells).map(|i| if i == cells { to } else { from + (to - from) * i as f32 / cells as f32 }));
+    }
+    lines
+}
 
-    let mut positions = Vec::with_capacity((res + 1) * (res + 1));
-    let mut uvs = Vec::with_capacity((res + 1) * (res + 1));
-    let mut colors = Vec::with_capacity((res + 1) * (res + 1));
-    let mut indices = Vec::with_capacity(res * res * 6);
+/// The outdoor ground, also used as its collider. Cells are fine where the ruts are (16 cm across
+/// the track, 25 cm along it) and 3 m elsewhere; lines at the walls keep the drop into the hollow
+/// under the garage out of sight.
+pub fn build_terrain_mesh(mud: &MudPatchZones) -> Mesh {
+    const HALF: f32 = 115.0;
+    let xs = grid_lines(&[-HALF, -11.0, -6.4, -5.0, -4.9, 4.9, 5.0, 6.4, 11.0, HALF], |x| {
+        if x.abs() < 11.0 { 0.16 } else { 3.0 }
+    });
+    let zs = grid_lines(&[-HALF, -6.6, -5.2, -5.1, 4.8, 4.9, 12.0, 12.2, 70.0, HALF], |z| {
+        if z > 12.0 && z < 70.0 { 0.25 } else { 3.0 }
+    });
 
-    for iz in 0..=res {
-        let z = -half + iz as f32 * step;
-        for ix in 0..=res {
-            let x = -half + ix as f32 * step;
+    let mut positions = Vec::with_capacity(xs.len() * zs.len());
+    let mut uvs = Vec::with_capacity(xs.len() * zs.len());
+    let mut colors = Vec::with_capacity(xs.len() * zs.len());
+    let mut indices = Vec::with_capacity((xs.len() - 1) * (zs.len() - 1) * 6);
+
+    for &z in &zs {
+        for &x in &xs {
             let mut y = terrain_height_at(x, z);
             // Hollow out below the garage inspection pit so terrain never seals the pit opening.
             if x.abs() < 4.95 && z > -5.15 && z < 4.85 {
@@ -586,9 +601,9 @@ fn build_terrain_mesh(mud: &MudPatchZones) -> Mesh {
         }
     }
 
-    let stride = res + 1;
-    for iz in 0..res {
-        for ix in 0..res {
+    let stride = xs.len();
+    for iz in 0..zs.len() - 1 {
+        for ix in 0..xs.len() - 1 {
             let i0 = (iz * stride + ix) as u32;
             let i1 = i0 + 1;
             let i2 = i0 + stride as u32;

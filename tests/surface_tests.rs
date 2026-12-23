@@ -3,7 +3,8 @@
 //! These checks pin the ordering that makes the game feel like a winter sim: dry asphalt grips,
 //! packed snow does not, black ice is nearly frictionless, and winter rubber/chains claw grip back.
 
-use my_golf_4_car::bukhanka::environment::MudPatchZones;
+use bevy::prelude::*;
+use my_golf_4_car::bukhanka::environment::{MudPatchZones, build_terrain_mesh, terrain_height_at};
 use my_golf_4_car::bukhanka::surface::{Surface, SurfaceState, sample};
 use my_golf_4_car::bukhanka::tire_physics::TireCompound;
 
@@ -113,4 +114,90 @@ fn effective_grip_on_ice_is_drivable_but_frightening() {
         snow < asphalt * 0.55,
         "packed snow must halve the grip of dry asphalt ({snow:.2} vs {asphalt:.2})"
     );
+}
+
+/// The terrain mesh read back as a grid: its x lines, z lines and row-major heights.
+struct Ground {
+    xs: Vec<f32>,
+    zs: Vec<f32>,
+    heights: Vec<f32>,
+    triangles: usize,
+}
+
+impl Ground {
+    fn built() -> Self {
+        let mesh = build_terrain_mesh(&MudPatchZones::default());
+        let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let columns = positions.iter().take_while(|p| p[2] == positions[0][2]).count();
+        let xs = positions[..columns].iter().map(|p| p[0]).collect();
+        let zs = positions.chunks(columns).map(|row| row[0][2]).collect();
+        let heights = positions.iter().map(|p| p[1]).collect();
+        Self { xs, zs, heights, triangles: mesh.indices().unwrap().len() / 3 }
+    }
+
+    /// Height of the triangle under the point. Cells are split from (x0, z1) to (x1, z0).
+    fn height(&self, x: f32, z: f32) -> f32 {
+        let cell = |lines: &[f32], v: f32| lines.partition_point(|&l| l <= v).clamp(1, lines.len() - 1) - 1;
+        let (i, j) = (cell(&self.xs, x), cell(&self.zs, z));
+        let u = (x - self.xs[i]) / (self.xs[i + 1] - self.xs[i]);
+        let v = (z - self.zs[j]) / (self.zs[j + 1] - self.zs[j]);
+        let h = |di: usize, dj: usize| self.heights[(j + dj) * self.xs.len() + i + di];
+        if u + v <= 1.0 {
+            h(0, 0) + u * (h(1, 0) - h(0, 0)) + v * (h(0, 1) - h(0, 0))
+        } else {
+            h(1, 1) + (1.0 - u) * (h(0, 1) - h(1, 1)) + (1.0 - v) * (h(1, 0) - h(1, 1))
+        }
+    }
+}
+
+#[test]
+fn the_terrain_mesh_follows_the_height_function_along_the_track() {
+    let ground = Ground::built();
+    assert!(ground.triangles <= 150_000, "{} triangles", ground.triangles);
+    let mut worst = (0.0_f32, Vec2::ZERO);
+    for n in 0..2000 {
+        // An even but not grid-aligned spread over |x| <= 11, z 12.3..70.
+        let x = -11.0 + 22.0 * (n as f32 * 0.618_034).fract();
+        let z = 12.3 + 57.7 * (n as f32 + 0.5) / 2000.0;
+        let error = (ground.height(x, z) - terrain_height_at(x, z)).abs();
+        if error > worst.0 {
+            worst = (error, Vec2::new(x, z));
+        }
+    }
+    println!("worst terrain error {:.4} m at {}", worst.0, worst.1);
+    assert!(worst.0 < 0.03, "{:.4} m at {}", worst.0, worst.1);
+}
+
+#[test]
+fn no_trench_beside_the_garage_and_the_pit_stays_open() {
+    let ground = Ground::built();
+    for (x, z) in [(5.05, 0.0), (5.3, 0.0), (-5.3, 2.0), (0.0, -5.4), (0.0, -6.0), (5.8, 5.6), (-6.3, 11.0)] {
+        assert!(ground.height(x, z).abs() < 0.001, "({x}, {z}) is {:.3}", ground.height(x, z));
+    }
+    for (x, z) in [(0.0, 0.0), (0.6, -3.9), (-4.8, 4.7), (4.8, -5.0)] {
+        assert!(ground.height(x, z) < -2.0, "terrain seals the floor at ({x}, {z})");
+    }
+}
+
+#[test]
+fn the_wheel_ruts_and_mud_dips_are_in_the_mesh() {
+    let ground = Ground::built();
+    // The road centre line at z, as in `terrain_height_at`.
+    let road = |z: f32| ((z - 12.0) * 0.055).sin() * 6.5;
+    // Against the ground 0.4 m either side, which cancels the hill's cross slope.
+    // Ruts fade in over the first 8 m past the concrete (z 12.2), so sample beyond that.
+    for z in [28.0_f32, 30.0, 35.0, 55.0, 64.0] {
+        for side in [-0.72, 0.72] {
+            let at = |dx: f32| ground.height(road(z) + side + dx, z);
+            let depth = (at(-0.4) + at(0.4)) * 0.5 - at(0.0);
+            assert!(depth > 0.09, "rut at z {z}, {side:+}: {depth:.3} m deep");
+        }
+    }
+    // Mud edges slope instead of stepping: no 0.1 m walk changes the height by a step.
+    let mut x = -6.0;
+    while x < 8.0 {
+        let rise = (terrain_height_at(x + 0.1, 22.0) - terrain_height_at(x, 22.0)).abs();
+        assert!(rise < 0.08, "step of {rise:.3} m at x {x:.1}");
+        x += 0.1;
+    }
 }
