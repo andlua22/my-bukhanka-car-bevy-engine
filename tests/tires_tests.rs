@@ -1,10 +1,18 @@
 //! Tyres, brakes and jacks, run through the game's own functions.
 
+use avian3d::prelude::*;
 use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot};
+use my_golf_4_car::bukhanka::environment::MudPatchZones;
+use my_golf_4_car::bukhanka::inventory::{HandsState, JackState, SimLayer};
+use my_golf_4_car::bukhanka::surface::SurfaceState;
+use my_golf_4_car::bukhanka::suspension_physics::SuspensionForcesPlugin;
+use my_golf_4_car::bukhanka::tire_physics::VehicleTiresState;
 use my_golf_4_car::bukhanka::drivetrain::{
     self, Contact, DrivetrainState, EngineInputs, WheelDynamics,
 };
-use my_golf_4_car::bukhanka::engine_sim::DriveMode;
+use my_golf_4_car::bukhanka::engine_sim::{DriveMode, EngineSimState};
 use my_golf_4_car::bukhanka::surface::Surface;
 use my_golf_4_car::bukhanka::tire_physics::steering_pull;
 use my_golf_4_car::bukhanka::wheels::WHEEL_SPECS;
@@ -142,4 +150,104 @@ fn a_wheel_in_the_air_obeys_its_brake_and_runs_down_on_its_own() {
     }
     // 2.6 kg·m² against 0.6 N·m·s/rad: down to 1/e in 4.3 s.
     assert!((free.omega - 30.0 / std::f32::consts::E).abs() < 0.5, "{}", free.omega);
+}
+
+/// The van's body on a plain `height` above the world's zero, tilted by `grade` (0.12 is 12 %) and
+/// turned by `yaw` on it, with the game's forces.
+struct Yard {
+    app: App,
+    van: Entity,
+}
+
+impl Yard {
+    fn new(height: f32, grade: f32, yaw: f32) -> Self {
+        let tilt = Quat::from_rotation_x(-grade.atan());
+        let raise = Vec3::Y * height;
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            PhysicsPlugins::default(),
+            SuspensionForcesPlugin,
+        ))
+        .insert_resource(Time::<Fixed>::from_hz(60.0))
+        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<BukhankaRegistry>()
+        .init_resource::<EngineSimState>()
+        .init_resource::<VehicleTiresState>()
+        .init_resource::<JackState>()
+        .init_resource::<MudPatchZones>()
+        .init_resource::<SurfaceState>()
+        .init_resource::<HandsState>()
+        .init_resource::<DrivetrainState>();
+        app.finish();
+        app.cleanup();
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(200.0, 1.0, 200.0),
+            Transform::from_translation(raise + tilt * Vec3::new(0.0, -0.5, 0.0)).with_rotation(tilt),
+        ));
+        let van = app
+            .world_mut()
+            .spawn((
+                BukhankaRoot,
+                RigidBody::Dynamic,
+                Collider::compound(vec![(Vec3::new(0.0, 1.3, 0.0), Quat::IDENTITY, Collider::cuboid(1.8, 1.2, 4.0))]),
+                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::World]),
+                Mass(MASS),
+                CenterOfMass(Vec3::new(0.0, 0.88, 0.0)),
+                AngularInertia::new(Vec3::new(2600.0, 3200.0, 1150.0)),
+                NoAutoMass,
+                NoAutoCenterOfMass,
+                NoAutoAngularInertia,
+                LinearDamping(0.08),
+                AngularDamping(0.35),
+                SleepingDisabled,
+                Transform::from_translation(raise + tilt * Vec3::new(0.0, 0.02, 0.0))
+                    .with_rotation(tilt * Quat::from_rotation_y(yaw)),
+            ))
+            .id();
+        app.world_mut().resource_mut::<BukhankaRegistry>().root = Some(van);
+        app.world_mut().resource_mut::<EngineSimState>().handbrake = true;
+        Self { app, van }
+    }
+
+    fn run(&mut self, seconds: f32) {
+        for _ in 0..(seconds / DT).round() as usize {
+            self.app.update();
+        }
+    }
+
+    fn position(&self) -> Vec3 {
+        self.app.world().get::<Position>(self.van).unwrap().0
+    }
+
+    /// How far the van gets in `seconds`, once it has settled on its springs.
+    fn creep(mut self, seconds: f32) -> f32 {
+        self.run(3.0);
+        let from = self.position();
+        self.run(seconds);
+        self.position().distance(from)
+    }
+}
+
+#[test]
+fn the_handbrake_holds_a_12_percent_slope_with_nobody_in_the_seat() {
+    // Nose up, nose down and across.
+    for yaw in [0.0, std::f32::consts::PI, std::f32::consts::FRAC_PI_2] {
+        let moved = Yard::new(0.0, 0.12, yaw).creep(10.0);
+        println!("yaw {yaw:.2}: moved {moved:.3} m in 10 s");
+        assert!(moved < 0.02, "yaw {yaw}: moved {moved} m");
+    }
+}
+
+#[test]
+fn without_the_handbrake_the_van_rolls_down_the_slope() {
+    let mut yard = Yard::new(0.0, 0.12, 0.0);
+    yard.app.world_mut().resource_mut::<EngineSimState>().handbrake = false;
+    let moved = yard.creep(3.0);
+    assert!(moved > 1.0, "moved {moved} m");
 }

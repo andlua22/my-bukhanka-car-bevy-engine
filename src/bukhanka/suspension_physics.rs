@@ -82,6 +82,8 @@ pub struct WheelTelemetry {
     pub slip_lat: f32,
     /// True when the spring is riding on its bump stop (final 15% of travel).
     pub bottomed_out: bool,
+    /// Where the tyre took hold while standing, see `drivetrain::stick`.
+    pub anchor: Option<Vec3>,
 }
 
 /// Live 4-wheel suspension telemetry consumed by visuals (solid axles, driveshafts, wheels) & HUD.
@@ -102,6 +104,7 @@ impl Default for SuspensionState {
             normal_force: 4600.0,
             slip_lat: 0.0,
             bottomed_out: false,
+            anchor: None,
         };
         Self {
             wheels: [def; 4],
@@ -239,7 +242,6 @@ fn step_dynamic_suspension_and_tires(
     // PASS 0: Apply ALL active hydraulic jacks (2T Bottle, 5T Heavy Bottle, Rolling Trolley Floor Jack)!
     // Each jack applies a rock-solid critically-damped vertical spring-damper + lateral friction hold
     // directly at its exact placed world point (and Trolley Jack can lift an ENTIRE axle pair at once!).
-    let any_jack_lifting = jack.max_lift_any() > 0.02;
     for aj in &jack.jacks {
         if aj.lift_height <= 0.02 {
             continue;
@@ -426,7 +428,8 @@ fn step_dynamic_suspension_and_tires(
 
     for (i, spec) in WHEEL_SPECS.iter().enumerate() {
         let installed = susp.wheels[i].installed;
-        let brake_torque = if !installed || !sim.driving_mode {
+        // The handbrake holds whether or not anyone is in the seat.
+        let brake_torque = if !installed {
             0.0
         } else {
             foot_brake + if spec.is_front { 0.0 } else { hand_brake }
@@ -436,6 +439,7 @@ fn step_dynamic_suspension_and_tires(
         if !grounded[i] || !installed {
             // Free-spinning wheel in the air: no tire force, just drivetrain torque and inertia.
             drivetrain::heavy_air_spin(&mut drive.wheels[i], dt);
+            susp.wheels[i].anchor = None;
             continue;
         }
 
@@ -464,7 +468,16 @@ fn step_dynamic_suspension_and_tires(
         let (fx, fy) = drivetrain::step_wheel(wheel, &contact, brake_torque, spec.radius, dt);
         susp.wheels[i].slip_lat = v_lat;
 
-        let total_tire_f = w_fwd * fx + w_right * fy;
+        let hold = drivetrain::stick(
+            &mut susp.wheels[i].anchor,
+            cp,
+            v_long.hypot(v_lat),
+            w_fwd,
+            w_right,
+            brake_torque > 0.0,
+            mu * fz,
+        );
+        let total_tire_f = w_fwd * fx + w_right * fy + hold;
         forces.apply_force_at_point(total_tire_f, cp);
     }
 
@@ -472,12 +485,6 @@ fn step_dynamic_suspension_and_tires(
     let fwd_v = lin_vel.dot(fwd);
     forces.apply_force(fwd * drivetrain::aero_drag(fwd_v));
     forces.apply_torque(Vec3::Y * (-ang_vel.y * 1_900.0));
-
-    // Real viscous parked handbrake hold damping so parked van sits rock-solid with zero micro-creep!
-    if sim.handbrake && lin_vel.length() < 0.45 && !any_jack_lifting {
-        forces.apply_force(-Vec3::new(lin_vel.x, 0.0, lin_vel.z) * 14_500.0);
-        forces.apply_torque(Vec3::Y * (-ang_vel.y * 5_500.0));
-    }
 }
 
 fn sync_sim_state_from_dynamic_body(

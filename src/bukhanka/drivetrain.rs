@@ -411,3 +411,25 @@ pub fn rolling_resistance(normal_force: f32, ground: f32, flat: f32, in_mud: boo
 pub fn aero_drag(speed: f32) -> f32 {
     -speed * speed.abs() * 0.95
 }
+
+/// Below this speed of the contact patch a tyre can stand still on the ground, m/s.
+const STICK_SPEED: f32 = 0.3;
+/// How stiffly a standing tyre holds its patch, N/m.
+const STICK_STIFFNESS: f32 = 40_000.0;
+
+/// What a tyre that is all but standing holds the van with. The slip model has grip only against
+/// movement, so by itself it lets a parked van creep down any slope. The patch is tied to where it
+/// stopped, sideways always and along the wheel while it is `braked`, and slides once the pull
+/// would pass `limit` newtons.
+pub fn stick(anchor: &mut Option<Vec3>, at: Vec3, speed: f32, fwd: Vec3, right: Vec3, braked: bool, limit: f32) -> Vec3 {
+    if speed > STICK_SPEED {
+        *anchor = None;
+        return Vec3::ZERO;
+    }
+    let off = *anchor.get_or_insert(at) - at;
+    let along = if braked { off.dot(fwd) } else { 0.0 };
+    let force = ((fwd * along + right * off.dot(right)) * STICK_STIFFNESS).clamp_length_max(limit);
+    // What was not held has moved the anchor with it.
+    *anchor = Some(at + force / STICK_STIFFNESS);
+    force
+}
