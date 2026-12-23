@@ -119,6 +119,22 @@ fn every_clip_is_in_the_repository_heard_and_centred() {
 }
 
 #[test]
+fn no_loop_falls_still_before_it_wraps() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/audio");
+    // The first twelve of `CLIPS` are the ones that loop.
+    for name in &CLIPS[..12] {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let samples: Vec<f32> = bytes[44..].chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]]))).collect();
+        let stir = |w: &[f32]| w.windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f32>() / (w.len() - 1) as f32;
+        let end = stir(&samples[samples.len() - 176..]) / stir(&samples);
+        let step = (samples[0] - samples[samples.len() - 1]).abs();
+        let steepest = samples.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f32::max);
+        assert!(end > 0.3, "{name}: the last 4 ms stir {end:.2} of the usual");
+        assert!(step <= steepest * 1.2, "{name}: a click of {step} at the wrap, {steepest} at most inside");
+    }
+}
+
+#[test]
 fn the_game_writes_no_sound_files() {
     for source in [
         include_str!("../src/bukhanka/audio.rs"),

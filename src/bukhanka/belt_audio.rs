@@ -3,8 +3,10 @@
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
-use super::audio::EngineChan;
+use super::assets::BukhankaRegistry;
+use super::audio::{ENGINE_NEAR_M, EngineChan, engine_at, spatial_mix};
 use super::engine_sim::EngineSimState;
+use super::player::PlayerCamera;
 use super::wear::{BELT_BROKEN, BELT_SLIPS};
 
 const LOOP_PATH: &str = "audio/belt_squeal.wav";
@@ -30,14 +32,22 @@ fn play_squeal(
     audio: Res<AudioChannel<EngineChan>>,
     sim: Res<EngineSimState>,
     mut instances: ResMut<Assets<AudioInstance>>,
+    registry: Res<BukhankaRegistry>,
+    places: Query<&GlobalTransform>,
+    ear: Query<&GlobalTransform, With<PlayerCamera>>,
     mut voice: Local<Option<Handle<AudioInstance>>>,
 ) {
     let tween = AudioTween::linear(std::time::Duration::from_millis(80));
     match squeal_db(sim.belt_condition).filter(|_| sim.running) {
         Some(db) => {
             let voice = voice.get_or_insert_with(|| audio.play(clip.0.clone()).looped().with_volume(-60.0).handle());
+            let root = registry.root.and_then(|r| places.get(r).ok()).copied().unwrap_or_default();
+            let ear = ear.single().copied().unwrap_or_default();
+            let pulleys = root.transform_point(engine_at(&registry));
+            let (far_db, pan) = spatial_mix(pulleys - ear.translation(), ear.right().as_vec3(), ENGINE_NEAR_M);
             if let Some(mut instance) = instances.get_mut(voice.id()) {
-                instance.set_decibels(db, tween);
+                instance.set_decibels(db + far_db, tween.clone());
+                instance.set_panning(pan, tween);
             }
         }
         None => {

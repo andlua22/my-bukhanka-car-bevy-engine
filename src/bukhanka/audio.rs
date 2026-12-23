@@ -130,6 +130,14 @@ pub fn spatial_mix(to_source: Vec3, right: Vec3, ref_m: f32) -> (f32, f32) {
     (db, to_source.normalize_or_zero().dot(right) * 0.8)
 }
 
+/// The engine is at full level within this of the ear.
+pub const ENGINE_NEAR_M: f32 = 2.0;
+
+/// Where the engine's sound comes from, in the van's own frame.
+pub fn engine_at(registry: &BukhankaRegistry) -> Vec3 {
+    registry.part_centers.get("Part_UMZ417_Block").copied().unwrap_or(Vec3::new(0.0, 0.9, 1.2))
+}
+
 /// Every clip but the impacts', for the game to load and the tests to check.
 pub const CLIPS: [&str; 21] = [
     "umz417_idle.wav",
@@ -303,13 +311,13 @@ fn play_vehicle_loops(
 
     let root = registry.root.and_then(|r| places.get(r).ok()).copied().unwrap_or_default();
     let ear = ear.single().copied().unwrap_or_default();
-    let mix = |part: &str, fallback: Vec3, ref_m: f32| {
-        let at = root.transform_point(registry.part_centers.get(part).copied().unwrap_or(fallback));
-        spatial_mix(at - ear.translation(), ear.right().as_vec3(), ref_m)
+    let mix = |at: Vec3, ref_m: f32| {
+        spatial_mix(root.transform_point(at) - ear.translation(), ear.right().as_vec3(), ref_m)
     };
-    let (engine_db, engine_pan) = mix("Part_UMZ417_Block", Vec3::new(0.0, 0.9, 1.2), 2.0);
-    let (gear_db, gear_pan) = mix("Part_Drive_Gearbox_4Spd", Vec3::new(0.0, 0.7, 0.3), 2.0);
-    let (road_db, road_pan) = mix("", Vec3::ZERO, 3.0);
+    let gearbox = registry.part_centers.get("Part_Drive_Gearbox_4Spd").copied().unwrap_or(Vec3::new(0.0, 0.7, 0.3));
+    let (engine_db, engine_pan) = mix(engine_at(&registry), ENGINE_NEAR_M);
+    let (gear_db, gear_pan) = mix(gearbox, ENGINE_NEAR_M);
+    let (road_db, road_pan) = mix(Vec3::ZERO, 3.0);
 
     let missing = sim.misfire_count + u8::from(sim.sputtering);
     let dip = misfire_gain(missing, *beat);

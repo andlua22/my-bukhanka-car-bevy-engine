@@ -20,28 +20,17 @@ impl Rng32 {
     }
 }
 
-/// Removes DC offset, applies seamless wrap-around crossfade if `loop_fade > 0`, and normalizes peak cleanly.
-fn finalize_audio(samples: &mut [f32], loop_fade: usize, peak_target: f32) {
-    if samples.is_empty() {
-        return;
-    }
-    if loop_fade > 0 && loop_fade * 2 < samples.len() {
-        let len = samples.len();
-        let tail_copy: Vec<f32> = samples[(len - loop_fade)..].to_vec();
+/// Removes DC offset, makes a loop seamless and normalizes the peak. With `loop_fade > 0` the
+/// samples run that much past the end of the loop, and what runs past is faded into the start, so
+/// that the wrap carries the signal on.
+fn finalize_audio(samples: &mut Vec<f32>, loop_fade: usize, peak_target: f32) {
+    if loop_fade > 0 {
+        let len = samples.len() - loop_fade;
         for i in 0..loop_fade {
-            let w = i as f32 / loop_fade as f32;
-            // Equal-power-like smooth cosine fade from tail into head.
-            let c = 0.5 - 0.5 * (w * PI).cos();
-            samples[i] = tail_copy[i] * (1.0 - c) + samples[i] * c;
+            let c = 0.5 - 0.5 * (i as f32 / loop_fade as f32 * PI).cos();
+            samples[i] = samples[len + i] * (1.0 - c) + samples[i] * c;
         }
-        // Fade final tail cleanly into start value for zero-click wrap.
-        let head0 = samples[0];
-        let tail_trim = (loop_fade / 6).max(64).min(samples.len() / 8);
-        for i in 0..tail_trim {
-            let w = i as f32 / tail_trim as f32;
-            let idx = len - tail_trim + i;
-            samples[idx] = samples[idx] * (1.0 - w) + head0 * w;
-        }
+        samples.truncate(len);
     }
     // Strict zero-DC removal!
     let mean = samples.iter().copied().sum::<f32>() / samples.len() as f32;
@@ -142,13 +131,18 @@ fn workshop(dir: &Path) {
     // 1. UMZ-4178 2.4L OHV Inline-4 DEEP CHUNKY IDLE (4.0s @ 44.1 kHz, exact 112 firing cycles = 28 Hz / 840 RPM).
     let eng_len = (sr * 4) as usize;
     let mut eng = Vec::with_capacity(eng_len);
+    // The noise the next clip starts from, as if this one had no run past its end.
+    let mut after = 0;
     let mut lp1 = LowPass::new(260.0, srf);
     let mut lp2 = LowPass::new(420.0, srf);
     let mut intake_lp = LowPass::new(680.0, srf);
     let mut valve_lp = LowPass::new(1650.0, srf);
     let cyl_gain = [1.08_f32, 0.92, 1.03, 0.90];
     let cyl_jitter = [0.00_f32, 0.015, -0.010, 0.008];
-    for i in 0..eng_len {
+    for i in 0..eng_len + (sr / 8) as usize {
+        if i == eng_len {
+            after = rng.0;
+        }
         let t = i as f32 / srf;
         // Slow organic carb idle wobble (+/- 1.2%) locked to 4s integer cycles.
         let wobble = (TAU * 0.50 * t).sin() * 0.010 + (TAU * 1.25 * t).sin() * 0.005;
@@ -179,6 +173,7 @@ fn workshop(dir: &Path) {
         let warm = lp2.process(lp1.process(raw));
         eng.push((warm * 2.2 + tick).tanh());
     }
+    rng.0 = after;
     finalize_audio(&mut eng, (sr / 8) as usize, 0.78);
     write_wav_file(&dir.join("umz417_idle.wav"), sr, &eng);
 
@@ -188,7 +183,10 @@ fn workshop(dir: &Path) {
     let mut l_lp2 = LowPass::new(980.0, srf);
     let mut l_air = LowPass::new(1450.0, srf);
     let mut l_air_hp = 0.0_f32;
-    for i in 0..eng_len {
+    for i in 0..eng_len + (sr / 8) as usize {
+        if i == eng_len {
+            after = rng.0;
+        }
         let t = i as f32 / srf;
         let phase_all = t * 56.0;
         let cyl_idx = (phase_all.floor() as isize).rem_euclid(4) as usize;
@@ -209,6 +207,7 @@ fn workshop(dir: &Path) {
         let smooth = l_lp2.process(l_lp1.process(raw));
         load.push((smooth * 2.05).tanh());
     }
+    rng.0 = after;
     finalize_audio(&mut load, (sr / 8) as usize, 0.80);
     write_wav_file(&dir.join("umz417_load.wav"), sr, &load);
 
@@ -216,7 +215,10 @@ fn workshop(dir: &Path) {
     let st_len = (sr * 2) as usize;
     let mut st = Vec::with_capacity(st_len);
     let mut st_lp = LowPass::new(520.0, srf);
-    for i in 0..st_len {
+    for i in 0..st_len + (sr / 10) as usize {
+        if i == st_len {
+            after = rng.0;
+        }
         let t = i as f32 / srf;
         let stroke = (t * 4.0).fract();
         let lug = 0.26 + 0.74 * (1.0 - (-stroke * 10.0).exp()) * (-stroke * 2.8).exp();
@@ -226,6 +228,7 @@ fn workshop(dir: &Path) {
         let chug = st_lp.process(rng.next_signed()) * lug * 0.42;
         st.push(((pinion * lug + chug) * 1.45).tanh());
     }
+    rng.0 = after;
     finalize_audio(&mut st, (sr / 10) as usize, 0.72);
     write_wav_file(&dir.join("starter.wav"), sr, &st);
 
@@ -234,10 +237,14 @@ fn workshop(dir: &Path) {
     let mut rn = Vec::with_capacity(rn_len);
     let mut rn_lp1 = LowPass::new(2800.0, srf);
     let mut rn_lp2 = LowPass::new(1400.0, srf);
-    for _ in 0..rn_len {
+    for i in 0..rn_len + (sr / 4) as usize {
+        if i == rn_len {
+            after = rng.0;
+        }
         let raw = rng.next_signed();
         rn.push(rn_lp2.process(rn_lp1.process(raw)) * 0.9);
     }
+    rng.0 = after;
     finalize_audio(&mut rn, (sr / 4) as usize, 0.42);
     write_wav_file(&dir.join("rain.wav"), sr, &rn);
 
@@ -359,7 +366,7 @@ fn workshop(dir: &Path) {
 fn leak(dir: &Path) {
     let rate = 44_100_u32;
     let (mut seed, mut low, mut mean) = (0x2206_u32, 0.0_f32, 0.0_f32);
-    let mut samples: Vec<f32> = (0..rate * 2)
+    let mut samples: Vec<f32> = (0..rate * 2 + rate / 10)
         .map(|i| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let white = (seed >> 8) as f32 / (1_u32 << 23) as f32 - 1.0;
@@ -399,7 +406,7 @@ fn engine_high(dir: &Path) {
     let (mut body, mut body2, mut air) = (LowPass::new(1100.0, srf), LowPass::new(1900.0, srf), LowPass::new(2600.0, srf));
     let mut air_hp = 0.0_f32;
     let gain = [1.06_f32, 0.93, 1.03, 0.95];
-    let mut samples: Vec<f32> = (0..rate * 3)
+    let mut samples: Vec<f32> = (0..rate * 3 + 6615)
         .map(|i| {
             let t = i as f32 / srf;
             let firing = t * f0;
@@ -442,7 +449,7 @@ fn roll(dir: &Path, name: &str, seed: u32, rough: f32, smooth: f32, grain: f32) 
     let mut rng = Rng32(seed);
     let (mut top, mut bottom) = (LowPass::new(smooth, srf), LowPass::new(rough, srf));
     let mut knock = 0.0_f32;
-    let mut samples: Vec<f32> = (0..rate * 2)
+    let mut samples: Vec<f32> = (0..rate * 2 + rate / 10)
         .map(|_| {
             let white = rng.next_signed();
             let low = top.process(white);
