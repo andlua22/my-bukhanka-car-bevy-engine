@@ -5,9 +5,9 @@ use bevy::prelude::*;
 use super::assets::{BukhankaRegistry, DetachablePart, WheelCorner};
 use super::engine_sim::EngineSimState;
 use super::environment::terrain_height_at;
-use super::inventory::{HandsState, MechanicSfx};
+use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
 use super::surface::Surface;
-use super::wheels::{index_of, mount_world, spec_for, tyre_of};
+use super::wheels::{index_of, is_tyre, mount_world, rim_of, spec_for, tyre_of};
 
 /// What is actually bolted onto the rim. Winter is the default: the game is set in a cold yard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +81,8 @@ pub struct TireState {
     pub grip_multiplier: f32,
     pub installed: bool,
     pub compound: TireCompound,
+    /// The set of chains wrapped over the tyre, out of sight while it is on.
+    pub chains: Option<Entity>,
 }
 
 impl Default for TireState {
@@ -95,6 +97,7 @@ impl Default for TireState {
             grip_multiplier: 1.0,
             installed: true,
             compound: TireCompound::Winter,
+            chains: None,
         }
     }
 }
@@ -125,6 +128,11 @@ impl TireState {
         (self.compound, self.pressure_bar, self.tread_wear) = (compound, pressure_bar, tread_wear);
         (self.punctured, self.leak_rate_bar_s) = (punctured, leak_rate_bar_s);
         self.recompute_grip();
+    }
+
+    /// What meets the road.
+    pub fn tread(&self) -> TireCompound {
+        if self.chains.is_some() { TireCompound::Chains } else { self.compound }
     }
 
     pub fn flatness(&self) -> f32 {
@@ -284,7 +292,7 @@ impl Plugin for TirePhysicsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VehicleTiresState>()
             .add_systems(Startup, spawn_road_hazards)
-            .add_systems(Update, (attach_tire_components, shape_flat_tyres))
+            .add_systems(Update, (attach_tire_components, shape_flat_tyres, label_tyres))
             .add_systems(
                 FixedUpdate,
                 step_tire_hazards_and_wear.before(PhysicsSystems::First),
@@ -460,7 +468,7 @@ fn step_tire_hazards_and_wear(
             punctured: rolling && ts.punctured,
             tread_wear: ts.tread_wear,
             grip_multiplier: ts.grip_multiplier,
-            compound: ts.compound,
+            compound: ts.tread(),
             tyred,
         };
     }
@@ -498,6 +506,48 @@ fn step_tire_hazards_and_wear(
         if (rev_now - state.thump_phase_prev).abs() >= 1.0 {
             state.thump_phase_prev = rev_now;
             hands.push_sfx(MechanicSfx::TireThump);
+        }
+    }
+}
+
+/// The set of chains on the parts shelf.
+#[derive(Component)]
+pub struct ChainSet;
+
+/// Gives the shelf tyres what they are, and names every loose tyre after what it now is: tyres of
+/// one size change places, and the name has to follow the rubber.
+fn label_tyres(
+    mut commands: Commands,
+    registry: Res<BukhankaRegistry>,
+    rims: Query<&TireState>,
+    mut items: Query<(Entity, &mut PhysicalItem, Option<&Name>, Option<&DetachablePart>, Option<&Tyre>, Has<ChainSet>)>,
+) {
+    for (entity, mut item, name, part, shelf, chains) in &mut items {
+        let node = name.map_or("", Name::as_str);
+        if node == "Item_Spare_Chains" && !chains {
+            commands.entity(entity).insert(ChainSet);
+        }
+        let tyre = match (shelf, part) {
+            (Some(&tyre), _) => tyre,
+            (None, Some(part)) if is_tyre(&part.name) => {
+                let rim = registry.parts_by_name.get(&rim_of(&part.name)).and_then(|&e| rims.get(e).ok());
+                let Some(rim) = rim else { continue };
+                rim.tyre()
+            }
+            _ => {
+                let compound = match node {
+                    "Item_Spare_Tire_Summer" => TireCompound::Summer,
+                    "Item_Spare_Tire_Winter" => TireCompound::Winter,
+                    "Item_Spare_Tire_Studded" => TireCompound::Studded,
+                    _ => continue,
+                };
+                commands.entity(entity).insert(TireState { compound, tread_wear: 0.0, ..default() }.tyre());
+                continue;
+            }
+        };
+        let label = format!("{} Tyre{}", tyre.compound.label(), if tyre.punctured { " (punctured)" } else { "" });
+        if item.label != label {
+            item.label = label;
         }
     }
 }

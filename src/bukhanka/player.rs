@@ -1220,7 +1220,9 @@ fn update_interaction_raycast(
                     .get(cur)
                     .map(|t| {
                         format!(
-                            "Pressure {:.0}% ({:.2}/{:.1} bar){} | Wear {:.0}% | Foot Pump or Lug Wrench",
+                            "{}{} | Pressure {:.0}% ({:.2}/{:.1} bar){} | Wear {:.0}% | Foot Pump or Lug Wrench",
+                            t.compound.label(),
+                            if t.chains.is_some() { " + chains" } else { "" },
                             (t.pressure_bar / t.target_bar * 100.0).clamp(0.0, 100.0),
                             t.pressure_bar,
                             t.target_bar,
@@ -2288,6 +2290,7 @@ mod tests {
         };
         let pump = item(&mut node, "Item_FootPump", Vec3::new(0.12, 0.16, 0.30));
         item(&mut node, "Item_Spare_Tire_Summer", Vec3::new(0.23, 0.744, 0.744));
+        item(&mut node, "Item_Spare_Chains", Vec3::new(0.45, 0.20, 0.45));
         item(&mut node, "Item_Spare_SparkPlug", Vec3::new(0.066, 0.041, 0.02));
         for (jack, suffix) in [("Tool_BottleJack", ""), ("Tool_BottleJack_5T", "_5T")] {
             let body = item(&mut node, jack, Vec3::splat(0.18));
@@ -2447,6 +2450,69 @@ mod tests {
         assert!(r.hand().is_none() && r.installed(tyre));
         assert_eq!(r.app.world().get::<ChildOf>(tyre).unwrap().parent(), spare);
         assert_eq!(r.app.world().get::<PhysicalItem>(spare).unwrap().weight_kg, both);
+    }
+
+    #[test]
+    fn a_shelf_tyre_goes_onto_a_bare_rim_and_chains_over_it() {
+        use crate::bukhanka::tire_physics::{ChainSet, TireCompound, Tyre};
+        let mut r = Rig::with_mechanicals();
+        let (spare, own, root) = (r.part("Part_Wheel_Spare"), r.part("Part_Wheel_Tire_Spare"), r.root);
+        let origin = add_workshop(&mut r);
+        r.app.world_mut().entity_mut(spare).insert(TireState { installed: false, tread_wear: 0.6, ..default() });
+        let [summer, chains] = ["Item_Spare_Tire_Summer", "Item_Spare_Chains"].map(|n| named(&mut r, n));
+        let new = TireState { compound: TireCompound::Summer, tread_wear: 0.0, ..default() }.tyre();
+        r.app.world_mut().entity_mut(summer).insert(new);
+        r.app.world_mut().entity_mut(chains).insert(ChainSet);
+        let shift_click = |r: &mut Rig| {
+            r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+            r.click();
+        };
+        let aim_at_wheel = |r: &mut Rig| {
+            let at = r.global(spare).translation;
+            let local = r.global(r.root).to_matrix().inverse().transform_point3(at);
+            r.aim(r.root, local + ABOVE, local)
+        };
+        let on_tyre = SPARE + Vec3::new(0.0, 0.0, 0.30);
+        r.aim(root, on_tyre + ABOVE, on_tyre);
+        r.click();
+        put_down(&mut r);
+        aim_at_wheel(&mut r);
+        shift_click(&mut r);
+        r.run(3);
+        assert_eq!(r.hand(), Some(own));
+        put_down(&mut r);
+        // Both were put down in one place: move the tyre aside from its wheel.
+        let aside = r.global(spare).translation + Vec3::new(2.0, 0.0, 0.0);
+        r.app.world_mut().entity_mut(own).insert((Transform::from_translation(aside), Position(aside)));
+        r.run(3);
+        let lay = r.global(own).translation;
+
+        take(&mut r, origin, summer);
+        aim_at_wheel(&mut r);
+        r.click();
+        r.run(3);
+        assert!(r.hand().is_none() && r.installed(own), "the rim's own tyre is on");
+        let wheel = |r: &Rig| r.app.world().get::<TireState>(spare).unwrap().clone();
+        assert_eq!(wheel(&r).tyre(), new);
+        // What came off is the shelf tyre now, lying where the rim's own tyre lay.
+        let old = r.app.world().get::<Tyre>(summer).unwrap();
+        assert_eq!((old.compound, old.tread_wear), (TireCompound::Winter, 0.6));
+        assert!(r.global(summer).translation.xz().distance(lay.xz()) < 0.2);
+
+        // Their shelf is inside the test van's footprint: bring them out.
+        let clear = Vec3::new(-6.0, 1.0, 4.0);
+        r.app.world_mut().entity_mut(chains).insert((Transform::from_translation(clear), Position(clear)));
+        r.run(3);
+        take(&mut r, origin, chains);
+        aim_at_wheel(&mut r);
+        r.click();
+        assert!(r.hand().is_none());
+        assert_eq!((wheel(&r).chains, wheel(&r).tread()), (Some(chains), TireCompound::Chains));
+        aim_at_wheel(&mut r);
+        shift_click(&mut r);
+        assert_eq!(r.hand(), Some(chains));
+        assert_eq!(wheel(&r).tread(), TireCompound::Summer);
+        assert!(r.app.world().get::<ColliderDisabled>(chains).is_none());
     }
 
     #[test]
