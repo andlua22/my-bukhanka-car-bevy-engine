@@ -61,7 +61,8 @@ impl Default for AtmosControlState {
             fog_enabled: true,
             shadows_enabled: true,
             wetness: 0.0,
-            dirty: true,
+            // Nothing to apply at startup: the look file and the seeds already describe it.
+            dirty: false,
             hour_held: true,
         }
     }
@@ -96,28 +97,41 @@ impl Plugin for AtmosWeatherPlugin {
     }
 }
 
-fn seed_atmos_knobs() {
+/// The game's own look, for every knob that neither a saved look nor the editor has set.
+const LOOK_DEFAULTS: &[(&str, f32)] = &[
     // Disable auto water detection so oil/coolant spills aren't converted into rivers/lakes.
-    knobs::set("water.auto", Some(0.0));
-    knobs::set("water.guess", Some(0.0));
-    knobs::set("water.replace", Some(0.0));
+    ("water.auto", 0.0),
+    ("water.guess", 0.0),
+    ("water.replace", 0.0),
     // SSR off by default for stable forward performance across GPUs; SSAO & contact shadows on.
-    knobs::set("ssr.enabled", Some(0.0));
-    knobs::set("rain.shelter", Some(1.0));
-    knobs::set("time.latitude", Some(50.0));
-    knobs::set("time.hour", Some(10.5));
-    knobs::set("time.speed", Some(6.0));
-    knobs::set("clouds.quality", Some(2.0));
-    knobs::set("sky.cover", Some(0.28));
-    knobs::set("sky.brightness", Some(1.0));
-    knobs::set("fog.distance", Some(240.0));
-    knobs::set("shafts.strength", Some(0.85));
-    knobs::set("shadows.contact", Some(1.0));
-    knobs::set("shadows.distance", Some(110.0));
-    knobs::set("shadows.cascades", Some(4.0));
-    knobs::set("ssao.enabled", Some(1.0));
-    knobs::set("ssao.direct", Some(0.65));
-    knobs::set("ssao.contrast", Some(1.45));
+    ("ssr.enabled", 0.0),
+    ("rain.shelter", 1.0),
+    ("time.latitude", 50.0),
+    ("time.hour", 10.5),
+    ("time.speed", 6.0),
+    ("clouds.quality", 2.0),
+    ("sky.cover", 0.28),
+    ("sky.brightness", 1.0),
+    ("fog.distance", 240.0),
+    ("shafts.strength", 0.85),
+    ("shadows.contact", 1.0),
+    ("shadows.distance", 110.0),
+    ("shadows.cascades", 4.0),
+    ("ssao.enabled", 1.0),
+    ("ssao.direct", 0.65),
+    ("ssao.contrast", 1.45),
+];
+
+fn seed_atmos_knobs() {
+    seed_knobs(LOOK_DEFAULTS);
+}
+
+fn seed_knobs(defaults: &[(&str, f32)]) {
+    for &(name, value) in defaults {
+        if !knobs::is_set(name) {
+            knobs::set(name, Some(value));
+        }
+    }
 }
 
 pub fn apply_weather_preset(ctrl: &mut AtmosControlState, preset: WeatherPreset) {
@@ -281,5 +295,14 @@ mod tests {
         app.update();
         assert!(knobs::is_set("time.hour"), "a stopped clock keeps its hour");
         knobs::set("time.hour", None);
+    }
+
+    #[test]
+    fn seeds_leave_a_saved_look_alone() {
+        knobs::set("test.saved", Some(9.0));
+        seed_knobs(&[("test.saved", 1.0), ("test.unset", 2.0)]);
+        assert_eq!(knobs::get("test.saved", 0.0), 9.0);
+        assert_eq!(knobs::get("test.unset", 0.0), 2.0);
+        assert!(!AtmosControlState::default().dirty, "a preset would overwrite the look at startup");
     }
 }
