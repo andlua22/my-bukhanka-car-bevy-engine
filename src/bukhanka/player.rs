@@ -3196,6 +3196,11 @@ mod tests {
         let left = r.app.world_mut().spawn((pair, pair.item(), Transform::IDENTITY, Visibility::default())).id();
         r.app.world_mut().resource_mut::<HandsState>().off_hand = Some(left);
         assert_eq!(r.aim(root, eye, bolt).kind, InteractKind::Bolt);
+        // Loosening at an empty hole puts nothing into it.
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        assert!(!r.app.world().get::<BoltSocket>(socket).unwrap().occupied);
+        r.run(30);
         r.click();
         let state = |r: &Rig| {
             let b = r.app.world().get::<BoltSocket>(socket).unwrap();

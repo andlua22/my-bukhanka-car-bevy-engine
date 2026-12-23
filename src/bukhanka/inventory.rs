@@ -1786,7 +1786,9 @@ fn handle_mechanic_interactions(
     if target.kind == InteractKind::Bolt && let Some(b_ent) = target.entity {
         let tap_bolt = interact_tap || keys.just_pressed(KeyCode::KeyR);
         if tap_bolt {
-            let bolts_in_hand = held_kind_now == Some(WorkshopKind::Fastener) || hands.off_hand.is_some();
+            // One click too many while drawing a bolt out does not put one back from the left hand.
+            let bolts_in_hand =
+                held_kind_now == Some(WorkshopKind::Fastener) || (hands.off_hand.is_some() && !loosening_now);
             if bolts_in_hand && mq.bolts_q.get(b_ent).is_ok_and(|(b, _)| !b.occupied) {
                 fit_bolt(&mut commands, b_ent, &mut hands, &mut mq);
                 return;
