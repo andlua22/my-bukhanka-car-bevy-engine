@@ -1024,6 +1024,19 @@ fn update_interaction_raycast(
             .unwrap_or(first)
     });
 
+    // A slick lies a hair over what is lying in it: without the rag in hand the thing is meant.
+    let is_item = |e: Entity| rq.items_q.contains(e) || parents_q.iter_ancestors(e).any(|p| rq.items_q.contains(p));
+    let first_hit = first_hit.map(|first| {
+        if held_kind == Some(WorkshopKind::Rag) || !rq.spills_q.contains(first) {
+            return first;
+        }
+        let near = all_hits.iter().find(|h| h.entity == first).map_or(0.0, |h| h.distance);
+        all_hits
+            .iter()
+            .find(|h| h.distance <= near + 0.15 && is_item(h.entity))
+            .map_or(first, |h| h.entity)
+    });
+
     // A cab door's proxy spans its window. With the screwdriver in hand the pane behind it is meant.
     let pane_in_door = first_hit
         .filter(|_| !sim.driving_mode && held_kind == Some(WorkshopKind::Screwdriver))
@@ -3052,9 +3065,8 @@ mod tests {
         let [can, inside, spilt] = pour(&mut r, 0.0);
         assert!(can < -0.05 && inside > 0.0, "{can} {inside}");
         assert!((spilt / -can - 0.15).abs() < 1e-3, "without a funnel 15% runs off: {spilt} of {can}");
-        // Eight centimetres off the neck none of it goes in.
-        let [can, inside, spilt] = pour(&mut r, 0.08);
-        assert!(can < -0.05 && inside == 0.0 && (spilt + can).abs() < 1e-4, "{can} {inside} {spilt}");
+        // Eight centimetres off the neck, with the cap still named, nothing is tipped.
+        assert_eq!(pour(&mut r, 0.08), [0.0; 3]);
 
         // With the funnel stood in it the same aim is near enough, and nothing is lost.
         hold(&mut r, Some(WorkshopKind::Funnel));
@@ -3066,6 +3078,13 @@ mod tests {
         r.run(30);
         let [can, inside, spilt] = pour(&mut r, 0.08);
         assert!(can < -0.05 && (inside + can).abs() < 1e-4 && spilt == 0.0, "{can} {inside} {spilt}");
+        // So is its mouth, well over the neck.
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(jug);
+        r.aim(origin, at + Vec3::new(0.0, 0.8, 0.6), at + Vec3::new(0.06, 0.11, 0.0));
+        let before = litres(&mut r);
+        hold_button(&mut r, 30);
+        let after = litres(&mut r);
+        assert!(after[1] > before[1] && after[2] == before[2], "{before:?} {after:?}");
 
         // A full radiator takes no more, and nothing leaves the jug.
         r.app.world_mut().resource_mut::<VehicleFluids>().coolant_liters = 12.0;
@@ -3077,6 +3096,71 @@ mod tests {
         r.click();
         assert_eq!(r.hand(), Some(funnel));
         assert_eq!(r.app.world().resource::<VehicleFluids>().funnel_at, None);
+    }
+
+    #[test]
+    fn a_funnel_drops_out_of_a_filler_that_shuts_and_a_thing_in_a_slick_can_be_picked_up() {
+        use crate::bukhanka::fluids::{SpillDecal, puddle_radius, slick_scale};
+        let mut r = Rig::new();
+        let at = Vec3::new(-8.0, 1.0, 0.0);
+        let cap = r.app.world_mut().spawn((
+            FluidServicePoint { kind: ServicePointKind::RadiatorCap },
+            Sensor,
+            Collider::sphere(0.13),
+            CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+            Transform::from_translation(at),
+        )).id();
+        let origin = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default())).id();
+        r.run(3);
+        hold(&mut r, Some(WorkshopKind::Funnel));
+        let funnel = r.hand().unwrap();
+        let t = r.aim(origin, at + Vec3::new(0.0, 0.8, 0.6), at);
+        assert_eq!(t.entity, Some(cap), "{t:?}");
+        r.click();
+        assert!(r.app.world().get::<ChildOf>(funnel).is_some());
+
+        // The radiator comes off.
+        let radiator = r.app.world_mut().spawn(DetachablePart {
+            name: "Part_UMZ417_Radiator".to_owned(),
+            module: VehicleModule::EngineUmz417,
+            installed: false,
+            required_bolts: Vec::new(),
+            mass_kg: 10.0,
+            mount_parent: None,
+            mount_local_tf: Transform::IDENTITY,
+        }).id();
+        r.app.world_mut().resource_mut::<BukhankaRegistry>().parts_by_name.insert("Part_UMZ417_Radiator".to_owned(), radiator);
+        r.run(3);
+        let world = r.app.world();
+        assert_eq!(world.resource::<VehicleFluids>().funnel_at, None);
+        assert!(world.get::<ChildOf>(funnel).is_none() && world.get::<RigidBody>(funnel) == Some(&RigidBody::Dynamic));
+        assert_eq!(world.get::<PhysicalItem>(funnel).unwrap().stowed_in, None);
+
+        // A wrench lying in a slick is what the crosshair names; the rag still names the slick.
+        let floor = Vec3::new(-12.0, 0.0, 0.0);
+        let radius = puddle_radius(1.0);
+        let slick = r.app.world_mut().spawn((
+            SpillDecal { kind: FluidKind::MotorOil, litres: 1.0, radius, aspect: 1.0 },
+            Sensor,
+            Collider::cylinder(0.54, 0.025),
+            CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+            Transform::from_translation(floor + Vec3::Y * 0.01).with_scale(slick_scale(radius, 1.0)),
+        )).id();
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = None;
+        hold(&mut r, Some(WorkshopKind::Wrench(10)));
+        let wrench = r.hand().unwrap();
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = None;
+        r.app.world_mut().entity_mut(wrench).insert((
+            RigidBody::Static,
+            Collider::cuboid(0.2, 0.02, 0.04),
+            CollisionLayers::new(SimLayer::Item, [SimLayer::Player]),
+            Transform::from_translation(floor + Vec3::Y * 0.01),
+        ));
+        r.run(3);
+        let eye = floor + Vec3::new(0.0, 1.0, 0.6);
+        assert_eq!(r.aim(origin, eye, floor).entity, Some(wrench));
+        hold(&mut r, Some(WorkshopKind::Rag));
+        assert_eq!(r.aim(origin, eye, floor).entity, Some(slick));
     }
 
     #[test]

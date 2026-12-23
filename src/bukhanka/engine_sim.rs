@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 
 use super::engine_heat::{
-    CRANK_PARTS, Cooling, GASKET_SECONDS, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, oil_pressure_bar,
+    CRANK_PARTS, Cooling, FIRST_TO_STARVE, GASKET_SECONDS, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, oil_pressure_bar,
     seized,
 };
 use super::assets::{
@@ -469,8 +469,23 @@ fn step_umz417_engine(
     let whole = crank.iter().all(Option::is_some);
     sim.seized = seized(sim.seized, crank);
 
+    // Fitted nowhere, a part of the van; one the game never had is not missed.
+    let taken_off = |name: &str| {
+        registry
+            .parts_by_name
+            .get(name)
+            .and_then(|e| parts_q.get(*e).ok())
+            .is_some_and(|(p, _)| !p.installed)
+    };
+    let tank_off = match fluids.fuel_valve {
+        FuelTankSelect::Left => taken_off("Part_Fuel_Tank_Left"),
+        FuelTankSelect::Right => taken_off("Part_Fuel_Tank_Right"),
+        FuelTankSelect::Off => false,
+    };
+    let no_gasket = taken_off("Part_UMZ417_HeadGasket");
+
     sim.missing_reason = if sim.seized {
-        "ENGINE SEIZED! It needs new pistons and connecting rods.".to_owned()
+        "ENGINE SEIZED! Cylinder 4 needs a new piston and connecting rod.".to_owned()
     } else if reversed {
         "Battery is connected backwards!".to_owned()
     } else if !has_battery {
@@ -485,11 +500,13 @@ fn step_umz417_engine(
         "Missing or burnt Distributor Rotor!".to_owned()
     } else if !whole {
         "Missing pistons or connecting rods!".to_owned()
+    } else if no_gasket {
+        "Missing Head Gasket!".to_owned()
     } else if !has_carb || !has_fuel_pump {
         "Missing Carburetor K-151 / Fuel Pump!".to_owned()
     } else if part_cond("Part_UMZ417_FuelFilter").is_none_or(|c| c < FUEL_FILTER_BLOCKED) {
         "Missing or completely clogged Fuel Filter!".to_owned()
-    } else if fluids.active_fuel_liters() <= 0.02 {
+    } else if tank_off || fluids.active_fuel_liters() <= 0.02 {
         format!("No fuel ({})!", fluids.fuel_valve.label())
     } else if missing_sparks >= 3 {
         "Too many missing/worn spark plugs or HV wires!".to_owned()
@@ -580,7 +597,7 @@ fn step_umz417_engine(
             let lps = (0.00028 + (sim.rpm / 4500.0) * 0.0018)
                 * (0.85 + sim.throttle * 1.4 + sim.choke * 0.35)
                 * (1.0 + 0.35 * sim.mixture_rich);
-            if !fluids.consume_active_fuel(lps * dt) {
+            if tank_off || !fluids.consume_active_fuel(lps * dt) {
                 sim.running = false;
             }
 
@@ -593,7 +610,7 @@ fn step_umz417_engine(
             let wear = bearing_wear_per_s(pressure, sim.rpm);
             sim.oil_knocking = wear > 0.0 || fluids.oil_liters < 0.8;
             if wear > 0.0 {
-                for name in CRANK_PARTS {
+                for name in FIRST_TO_STARVE {
                     if let Some(&e) = registry.parts_by_name.get(name)
                         && let Ok((_, Some(mut c))) = parts_q.get_mut(e)
                     {

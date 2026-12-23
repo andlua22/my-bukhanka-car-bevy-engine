@@ -3,9 +3,10 @@
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
+use my_golf_4_car::bukhanka::orders::{OrdersState, shop_price};
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, HingeKind, HingePart, VehicleModule};
 use my_golf_4_car::bukhanka::engine_heat::{
-    Cooling, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, heat_torque_factor, oil_pressure_bar, seized,
+    CRANK_PARTS, Cooling, FIRST_TO_STARVE, bearing_wear_per_s, boil_off_lps, coolant_step, gasket_heat_s, heat_torque_factor, oil_pressure_bar, seized,
 };
 use avian3d::prelude::ColliderDisabled;
 use my_golf_4_car::bukhanka::fluids::{
@@ -108,6 +109,74 @@ fn draining_onto_the_floor_and_over_a_full_pan_loses_nothing() {
             None => assert!((spilt - 4.8).abs() < 0.001, "{spilt}"),
         }
     }
+}
+
+fn drip(app: &mut App, kind: FluidKind, at: Vec3, volume_l: f32) {
+    let drop = FluidDroplet { kind, vel: Vec3::ZERO, volume_l, age: 0.0 };
+    app.world_mut().spawn((drop, Transform::from_translation(at)));
+}
+
+#[test]
+fn with_every_slick_in_use_a_new_one_keeps_its_own_fluid_and_no_slick_slides() {
+    let mut app = yard();
+    let before = everything(&mut app);
+    for i in 0..24 {
+        drip(&mut app, FluidKind::MotorOil, Vec3::new(3.0 * i as f32, 0.05, 40.0), 0.01 * (i + 1) as f32);
+    }
+    run(&mut app, 1.0);
+    let slicks = |app: &mut App| -> Vec<(FluidKind, f32, Vec3)> {
+        app.world_mut().query::<(&SpillDecal, &Transform)>().iter(app.world()).map(|(s, t)| (s.kind, s.litres, t.translation)).collect()
+    };
+    let laid = slicks(&mut app);
+    assert_eq!(laid.len(), 24);
+    let poured = laid.iter().map(|s| s.1).sum::<f32>();
+    drip(&mut app, FluidKind::Coolant, Vec3::new(0.0, 0.05, -30.0), 0.5);
+    run(&mut app, 1.0);
+    let now = slicks(&mut app);
+    assert_eq!(now.len(), 24);
+    let coolant: Vec<_> = now.iter().filter(|s| s.0 == FluidKind::Coolant).collect();
+    assert_eq!(coolant.len(), 1);
+    assert!((coolant[0].1 - 0.5).abs() < 1e-4 && (coolant[0].2.z + 30.0).abs() < 0.01, "{coolant:?}");
+    // The oil is all still oil, and every slick of it lies where it lay.
+    let oil: Vec<_> = now.iter().filter(|s| s.0 == FluidKind::MotorOil).collect();
+    assert!((oil.iter().map(|s| s.1).sum::<f32>() - poured).abs() < 1e-4);
+    for s in oil {
+        assert!(laid.iter().any(|l| l.2.distance(s.2) < 1e-5), "{:?} moved", s.2);
+    }
+    assert!((everything(&mut app) - before - poured - 0.5).abs() < 0.001);
+}
+
+#[test]
+fn a_pan_is_named_for_what_it_mostly_holds() {
+    let mut app = yard();
+    let pan = pan(&mut app, 0.0);
+    let over = Vec3::new(0.045, -1.50, 0.88);
+    let kind = |app: &App| app.world().get::<FluidContainer>(pan).unwrap().kind;
+    let add = |app: &mut App, what, litres| {
+        drip(app, what, over, litres);
+        run(app, 0.5);
+    };
+    add(&mut app, FluidKind::Coolant, 0.2);
+    assert_eq!(kind(&app), FluidKind::Coolant);
+    add(&mut app, FluidKind::MotorOil, 4.0);
+    assert_eq!(kind(&app), FluidKind::MotorOil);
+    add(&mut app, FluidKind::Coolant, 0.01);
+    assert_eq!(kind(&app), FluidKind::MotorOil);
+    add(&mut app, FluidKind::Coolant, 4.2);
+    assert_eq!(kind(&app), FluidKind::Coolant);
+}
+
+#[test]
+fn a_dry_engine_can_be_repaired_from_the_money_a_new_game_starts_with() {
+    let bill = shop_price("Item_Spare_Piston").unwrap() + shop_price("Item_Spare_ConRod").unwrap();
+    assert!(bill <= OrdersState::default().money_uah, "{bill}");
+    let mut fitted = [Some(1.0); 8];
+    for name in FIRST_TO_STARVE {
+        fitted[CRANK_PARTS.iter().position(|&p| p == name).unwrap()] = Some(0.0);
+    }
+    assert!(seized(false, fitted));
+    // The two new ones, and it turns again.
+    assert!(!seized(true, [Some(1.0); 8]));
 }
 
 #[test]
@@ -371,7 +440,7 @@ fn the_oil_filler_and_dipstick_wait_for_the_doghouse_to_be_open() {
     registry.parts_by_name.insert("Part_Fuel_Tank_Right".to_owned(), tank);
     use ServicePointKind::{FuelFillerRight, OilDipstick, OilFiller, RadiatorCap};
     let points = [OilFiller, OilDipstick, RadiatorCap, FuelFillerRight]
-        .map(|kind| app.world_mut().spawn(FluidServicePoint { kind }).id());
+        .map(|kind| app.world_mut().spawn((FluidServicePoint { kind }, Transform::default())).id());
     let shut = |app: &mut App| {
         run(app, 0.1);
         points.map(|p| app.world().get::<ColliderDisabled>(p).is_some())

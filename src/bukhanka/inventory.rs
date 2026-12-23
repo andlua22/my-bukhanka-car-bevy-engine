@@ -19,7 +19,7 @@ use super::flexible_wiring::{
 use super::impact_audio::QuietFor;
 use super::fluids::{
     CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE,
-    RAG_L, SpillDecal, VehicleFluids, pour_amount, puddle_radius, ray_miss, slick_scale, spawn_fluid_droplet, wipe_litres,
+    FUNNEL_MOUTH_M, FUNNEL_STEM_M, RAG_L, SpillDecal, VehicleFluids, pour_amount, puddle_radius, ray_miss, slick_scale, spawn_fluid_droplet, wipe_litres,
     spawn_pour_stream,
 };
 use super::gearbox_sim::{case_bolt_prefix, 
@@ -1765,7 +1765,11 @@ fn handle_mechanic_interactions(
             .filter(|(_, p, at, off)| !off && p.kind.takes().is_some() && eye.y > at.translation().y + 0.1)
             .filter_map(|(_, p, at, _)| {
                 let funnel = fluids.funnel_at.is_some_and(|(k, _)| k == p.kind);
-                let miss = ray_miss(eye, fwd, at.translation(), 2.2)?;
+                let mut miss = ray_miss(eye, fwd, at.translation(), 2.2)?;
+                // What is aimed at with a funnel in is its mouth.
+                if funnel && let Some(mouth) = ray_miss(eye, fwd, at.translation() + Vec3::Y * FUNNEL_MOUTH_M, 2.2) {
+                    miss = miss.min(mouth);
+                }
                 (miss <= if funnel { FUNNEL_CATCH_M } else { CATCH_M }).then_some((p.kind, at.translation(), funnel, miss))
             })
             .min_by(|a, b| a.3.total_cmp(&b.3));
@@ -1796,6 +1800,9 @@ fn handle_mechanic_interactions(
                 // The stream into the neck, seen and nothing more.
                 spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, 0.0);
             }
+        } else if target.kind == InteractKind::FluidPoint {
+            // The crosshair names a filler but the spout is not over it: nothing is tipped.
+            hands.notify("Hold the spout over the neck: aim at its middle.");
         } else if flowing {
             taken = pour_amount(rate, dt, cont.liters, f32::INFINITY);
             spawn_pour_stream(&mut commands, fluid_assets.as_ref(), kind, spout, fwd, taken);
@@ -2657,7 +2664,9 @@ fn handle_mechanic_interactions(
                     && let Ok(van) = mq.globals_q.get(root)
                 {
                     let van = van.compute_transform();
-                    let local = Transform::from_translation(van.rotation.inverse() * (at - van.translation));
+                    // Its stem goes down the neck.
+                    let seat = at - Vec3::Y * FUNNEL_STEM_M;
+                    let local = Transform::from_translation(van.rotation.inverse() * (seat - van.translation));
                     stow(&mut commands, funnel, root, 0, local);
                     if let Ok((mut item, ..)) = mq.items_q.get_mut(funnel) {
                         item.stowed_in = Some(root);

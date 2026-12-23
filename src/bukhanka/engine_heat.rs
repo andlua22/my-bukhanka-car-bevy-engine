@@ -49,6 +49,9 @@ pub const CRANK_PARTS: [&str; 8] = [
     "Part_UMZ417_ConRod_4",
 ];
 
+/// The big end furthest from the pump starves first: its piston and rod are what a dry engine ruins.
+pub const FIRST_TO_STARVE: [&str; 2] = ["Part_UMZ417_Piston_4", "Part_UMZ417_ConRod_4"];
+
 /// What the coolant temperature depends on.
 #[derive(Debug, Clone, Copy)]
 pub struct Cooling {

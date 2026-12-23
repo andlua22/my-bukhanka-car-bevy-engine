@@ -1,6 +1,8 @@
 use avian3d::prelude::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::Image;
+use std::collections::HashMap;
+
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
@@ -657,12 +659,14 @@ pub(crate) fn gate_service_points(
     mut commands: Commands,
     registry: Res<BukhankaRegistry>,
     parts_q: Query<(&DetachablePart, Option<&HingePart>)>,
-    points_q: Query<(Entity, &FluidServicePoint, Has<ColliderDisabled>)>,
+    points_q: Query<(Entity, &FluidServicePoint, Has<ColliderDisabled>, &GlobalTransform)>,
+    mut fluids: ResMut<VehicleFluids>,
+    mut items: Query<&mut super::inventory::PhysicalItem>,
 ) {
     let part = |name: &str| registry.parts_by_name.get(name).and_then(|&e| parts_q.get(e).ok());
     let covered = part("Part_Body_EngineDoghouse")
         .is_some_and(|(p, hinge)| p.installed && hinge.is_none_or(|h| !h.is_open));
-    for (ent, point, disabled) in &points_q {
+    for (ent, point, disabled, at) in &points_q {
         let (name, under_cover) = match point.kind {
             ServicePointKind::OilDipstick => ("Part_UMZ417_Dipstick", true),
             ServicePointKind::OilFiller => ("Part_UMZ417_ValveCover", true),
@@ -672,6 +676,15 @@ pub(crate) fn gate_service_points(
             ServicePointKind::WasteDrum => continue,
         };
         let shut = part(name).is_some_and(|(p, _)| !p.installed) || (under_cover && covered);
+        // A funnel cannot be reached in a filler that is shut, so it drops out.
+        if shut && let Some((_, funnel)) = fluids.funnel_at.filter(|&(k, _)| k == point.kind) {
+            fluids.funnel_at = None;
+            if let Ok(mut item) = items.get_mut(funnel) {
+                item.stowed_in = None;
+            }
+            commands.entity(funnel).remove::<(ChildOf, super::storage::Stowed)>();
+            super::detach::let_go(&mut commands, funnel, Transform::from_translation(at.translation() + Vec3::Y * 0.15));
+        }
         if shut != disabled {
             if shut {
                 commands.entity(ent).insert(ColliderDisabled);
@@ -730,10 +743,16 @@ fn leak_rates<'a>(
         + lost_with("Part_UMZ417_OilPan", 0.6);
     let coolant = coolant as f32 * 0.015 + lost_with("Part_UMZ417_Radiator", 0.18) + open_hoses as f32 * 0.12;
     let pumped = pump as f32 * 0.009 + lost_with("Part_UMZ417_FuelPump_Mech", 0.03);
-    let tank = |straps: u32, side: FuelTankSelect| {
-        straps as f32 * 0.009 + if drawn == side { pumped } else { 0.0 }
+    // A tank that is off takes its fuel with it: nothing runs out where it was.
+    let tank = |straps: u32, side: FuelTankSelect, part: &str| {
+        if off(part) { 0.0 } else { straps as f32 * 0.009 + if drawn == side { pumped } else { 0.0 } }
     };
-    [oil, coolant, tank(left, FuelTankSelect::Left), tank(right, FuelTankSelect::Right)]
+    [
+        oil,
+        coolant,
+        tank(left, FuelTankSelect::Left, "Part_Fuel_Tank_Left"),
+        tank(right, FuelTankSelect::Right, "Part_Fuel_Tank_Right"),
+    ]
 }
 
 /// A falling drop. It is there with or without anything to draw it with.
@@ -791,7 +810,9 @@ fn tick_fluid_leaks_and_streams(
     (fluids.oil_leak_rate_lps, fluids.coolant_leak_rate_lps, fluids.fuel_leak_rate_lps) =
         (oil_lps, coolant_lps, left_lps + right_lps);
     let part_of = |name: &str| registry.parts_by_name.get(name).copied();
-    if part_of("Part_UMZ417_HeadGasket").and_then(|e| cond_q.get(e).ok()).is_some_and(|c| c.condition <= 0.0) {
+    if !off("Part_UMZ417_HeadGasket")
+        && part_of("Part_UMZ417_HeadGasket").and_then(|e| cond_q.get(e).ok()).is_some_and(|c| c.condition <= 0.0)
+    {
         fluids.coolant_leak_rate_lps += BLOWN_GASKET_LPS;
     }
     // With the plug slack or out, the oil leaves where the plug sits.
@@ -931,6 +952,9 @@ pub fn litres_at_radius(radius: f32) -> f32 {
     std::f32::consts::PI * radius * radius * PUDDLE_DEPTH_M * 1000.0
 }
 
+/// How much of the funnel goes down the neck, and how far over it the mouth then stands.
+pub const FUNNEL_STEM_M: f32 = 0.10;
+pub const FUNNEL_MOUTH_M: f32 = 0.11;
 /// Litres one rag holds.
 pub const RAG_L: f32 = 1.5;
 /// How fast wiping draws in the edge of a slick, m/s.
@@ -977,10 +1001,12 @@ fn simulate_droplets_and_puddles(
     mut commands: Commands,
     time: Res<Time>,
     mut drops: Query<(Entity, &mut FluidDroplet, &mut Transform)>,
-    mut pans: Query<(&GlobalTransform, &mut FluidContainer), With<OilDrainPanMarker>>,
-    mut puddles: Query<(&mut SpillDecal, &mut Transform), Without<FluidDroplet>>,
+    mut pans: Query<(Entity, &GlobalTransform, &mut FluidContainer), With<OilDrainPanMarker>>,
+    mut puddles: Query<(Entity, &mut SpillDecal, &mut Transform), Without<FluidDroplet>>,
     assets: Res<FluidAssets>,
     mut puddle_counter: Local<u32>,
+    // Litres in each pan of something other than what it is named for.
+    mut odd: Local<HashMap<Entity, f32>>,
 ) {
     let dt = time.delta_secs();
     // What reaches the floor this frame, run together before any slick is looked for: one spawned
@@ -1006,7 +1032,7 @@ fn simulate_droplets_and_puddles(
 
         // Into a drain pan the drop has passed through the mouth of on this step.
         let mut caught = false;
-        for (pan_gtf, mut pan) in &mut pans {
+        for (pan_ent, pan_gtf, mut pan) in &mut pans {
             // A pan on its side or upside down holds nothing.
             if pan_gtf.up().y < 0.5 {
                 continue;
@@ -1016,8 +1042,16 @@ fn simulate_droplets_and_puddles(
             if horiz < 0.25 && at.y <= pp.y + 0.14 && above >= pp.y - 0.06 {
                 let take = drop.volume_l.min(pan.max_liters - pan.liters).max(0.0);
                 if take > 0.0 {
-                    pan.kind = drop.kind;
+                    let other = odd.entry(pan_ent).or_default();
+                    if pan.liters <= 0.001 {
+                        (pan.kind, *other) = (drop.kind, 0.0);
+                    } else if pan.kind != drop.kind {
+                        *other += take;
+                    }
                     pan.liters += take;
+                    if *other * 2.0 > pan.liters {
+                        (pan.kind, *other) = (drop.kind, pan.liters - *other);
+                    }
                 }
                 // What does not fit runs over the rim.
                 land(drop.kind, at.x, at.z, drop.volume_l - take);
@@ -1035,23 +1069,18 @@ fn simulate_droplets_and_puddles(
     }
 
     let mut count = puddles.iter().count();
+    // Slicks folded away this frame: the query still holds them.
+    let mut gone: Vec<Entity> = Vec::new();
     for (kind, at, litres) in landed {
-        // The nearest slick of this fluid that is close enough; with no room for another, the
-        // nearest one there is.
-        let near = |same_kind: bool, within: f32| {
-            puddles
-                .iter()
-                .filter(|(spill, ptf)| (!same_kind || spill.kind == kind) && ptf.translation.distance(at) < within)
-                .map(|(_, ptf)| ptf.translation)
-                .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
-        };
-        let home = near(true, PUDDLE_MERGE_M).or_else(|| {
-            (count >= PUDDLES_MAX)
-                .then(|| near(true, f32::INFINITY).or_else(|| near(false, f32::INFINITY)))
-                .flatten()
-        });
+        // The nearest slick of this fluid that is close enough to run into.
+        let home = puddles
+            .iter()
+            .filter(|(e, spill, ptf)| !gone.contains(e) && spill.kind == kind && ptf.translation.distance(at) < PUDDLE_MERGE_M)
+            .map(|(e, _, ptf)| (e, ptf.translation.distance(at)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| e);
         if let Some(home) = home
-            && let Some((mut spill, mut ptf)) = puddles.iter_mut().find(|(_, ptf)| ptf.translation == home)
+            && let Ok((_, mut spill, mut ptf)) = puddles.get_mut(home)
         {
             spill.litres += litres;
             spill.radius = puddle_radius(spill.litres);
@@ -1061,6 +1090,30 @@ fn simulate_droplets_and_puddles(
             ptf.translation.x = ptf.translation.x.lerp(at.x, share);
             ptf.translation.z = ptf.translation.z.lerp(at.z, share);
             continue;
+        }
+        // With no room for another, the smallest slick that has a like one is poured into that one,
+        // which stays where it is.
+        if count >= PUDDLES_MAX {
+            let live = || puddles.iter().filter(|(e, ..)| !gone.contains(e));
+            let fold = live()
+                .filter_map(|(e, spill, ptf)| {
+                    let like = live()
+                        .filter(|(other, s, _)| *other != e && s.kind == spill.kind)
+                        .map(|(other, _, o)| (other, o.translation.distance(ptf.translation)))
+                        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+                    Some((e, like.0, spill.litres))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((small, like, extra)) = fold
+                && let Ok((_, mut spill, mut ptf)) = puddles.get_mut(like)
+            {
+                spill.litres += extra;
+                spill.radius = puddle_radius(spill.litres);
+                ptf.scale = slick_scale(spill.radius, spill.aspect);
+                commands.entity(small).despawn();
+                gone.push(small);
+                count -= 1;
+            }
         }
         count += 1;
         let id = *puddle_counter;
@@ -1144,6 +1197,8 @@ mod tests {
         tight.tightness = 1.0;
         assert_eq!(leak_rates(1.0, FuelTankSelect::Left, &[tight], on), [0.0; 4]);
         let without = |part: &str| leak_rates(1.0, FuelTankSelect::Left, [], |n| n == part);
+        let left_off = [slack("Socket_Bolt_M8_TankStrap_L_01"), slack("Socket_Bolt_M8_FuelPump_01")];
+        assert_eq!(leak_rates(1.0, FuelTankSelect::Left, &left_off, |n| n == "Part_Fuel_Tank_Left"), [0.0; 4]);
         for (part, lost) in [
             ("Part_UMZ417_DrainPlug", [0.14, 0.0, 0.0, 0.0]),
             ("Part_UMZ417_OilFilter_Cartridge", [0.06, 0.0, 0.0, 0.0]),
