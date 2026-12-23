@@ -190,9 +190,10 @@ impl VehicleTiresState {
 /// Steering angle that flat tyres add, rad; `flat` is `[FL, FR, RL, RR]`, each 0 at full
 /// pressure and 1 at none.
 pub fn steering_pull(flat: [f32; 4], speed_abs: f32) -> f32 {
-    // Flat left (+X) pulls steering left (+steer_angle); flat right (-X) pulls right (-steer_angle).
+    // A positive steering angle turns the nose to +X. The left-hand wheels of `wheels.rs` sit at
+    // -X, so a flat one there steers negative.
     let [fl, fr, rl, rr] = flat;
-    ((fl + rl * 0.45) - (fr + rr * 0.45)) * 0.24 * (speed_abs / 8.0).clamp(0.0, 1.0)
+    ((fr + rr * 0.45) - (fl + rl * 0.45)) * 0.24 * (speed_abs / 8.0).clamp(0.0, 1.0)
 }
 
 /// Marker on physical sharp-rock / nail hazards scattered along the off-road dirt track.
