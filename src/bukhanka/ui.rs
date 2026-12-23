@@ -1054,7 +1054,7 @@ fn setup_ui(
                 .with_children(|cg| {
                     let cards = [
                         ("MOVEMENT & CAMERA", "WASD: Walk / Strafe\nShift: Sprint  |  C / Ctrl: Crouch\nSpace: Jump\nMouse / Arrows: Look\nRMB (Hold): Zoom / Drag Look\nTab / Esc: Menu"),
-                        ("MECHANIC & TOOLS", "E / LMB: Use, Pickup, Bolt, Unplug\nShift + E/LMB: Loosen Bolt / Reverse\nQ: Drop held item  |  Shift+Q: Toss\nF: Pack/Unpack or Enter Cab\nB: Wear / Place Backpack"),
+                        ("MECHANIC & TOOLS", "E / LMB: Use, Pickup, Bolt, Unplug\nShift + E/LMB: Loosen Bolt / Reverse\nQ: Drop held item  |  Shift+Q: Toss\nF: Pack/Unpack or Enter Cab\nB: Wear / Place Backpack\nH: Socket off the ratchet"),
                         ("FLUIDS & TIRES", "Hold LMB / R: Pour Oil/Coolant/Fuel\nG (at Bottle Jack): Pump / Lower Axle\nCross Lug Wrench: Remove 5 Lug Nuts\nFoot Pump: Patch & Inflate Tires\nShop Rag: Wipe Floor Spills"),
                         ("DRIVING & 4×4 CAB", "F: Enter / Exit Cab (left door)\nI: Ignition  |  Hold X: Starter\nQ / E: Shift Gear (R/N/1–4)\nT: 2WD / 4WD H / 4WD L\nV: Fuel Tank L/R  |  Space: Handbrake\nL: Headlights  |  Z/C: Choke"),
                     ];

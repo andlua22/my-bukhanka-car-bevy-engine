@@ -33,7 +33,10 @@ use super::detach::{
 use super::body_layout::DoorwayCollider;
 use super::hands::{CarryClass, Dragged, carry, drag_heavy, let_go_of_drag, start_drag};
 use super::messages::{PartDetached, PartInstalled};
-use super::wrench::{STROKE_S, ToolAnchors, ToolStroke, bolt_mesh_pose, work_the_tool};
+use super::wrench::{
+    Fit, FittedSocket, STROKE_S, ToolAnchors, ToolStroke, bolt_mesh_pose, drop_socket, fit_socket, take_socket_off,
+    tool_fits, work_the_tool,
+};
 use super::shelf_items::{RestPose, ShopDisplay, ShopState, SpawnedId, deliver, rest_pose, shelf_item};
 use super::tire_physics::{ChainSet, FootPumpProp, Tyre};
 use super::wheels::{index_of, is_tyre, is_wheel, rim_of, tyre_of};
@@ -88,7 +91,8 @@ impl JackKind {
 pub enum WorkshopKind {
     Toolbox,
     Wrench(u8),
-    Ratchet,
+    /// With the size of the socket on its drive.
+    Ratchet(Option<u8>),
     Socket(u8),
     Screwdriver,
     SparkPlugWrench,
@@ -407,6 +411,7 @@ impl Plugin for PhysicalInventoryPlugin {
                     handle_mechanic_interactions,
                     super::detach::refit_loose_wheels,
                     handle_drop_pack_backpack_keys,
+                    take_socket_off,
                     weigh_containers,
                     update_carried_weight,
                 )
@@ -435,7 +440,7 @@ fn classify_workshop_item(name: &str) -> (WorkshopKind, f32, f32, ItemSizeClass,
         "Tool_Wrench_13mm" => (WorkshopKind::Wrench(13), 0.20, 0.28, ItemSizeClass::Small, None),
         "Tool_Wrench_17mm" => (WorkshopKind::Wrench(17), 0.32, 0.42, ItemSizeClass::Small, None),
         "Tool_Wrench_19mm" => (WorkshopKind::Wrench(19), 0.42, 0.52, ItemSizeClass::Small, None),
-        "Tool_Ratchet_Handle" => (WorkshopKind::Ratchet, 0.55, 0.50, ItemSizeClass::Small, None),
+        "Tool_Ratchet_Handle" => (WorkshopKind::Ratchet(None), 0.55, 0.50, ItemSizeClass::Small, None),
         "Tool_Socket_10mm" => (WorkshopKind::Socket(10), 0.08, 0.12, ItemSizeClass::Small, None),
         "Tool_Socket_13mm" => (WorkshopKind::Socket(13), 0.11, 0.14, ItemSizeClass::Small, None),
         "Tool_Socket_17mm" => (WorkshopKind::Socket(17), 0.15, 0.18, ItemSizeClass::Small, None),
@@ -730,7 +735,7 @@ fn held_transform(cam_q: &Query<&GlobalTransform, With<super::player::PlayerCame
 fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
     match kind {
         // Hand wrenches & ratchet held naturally forward-left toward crosshair like a real mechanic!
-        WorkshopKind::Wrench(_) | WorkshopKind::Ratchet | WorkshopKind::OilFilterWrench => (
+        WorkshopKind::Wrench(_) | WorkshopKind::Ratchet(_) | WorkshopKind::OilFilterWrench => (
             Vec3::new(0.24, -0.18, -0.44),
             Quat::from_euler(EulerRot::XYZ, 0.35, -0.18, 0.15),
         ),
@@ -1183,6 +1188,8 @@ struct MechQueries<'w, 's> {
     meshes: Res<'w, Assets<Mesh>>,
     globals_q: Query<'w, 's, &'static GlobalTransform>,
     spatial: SpatialQuery<'w, 's>,
+    anchors_q: Query<'w, 's, &'static mut ToolAnchors>,
+    fitted_q: Query<'w, 's, &'static FittedSocket>,
     sensors_q: Query<'w, 's, (), With<Sensor>>,
     doorways_q: Query<'w, 's, &'static DoorwayCollider>,
 }
@@ -1395,41 +1402,28 @@ fn apply_bolt_turn(
         }
         return BoltTurn::Refused;
     }
-    if bolt.is_wheel_lug.is_some() {
-        if held_kind != Some(WorkshopKind::LugWrench) {
-            if !from_hold {
-                hands.notify("Requires Cross Lug Wrench (Tool_LugWrench_Cross)!");
-                hands.push_sfx(MechanicSfx::ErrorBuzz);
-            }
-            return BoltTurn::Refused;
+    let fit = tool_fits(held_kind, &bolt);
+    if fit == Fit::WrongSize {
+        // It goes on the head and slips round it.
+        start_stroke(hands, bolt_ent, (bolt.tightness, bolt.tightness), loosening, true);
+        hands.notify(format!("It slips: this head is {} mm.", bolt.wrench_mm));
+        hands.push_sfx(MechanicSfx::ErrorBuzz);
+        return BoltTurn::Slipped;
+    }
+    if fit != Fit::Yes {
+        if !from_hold {
+            hands.notify(if bolt.is_wheel_lug.is_some() {
+                "Requires Cross Lug Wrench (Tool_LugWrench_Cross)!".to_owned()
+            } else if bolt.is_hose_clamp {
+                "Requires Flat Screwdriver for hose clamp!".to_owned()
+            } else if fit == Fit::NoSocket {
+                format!("The ratchet needs a socket: click the {} mm one with it in hand.", bolt.wrench_mm)
+            } else {
+                format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm)
+            });
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
         }
-    } else if bolt.is_hose_clamp {
-        if held_kind != Some(WorkshopKind::Screwdriver) {
-            if !from_hold {
-                hands.notify("Requires Flat Screwdriver for hose clamp!");
-                hands.push_sfx(MechanicSfx::ErrorBuzz);
-            }
-            return BoltTurn::Refused;
-        }
-    } else {
-        let tool_ok = matches!(
-            held_kind,
-            Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
-        ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13);
-        if !tool_ok {
-            // A wrench of another size goes on the head and slips round it.
-            if matches!(held_kind, Some(WorkshopKind::Wrench(_) | WorkshopKind::Socket(_) | WorkshopKind::Ratchet)) {
-                start_stroke(hands, bolt_ent, (bolt.tightness, bolt.tightness), loosening, true);
-                hands.notify(format!("It slips: this head is {} mm.", bolt.wrench_mm));
-                hands.push_sfx(MechanicSfx::ErrorBuzz);
-                return BoltTurn::Slipped;
-            }
-            if !from_hold {
-                hands.notify(format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm));
-                hands.push_sfx(MechanicSfx::ErrorBuzz);
-            }
-            return BoltTurn::Refused;
-        }
+        return BoltTurn::Refused;
     }
 
     let step = 0.25_f32;
@@ -1883,6 +1877,33 @@ fn handle_mechanic_interactions(
                 commands.entity(held).insert((have.item(), Mass(have.mass_kg())));
                 hands.notify(format!("Holding {}", have.label()));
                 hands.push_sfx(MechanicSfx::SwitchClick);
+                return;
+            }
+            // A socket goes onto the ratchet in the hand.
+            if let Some(held) = hands.main_hand
+                && let Ok([(tool, ..), (part, ..)]) = mq.items_q.get_many_mut([held, t_ent])
+                && matches!(tool.kind, WorkshopKind::Ratchet(_))
+                && matches!(part.kind, WorkshopKind::Socket(_))
+            {
+                if let Ok((locked, at)) = mq.cargo_q.get(t_ent) {
+                    unlock_cargo(&mut commands, t_ent, locked, at, Vec3::ZERO);
+                }
+                let own = mq.anchors_q.get(t_ent).copied().unwrap_or_default();
+                let old = mq.fitted_q.get(held).ok().copied();
+                let place = mq.globals_q.get(t_ent).map(|g| g.compute_transform());
+                let Ok(mut anchors) = mq.anchors_q.get_mut(held) else { return };
+                // The one that was on lies where the new one did.
+                if let (Some(old), Ok(place)) = (old, place)
+                    && let Ok([(mut tool, ..), (mut was, ..)]) = mq.items_q.get_many_mut([held, old.socket])
+                {
+                    drop_socket(&mut commands, (held, &mut tool, &mut anchors, old), &mut was, place);
+                }
+                let Ok([(mut tool, ..), (mut part, ..)]) = mq.items_q.get_many_mut([held, t_ent]) else {
+                    return;
+                };
+                fit_socket(&mut commands, (held, &mut tool, &mut anchors), (t_ent, &mut part, own));
+                hands.notify(format!("{} (H takes the socket off)", tool.label));
+                hands.push_sfx(MechanicSfx::RatchetClick);
                 return;
             }
             if hands.carried().is_some() {

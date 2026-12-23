@@ -13,6 +13,7 @@ use super::assets::{
 use super::gearbox_sim::{PartAssemblySocket, install_blocker};
 use super::body_layout::DoorwayCollider;
 use super::detach::{SOLID_LAYERS, resting_at, stops_items};
+use super::wrench::{Fit, tool_fits};
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, JackState, PhysicalItem, SimLayer, WorkshopKind,
 };
@@ -1153,7 +1154,7 @@ fn update_bolt_halo_visual(
         Some(
             WorkshopKind::Wrench(_)
                 | WorkshopKind::Socket(_)
-                | WorkshopKind::Ratchet
+                | WorkshopKind::Ratchet(_)
                 | WorkshopKind::Screwdriver
                 | WorkshopKind::LugWrench
                 | WorkshopKind::SparkPlugWrench
@@ -1164,28 +1165,10 @@ fn update_bolt_halo_visual(
     let mat = if !holding_fastener_tool {
         // Preview the exact bolt mesh in soft cyan even empty-handed so you know which fastener you're aiming at!
         &assets.mat_cyan_xray
-    } else if bolt.is_wheel_lug.is_some() {
-        if held_kind == Some(WorkshopKind::LugWrench) {
-            &assets.mat_green_xray
-        } else {
-            &assets.mat_red_xray
-        }
-    } else if bolt.is_hose_clamp {
-        if held_kind == Some(WorkshopKind::Screwdriver) {
-            &assets.mat_green_xray
-        } else {
-            &assets.mat_red_xray
-        }
+    } else if tool_fits(held_kind, bolt) == Fit::Yes {
+        &assets.mat_green_xray
     } else {
-        let tool_ok = matches!(
-            held_kind,
-            Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
-        ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13);
-        if tool_ok {
-            &assets.mat_green_xray
-        } else {
-            &assets.mat_red_xray
-        }
+        &assets.mat_red_xray
     };
 
     // Light up the sibling fasteners of the same assembly so the player always sees the whole set

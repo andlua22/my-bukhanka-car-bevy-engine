@@ -24,6 +24,7 @@ use super::engine_sim::EngineSimState;
 use super::environment::{GarageGate, GarageLightSwitch, WorkLampHook};
 use super::flexible_wiring::{CablePlug, Harness, HeldCable, cable_label};
 use super::fluids::{FluidContainer, FluidServicePoint, ServicePointKind, SpillDecal, VehicleFluids};
+use super::wrench::{Fit, tool_fits};
 use super::hands::{CarryClass, can_jump, carry, look_factor, move_factor};
 use super::gearbox_sim::{
     BLOCK_BOLTS, ENGINE_BLOCK, PartAssemblySocket, PartCondition, case_bolt_prefix, meant_by_a_bare_hand, rides_on_block,
@@ -908,16 +909,7 @@ fn update_interaction_raycast(
                             let ray_t = delta.dot(*dir);
                             if ray_t >= 0.02 {
                                 let perp = (delta - *dir * ray_t).length();
-                                let tool_matches = if bolt.is_wheel_lug.is_some() {
-                                    held_kind == Some(WorkshopKind::LugWrench)
-                                } else if bolt.is_hose_clamp {
-                                    held_kind == Some(WorkshopKind::Screwdriver)
-                                } else {
-                                    matches!(
-                                        held_kind,
-                                        Some(WorkshopKind::Wrench(mm)) | Some(WorkshopKind::Socket(mm)) if mm == bolt.wrench_mm
-                                    ) || (held_kind == Some(WorkshopKind::Ratchet) && bolt.wrench_mm == 13)
-                                };
+                                let tool_matches = tool_fits(held_kind, bolt) == Fit::Yes;
                                 let score = perp - if tool_matches { 0.007 } else { 0.0 };
                                 if best_bolt.is_none_or(|(_, bs, _, _)| score < bs) {
                                     best_bolt = Some((ent, score, perp, ray_t));
@@ -1301,6 +1293,10 @@ fn update_interaction_raycast(
             // A part off the van says how far gone it is, so a worn one is not taken for new.
             if let Ok(condition) = rq.conds_q.get(cur) {
                 sub = format!("Cond {}%  |  {sub}", condition.pct());
+            }
+            let held = hands.main_hand.and_then(|e| rq.items_q.get(e).ok()).map(|(p, _, _)| p.kind);
+            if matches!((held, item.kind), (Some(WorkshopKind::Ratchet(_)), WorkshopKind::Socket(_))) {
+                sub = format!("{:.2} kg  |  E: Put it on the ratchet", item.weight_kg);
             }
             if item.kind.is_jack() || item.label.contains("Jack") {
                 sub.push_str("  |  G: Pump · Shift+G: Lower");
@@ -3347,6 +3343,80 @@ mod tests {
         assert_eq!(tightness(&r), 0.75);
         assert!(r.app.world().resource::<HandsState>().stroke.is_some_and(|s| s.slipped));
         assert!(r.app.world().resource::<HandsState>().toast_msg.contains("slips"));
+    }
+
+    #[test]
+    fn a_socket_goes_onto_the_ratchet_and_off_again() {
+        use crate::bukhanka::wrench::{FittedSocket, ToolAnchors};
+        let mut r = Rig::new();
+        let origin = add_workshop(&mut r);
+        let mirror = r.part("Part_Body_Mirror_L");
+        let root = r.root;
+        let tool = |r: &mut Rig, label: &str, kind, kg: f32, head: Vec3| {
+            let item = PhysicalItem {
+                label: label.to_owned(),
+                kind,
+                weight_kg: kg,
+                volume_l: 0.1,
+                size: ItemSizeClass::Small,
+                stowed_in: None,
+                hung_on: None,
+            };
+            let anchors = ToolAnchors { head: Some(Transform::from_translation(head)), grip: None };
+            r.app
+                .world_mut()
+                .spawn((item, anchors, Collider::cuboid(0.03, 0.03, 0.03), Transform::IDENTITY, Visibility::default()))
+                .id()
+        };
+        let ratchet = tool(&mut r, "Ratchet", WorkshopKind::Ratchet(None), 0.55, Vec3::new(0.0, -0.024, -0.145));
+        let socket = tool(&mut r, "Socket 10", WorkshopKind::Socket(10), 0.08, Vec3::Y * 0.014);
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(ratchet);
+
+        // A bare ratchet turns nothing.
+        let bolt_at = DOOR + MIRROR + MIRROR_BOLT;
+        let eye = bolt_at + Vec3::new(-1.2, -0.5, 0.0);
+        let nut = r.app.world().get::<DetachablePart>(mirror).unwrap().required_bolts[0];
+        let tightness = |r: &Rig| r.app.world().get::<BoltSocket>(nut).unwrap().tightness;
+        assert_eq!(r.aim(root, eye, bolt_at).kind, InteractKind::Bolt);
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        assert_eq!(tightness(&r), 1.0);
+
+        // Lay the socket in front of the camera and click it with the ratchet in hand.
+        let spot = Vec3::new(-8.0, 1.0, 0.0);
+        *r.app.world_mut().get_mut::<Transform>(socket).unwrap() = Transform::from_translation(spot);
+        r.run(2);
+        r.app.world_mut().entity_mut(socket).insert((RigidBody::Static, CollisionLayers::new(SimLayer::Item, [SimLayer::World])));
+        r.run(3);
+        let t = r.aim(origin, spot + Vec3::new(0.0, 0.5, 0.4), spot);
+        assert_eq!((t.kind, t.entity), (InteractKind::Item, Some(socket)), "{t:?}");
+        assert!(t.subtitle.contains("ratchet"), "{t:?}");
+        r.click();
+        let item = |r: &Rig, e: Entity| r.app.world().get::<PhysicalItem>(e).unwrap().clone();
+        assert_eq!(item(&r, ratchet).kind, WorkshopKind::Ratchet(Some(10)));
+        assert!((item(&r, ratchet).weight_kg - 0.63).abs() < 1e-5);
+        assert_eq!(r.app.world().get::<ChildOf>(socket).unwrap().parent(), ratchet);
+        assert!(r.app.world().get::<RigidBody>(socket).is_none());
+        assert!(r.app.world().get::<ColliderDisabled>(socket).is_some());
+        assert_eq!(item(&r, socket).stowed_in, Some(ratchet));
+        let head = |r: &Rig| r.app.world().get::<ToolAnchors>(ratchet).unwrap().head.unwrap().translation;
+        assert!(head(&r).abs_diff_eq(Vec3::new(0.0, -0.038, -0.145), 1e-6), "{}", head(&r));
+
+        r.aim(root, eye, bolt_at);
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        r.click();
+        assert_eq!(tightness(&r), 0.75);
+
+        r.run(30);
+        r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyH);
+        r.run(3);
+        assert_eq!(item(&r, ratchet).kind, WorkshopKind::Ratchet(None));
+        assert!((item(&r, ratchet).weight_kg - 0.55).abs() < 1e-5);
+        assert!(r.app.world().get::<ChildOf>(socket).is_none() && item(&r, socket).stowed_in.is_none());
+        assert_eq!(*r.app.world().get::<RigidBody>(socket).unwrap(), RigidBody::Dynamic);
+        assert!(r.app.world().get::<ColliderDisabled>(socket).is_none());
+        assert!(r.app.world().get::<FittedSocket>(ratchet).is_none());
+        assert!(head(&r).abs_diff_eq(Vec3::new(0.0, -0.024, -0.145), 1e-6));
     }
 }
 
