@@ -15,7 +15,10 @@ use super::vehicle_mass::VehicleMassReadout;
 pub const BAY: (Vec3, Vec3) = (Vec3::new(-0.86, FLOOR_Y, -2.04), Vec3::new(0.86, 1.91, 0.640));
 
 /// How still a thing has to lie in the bay, and for how long, before it is locked.
-const REST_SPEED: f32 = 0.05;
+/// Faster than this a thing is not at rest, wherever it has got to.
+const REST_SPEED: f32 = 0.2;
+/// How far a thing at rest may move in the van while the second it must lie still runs.
+const REST_DRIFT_M: f32 = 0.01;
 const REST_TIME_S: f32 = 1.0;
 /// Past this lean an open door lets the cargo out.
 const SPILL_TILT_DEG: f32 = 25.0;
@@ -32,7 +35,24 @@ pub struct CargoLocked {
 
 /// How long a loose thing has lain still in the bay.
 #[derive(Component, Debug)]
-pub struct Settling(f32);
+pub struct Settling {
+    time: f32,
+    at: Vec3,
+}
+
+impl Settling {
+    /// Whether a thing now `at` in the van, moving at `speed` relative to it, has lain still long
+    /// enough. Stillness is by where it is: the solver reports a small velocity for some things that
+    /// do not move at all.
+    fn rests(&mut self, at: Vec3, speed: f32, dt: f32) -> bool {
+        if speed < REST_SPEED && at.distance(self.at) < REST_DRIFT_M {
+            self.time += dt;
+        } else {
+            *self = Self { time: 0.0, at };
+        }
+        self.time >= REST_TIME_S
+    }
+}
 
 fn slab(lo: Vec3, hi: Vec3) -> (Vec3, Quat, Collider) {
     let size = hi - lo;
@@ -137,21 +157,24 @@ pub fn lock_resting_cargo(
         let centre = at.0 + turn.0 * com.0;
         let local = into_van * (centre - van_at.0);
         let carried = van_velocity_at(centre, van_at.0, van_turn.0, van_com.0, van_linear.0, van_angular.0);
-        let resting = upright
+        let inside = upright
             && *body == RigidBody::Dynamic
             && !sensor
             && !item.kind.is_jack()
             && local.cmpgt(BAY.0 - Vec3::Y * 0.05).all()
-            && local.cmplt(BAY.1).all()
-            && (linear.0 - carried).length() < REST_SPEED;
+            && local.cmplt(BAY.1).all();
+        let speed = (linear.0 - carried).length();
         let Some(mut settling) = settling else {
-            if resting {
-                commands.entity(entity).insert(Settling(0.0));
+            if inside && speed < REST_SPEED {
+                commands.entity(entity).insert(Settling { time: 0.0, at: local });
             }
             continue;
         };
-        settling.0 = if resting { settling.0 + time.delta_secs() } else { 0.0 };
-        if settling.0 < REST_TIME_S {
+        if !inside {
+            settling.time = 0.0;
+            continue;
+        }
+        if !settling.rests(local, speed, time.delta_secs()) {
             continue;
         }
         let local = Transform::from_translation(into_van * (at.0 - van_at.0)).with_rotation(into_van * turn.0);
@@ -286,6 +309,20 @@ mod tests {
         for _ in 0..steps {
             app.update();
         }
+    }
+
+    #[test]
+    fn a_thing_is_at_rest_by_where_it_is_not_by_the_speed_it_reports() {
+        let dt = 1.0 / 60.0;
+        // What a full toolbox reports on the cargo floor without moving.
+        let mut still = Settling { time: 0.0, at: Vec3::ZERO };
+        assert!((0..61).any(|_| still.rests(Vec3::ZERO, 0.052, dt)));
+        // Creeping at that speed, it is not.
+        let mut creeping = Settling { time: 0.0, at: Vec3::ZERO };
+        assert!(!(0..240).any(|i| creeping.rests(Vec3::X * 0.052 * dt * i as f32, 0.052, dt)));
+        // Nor is what passes a spot it has been at, at speed.
+        let mut passing = Settling { time: 0.0, at: Vec3::ZERO };
+        assert!(!(0..120).any(|_| passing.rests(Vec3::ZERO, 0.5, dt)));
     }
 
     #[test]
