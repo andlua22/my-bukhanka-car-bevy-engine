@@ -1001,9 +1001,18 @@ fn update_interaction_raycast(
                 .and_then(|pe| rq.parts_q.get(pe).ok())
                 .map(|(p, _)| format!(" — {}", short_label(&p.name)))
                 .unwrap_or_default();
+            if !bolt.occupied {
+                *target = InteractionTarget {
+                    entity: Some(cur),
+                    title: format!("Empty socket ({} mm){parent_lbl}", bolt.size()),
+                    subtitle: format!("{} | Hold a {} mm bolt and click to fit it", short_label(&bolt.name), bolt.size()),
+                    kind: InteractKind::Bolt,
+                };
+                return;
+            }
             let pct = (bolt.tightness * 100.0).round() as u32;
             let act = if pct == 0 {
-                "LOOSE (0%) · Hold LMB/E: Tighten"
+                "LOOSE (0%) · Hold LMB/E: Tighten · Shift+LMB: Pull out"
             } else if pct >= 100 {
                 "Tight (100%) · Hold Shift+LMB/E: Loosen"
             } else {
@@ -1344,6 +1353,7 @@ fn short_label(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::bukhanka::bolts::LooseFastener;
     use super::*;
     use crate::bukhanka::assets::{
         BukhankaRoot, FastenerLibrary, ModuleSceneRoot, ParsedColliderProxy, VehicleModule,
@@ -1704,6 +1714,58 @@ mod tests {
         r.move_van();
         let t = r.aim(root, at + OUT, at);
         assert_eq!((t.kind, t.entity), (InteractKind::Part, Some(mirror)), "{t:?}");
+    }
+
+    #[test]
+    fn a_slack_bolt_comes_out_and_one_of_its_size_goes_back() {
+        let mut r = Rig::new();
+        let mirror = r.part("Part_Body_Mirror_L");
+        let root = r.root;
+        let socket = r.app.world().get::<DetachablePart>(mirror).unwrap().required_bolts[0];
+        let mesh = r.app.world_mut().spawn((Transform::IDENTITY, Visibility::default(), ChildOf(socket))).id();
+        r.app.world_mut().get_mut::<BoltSocket>(socket).unwrap().bolt_entity = Some(mesh);
+        r.loosen(mirror);
+        let bolt = DOOR + MIRROR + MIRROR_BOLT;
+        let eye = bolt + Vec3::new(-1.2, -0.5, 0.0);
+        let empty = |r: &Rig| !r.app.world().get::<BoltSocket>(socket).unwrap().occupied;
+        let pull = |r: &mut Rig| {
+            r.app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+            r.click();
+        };
+
+        // One more turn out draws a slack bolt, which becomes a thing of its own.
+        hold(&mut r, Some(WorkshopKind::Wrench(10)));
+        assert_eq!(r.aim(root, eye, bolt).kind, InteractKind::Bolt);
+        pull(&mut r);
+        assert!(empty(&r));
+        assert_eq!(r.app.world().get::<Visibility>(mesh), Some(&Visibility::Hidden));
+        let mut loose = r.app.world_mut().query::<(Entity, &LooseFastener)>();
+        let (dropped, fastener) = loose.single(r.app.world()).map(|(e, f)| (e, *f)).unwrap();
+        assert_eq!(fastener, LooseFastener { size: 10, count: 1 });
+        assert_eq!(r.app.world().get::<Mass>(dropped).unwrap().0, 0.008);
+
+        // The socket stays where the crosshair finds it, and takes no bolt of another size.
+        let wrong = r.app.world_mut().spawn((LooseFastener { size: 13, count: 1 }, Transform::IDENTITY)).id();
+        let item = LooseFastener { size: 13, count: 1 }.item();
+        r.app.world_mut().entity_mut(wrong).insert(item);
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(wrong);
+        let t = r.aim(root, eye, bolt);
+        assert_eq!((t.kind, t.entity), (InteractKind::Bolt, Some(socket)), "{t:?}");
+        r.click();
+        assert!(empty(&r));
+        assert_eq!(r.hand(), Some(wrong));
+
+        // Two of its size: one goes in finger-loose, one stays in the hand.
+        let pair = LooseFastener { size: 10, count: 2 };
+        let held = r.app.world_mut().spawn((pair, pair.item(), Transform::IDENTITY)).id();
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(held);
+        r.aim(root, eye, bolt);
+        r.click();
+        assert!(!empty(&r));
+        assert_eq!(r.app.world().get::<BoltSocket>(socket).unwrap().tightness, 0.0);
+        assert_eq!(r.app.world().get::<Visibility>(mesh), Some(&Visibility::Inherited));
+        assert_eq!(r.app.world().get::<LooseFastener>(held).unwrap().count, 1);
+        assert_eq!(r.hand(), Some(held));
     }
 
     #[test]

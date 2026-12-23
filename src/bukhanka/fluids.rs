@@ -849,6 +849,7 @@ mod tests {
             name: name.to_owned(),
             wrench_mm: 10,
             tightness: 0.0,
+            occupied: true,
             bolt_entity: None,
             rest_local_pos: Vec3::ZERO,
             rest_local_rot: Quat::IDENTITY,

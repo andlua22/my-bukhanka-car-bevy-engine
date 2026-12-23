@@ -110,12 +110,21 @@ pub struct BoltSocket {
     pub wrench_mm: u8,
     /// Normalized torque progress `0.0` (removed) .. `1.0` (torqued down).
     pub tightness: f32,
+    /// False while the bolt is out: the socket is an empty hole.
+    pub occupied: bool,
     pub bolt_entity: Option<Entity>,
     pub rest_local_pos: Vec3,
     pub rest_local_rot: Quat,
     pub parent_part: Option<Entity>,
     pub is_wheel_lug: Option<WheelCorner>,
     pub is_hose_clamp: bool,
+}
+
+impl BoltSocket {
+    /// Sockets and bolts of one size go together.
+    pub fn size(&self) -> u8 {
+        self.wrench_mm
+    }
 }
 
 /// Electrical connector / plug parsed from `Conn_*`.
@@ -940,6 +949,7 @@ pub(crate) fn on_module_scene_ready(
                 name: n.to_owned(),
                 wrench_mm,
                 tightness: 1.0,
+                occupied: true,
                 bolt_entity,
                 rest_local_pos: bolt_rest_tf.translation,
                 rest_local_rot: bolt_rest_tf.rotation,

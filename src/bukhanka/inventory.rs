@@ -5,9 +5,10 @@ use bevy::prelude::*;
 use std::collections::VecDeque;
 
 use super::assets::{
-    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackStage,
+    FastenerLibrary,    BoltSocket, BukhankaRegistry, DetachablePart, HingeFollower, HingeKind, HingePart, JackArmPivot, JackStage,
     ParsedColliderProxy, WheelCorner, WiringConnector, WorkshopSpawnQueue,
 };
+use super::bolts::{LooseFastener, pullable, spawn_fastener};
 use super::cab_controls::{CabControl, CabControlsState, trigger_cab_control};
 use super::cargo::{CargoLocked, lock_resting_cargo, spill_cargo, unlock_cargo};
 use super::environment::{GarageGate, GarageLightsState, WorkLampHook};
@@ -95,6 +96,8 @@ pub enum WorkshopKind {
     /// A part or a set of chains off the shelf: carried, not fitted to anything.
     Spare,
     VehiclePart,
+    /// Loose bolts or lug nuts (see `bolts`).
+    Fastener,
 }
 
 impl WorkshopKind {
@@ -640,7 +643,7 @@ fn held_pose_for(kind: WorkshopKind) -> (Vec3, Quat) {
             Vec3::new(0.23, -0.17, -0.40),
             Quat::from_euler(EulerRot::XYZ, 0.18, -0.12, 0.08),
         ),
-        WorkshopKind::Socket(_) => (
+        WorkshopKind::Socket(_) | WorkshopKind::Fastener => (
             Vec3::new(0.20, -0.16, -0.34),
             Quat::from_euler(EulerRot::XYZ, 0.30, 0.25, 0.0),
         ),
@@ -1023,6 +1026,10 @@ struct MechQueries<'w, 's> {
     installed: MessageWriter<'w, PartInstalled>,
     hulls: HullSources<'w, 's>,
     cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
+    fasteners_q: Query<'w, 's, &'static mut LooseFastener>,
+    library: Res<'w, FastenerLibrary>,
+    meshes: Res<'w, Assets<Mesh>>,
+    globals_q: Query<'w, 's, &'static GlobalTransform>,
 }
 
 fn sync_bolt_mesh_transform(
@@ -1042,6 +1049,53 @@ fn sync_bolt_mesh_transform(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What a turn of a tool did to a bolt.
+enum BoltTurn {
+    Turned,
+    Refused,
+    /// It was slack already and is free to leave its socket.
+    Pull,
+}
+
+/// Draws a slack bolt out of its socket; it falls as a loose thing.
+fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq: &mut MechQueries) {
+    let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
+    let Some(mesh) = bolt.bolt_entity else { return };
+    let Ok(at) = mq.globals_q.get(mesh) else { return };
+    bolt.occupied = false;
+    commands.entity(mesh).insert(Visibility::Hidden);
+    let at = at.compute_transform().with_scale(Vec3::ONE);
+    spawn_fastener(commands, &mq.library, &mq.meshes, bolt.size(), at, at.rotation * Vec3::Y * 0.3);
+    hands.use_anim_timer = 0.26;
+    hands.push_sfx(MechanicSfx::RatchetClick);
+    hands.notify(format!("Drew out the {} mm bolt — it dropped", bolt.size()));
+}
+
+/// Puts a bolt from the hand into an empty socket of its size, finger-loose.
+fn fit_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq: &mut MechQueries) {
+    let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
+    let held = hands.main_hand.filter(|&e| mq.fasteners_q.get(e).is_ok_and(|f| f.size == bolt.size()));
+    let Some((held, mut stack)) = held.and_then(|e| Some((e, mq.fasteners_q.get_mut(e).ok()?))) else {
+        hands.notify(format!("This socket takes a {} mm bolt", bolt.size()));
+        hands.push_sfx(MechanicSfx::ErrorBuzz);
+        return;
+    };
+    (bolt.occupied, bolt.tightness) = (true, 0.0);
+    if let Some(mesh) = bolt.bolt_entity {
+        commands.entity(mesh).insert(Visibility::Inherited);
+    }
+    sync_bolt_mesh_transform(&bolt, &mut mq.bolt_tf_q);
+    stack.count -= 1;
+    if stack.count == 0 {
+        commands.entity(held).despawn();
+        hands.main_hand = None;
+    } else {
+        commands.entity(held).insert((stack.item(), Mass(stack.mass_kg())));
+    }
+    hands.push_sfx(MechanicSfx::SwitchClick);
+    hands.notify(format!("Fitted a {} mm bolt — tighten it", bolt.size()));
+}
+
 fn apply_bolt_turn(
     bolt_ent: Entity,
     held_kind: Option<WorkshopKind>,
@@ -1050,10 +1104,17 @@ fn apply_bolt_turn(
     jack: &JackState,
     hands: &mut HandsState,
     mq: &mut MechQueries,
-) -> bool {
+) -> BoltTurn {
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(bolt_ent) else {
-        return false;
+        return BoltTurn::Refused;
     };
+    if !bolt.occupied {
+        if !from_hold {
+            hands.notify(format!("Empty socket — hold a {} mm bolt and click to fit it", bolt.size()));
+            hands.push_sfx(MechanicSfx::ErrorBuzz);
+        }
+        return BoltTurn::Refused;
+    }
     if let Some(corner) = bolt.is_wheel_lug {
         if !jack.is_corner_lifted(corner, 0.14) {
             if !from_hold {
@@ -1061,14 +1122,14 @@ fn apply_bolt_turn(
                 hands.notify("Axle on ground! Place a Bottle Jack (2T/5T) or Trolley Jack on the glowing GREEN pad & pump (G)!");
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
-            return false;
+            return BoltTurn::Refused;
         }
         if held_kind != Some(WorkshopKind::LugWrench) {
             if !from_hold {
                 hands.notify("Requires Cross Lug Wrench (Tool_LugWrench_Cross)!");
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
-            return false;
+            return BoltTurn::Refused;
         }
     } else if bolt.is_hose_clamp {
         if held_kind != Some(WorkshopKind::Screwdriver) {
@@ -1076,7 +1137,7 @@ fn apply_bolt_turn(
                 hands.notify("Requires Flat Screwdriver for hose clamp!");
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
-            return false;
+            return BoltTurn::Refused;
         }
     } else {
         let tool_ok = matches!(
@@ -1088,7 +1149,7 @@ fn apply_bolt_turn(
                 hands.notify(format!("Requires {}mm Wrench or Socket!", bolt.wrench_mm));
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
             }
-            return false;
+            return BoltTurn::Refused;
         }
     }
 
@@ -1100,6 +1161,10 @@ fn apply_bolt_turn(
         (prev + step).min(1.0)
     };
     if (next - prev).abs() < 0.001 {
+        // Already slack and turned out once more: it comes out.
+        if loosening && !from_hold && pullable(&bolt) {
+            return BoltTurn::Pull;
+        }
         if !from_hold {
             hands.notify(if loosening {
                 "Bolt already loose (0%) — unbolt remaining or pull part off!"
@@ -1108,7 +1173,7 @@ fn apply_bolt_turn(
             });
             hands.push_sfx(MechanicSfx::SwitchClick);
         }
-        return false;
+        return BoltTurn::Refused;
     }
 
     bolt.tightness = next;
@@ -1121,7 +1186,7 @@ fn apply_bolt_turn(
         bolt.wrench_mm,
         bolt.tightness * 100.0
     ));
-    true
+    BoltTurn::Turned
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1347,14 +1412,21 @@ fn handle_mechanic_interactions(
     if target.kind == InteractKind::Bolt && let Some(b_ent) = target.entity {
         let tap_bolt = interact_tap || keys.just_pressed(KeyCode::KeyR);
         if tap_bolt {
-            let turned = apply_bolt_turn(b_ent, held_kind_now, loosening_now, false, &jack, &mut hands, &mut mq);
-            hands.bolt_repeat_timer = if turned { 0.24 } else { 0.40 };
+            if held_kind_now == Some(WorkshopKind::Fastener) && mq.bolts_q.get(b_ent).is_ok_and(|(b, _)| !b.occupied) {
+                fit_bolt(&mut commands, b_ent, &mut hands, &mut mq);
+                return;
+            }
+            let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, false, &jack, &mut hands, &mut mq);
+            if matches!(turn, BoltTurn::Pull) {
+                pull_bolt(&mut commands, b_ent, &mut hands, &mut mq);
+            }
+            hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Turned) { 0.24 } else { 0.40 };
             return;
         } else if bolt_hold {
             hands.bolt_repeat_timer -= dt;
             if hands.bolt_repeat_timer <= 0.0 {
-                let turned = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &jack, &mut hands, &mut mq);
-                hands.bolt_repeat_timer = if turned { 0.17 } else { 0.35 };
+                let turn = apply_bolt_turn(b_ent, held_kind_now, loosening_now, true, &jack, &mut hands, &mut mq);
+                hands.bolt_repeat_timer = if matches!(turn, BoltTurn::Turned) { 0.17 } else { 0.35 };
             }
             return;
         } else {
@@ -1427,6 +1499,21 @@ fn handle_mechanic_interactions(
             {
                 hinge.is_open = !hinge.is_open;
                 hands.push_sfx(MechanicSfx::BackpackZip);
+                return;
+            }
+            // More bolts of the size already in the hand join them.
+            if let Some(held) = hands.main_hand
+                && let Ok([mut have, mut more]) = mq.fasteners_q.get_many_mut([held, t_ent])
+                && have.size == more.size
+            {
+                if have.gather(&mut more) {
+                    commands.entity(t_ent).despawn();
+                } else {
+                    commands.entity(t_ent).insert((more.item(), Mass(more.mass_kg())));
+                }
+                commands.entity(held).insert((have.item(), Mass(have.mass_kg())));
+                hands.notify(format!("Holding {}", have.label()));
+                hands.push_sfx(MechanicSfx::SwitchClick);
                 return;
             }
             if hands.main_hand.is_some() {
