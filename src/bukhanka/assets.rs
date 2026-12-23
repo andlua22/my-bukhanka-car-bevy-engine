@@ -528,7 +528,11 @@ fn spawn_bukhanka_modules(
             body_layout::chassis_collider(),
             CollisionLayers::new(
                 super::inventory::SimLayer::Vehicle,
-                [super::inventory::SimLayer::World, super::inventory::SimLayer::Player],
+                [
+                    super::inventory::SimLayer::World,
+                    super::inventory::SimLayer::Player,
+                    super::inventory::SimLayer::Item,
+                ],
             ),
             // `vehicle_mass` alone says what the van weighs; its colliders must not add to it.
             (

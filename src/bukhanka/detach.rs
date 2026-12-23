@@ -5,7 +5,7 @@ use avian3d::prelude::*;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use super::assets::DetachablePart;
+use super::assets::{BukhankaRegistry, DetachablePart};
 use super::inventory::{PhysicalItem, SimLayer, WorkshopKind};
 use super::messages::PartDetached;
 use super::part_spec::{ImpactMaterial, carry_class, part_spec};
@@ -13,6 +13,81 @@ use super::part_spec::{ImpactMaterial, carry_class, part_spec};
 /// What a loose thing sounds like when it lands.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DropMaterial(pub ImpactMaterial);
+
+/// A thing let go of less than half a second ago, or not yet seen clear of the van.
+#[derive(Component, Debug, Default)]
+pub struct Released {
+    clear_steps: u8,
+    age_s: f32,
+}
+
+/// Has been outside the van's collider since it was let go, so it may lean on the van.
+#[derive(Component, Debug)]
+pub struct ClearOfVehicle;
+
+/// What a released thing may not exceed while it is still settling, m/s.
+const RELEASE_SPEED: f32 = 12.0;
+const RELEASE_TIME_S: f32 = 0.5;
+/// Fixed steps without the van around it before the two may touch.
+const CLEAR_STEPS: u8 = 3;
+
+/// A part taken off inside the van, or through it, starts without the van in its filters: a solid
+/// overlapping a solid is thrown out at speed. It gets the van back once it has left it.
+pub fn guard_released_items(
+    mut commands: Commands,
+    time: Res<Time>,
+    spatial: SpatialQuery,
+    registry: Res<BukhankaRegistry>,
+    mut items: Query<(
+        Entity,
+        &PhysicalItem,
+        &RigidBody,
+        Has<Sensor>,
+        &Collider,
+        &Position,
+        &Rotation,
+        &CollisionLayers,
+        &mut LinearVelocity,
+        Option<&mut Released>,
+        Has<ClearOfVehicle>,
+    )>,
+) {
+    let Some(van) = registry.root else { return };
+    let vehicles = SpatialQueryFilter::from_mask(SimLayer::Vehicle);
+    for (entity, item, body, sensor, collider, at, turn, &(mut layers), mut velocity, released, clear) in &mut items {
+        // In a hand, a bag or on a hook it collides with nothing and starts over when let go.
+        if *body != RigidBody::Dynamic || sensor {
+            if released.is_some() || clear {
+                commands.entity(entity).remove::<(Released, ClearOfVehicle)>();
+            }
+            continue;
+        }
+        let Some(mut released) = released else {
+            if !clear {
+                commands.entity(entity).insert(Released::default());
+            }
+            continue;
+        };
+        released.age_s += time.delta_secs();
+        if released.age_s <= RELEASE_TIME_S && velocity.0.length() > RELEASE_SPEED {
+            velocity.0 = velocity.0.clamp_length_max(RELEASE_SPEED);
+        }
+        // A jack stands under the van and pushes it by its own force, never by touching it.
+        if !clear && !item.kind.is_jack() {
+            // Pick sensors share the layer: only the van's own collider counts.
+            let inside = spatial.shape_intersections(collider, at.0, turn.0, &vehicles).contains(&van);
+            released.clear_steps = if inside { 0 } else { released.clear_steps + 1 };
+            if released.clear_steps >= CLEAR_STEPS {
+                layers.filters.add(SimLayer::Vehicle);
+                commands.entity(entity).insert((ClearOfVehicle, layers)).remove::<Released>();
+                continue;
+            }
+        }
+        if released.age_s > RELEASE_TIME_S && (clear || item.kind.is_jack()) {
+            commands.entity(entity).remove::<Released>();
+        }
+    }
+}
 
 /// Lighter things than this are swept, so they do not tunnel through the floor.
 const SWEPT_UNDER_KG: f32 = 1.0;
@@ -40,6 +115,8 @@ pub type LooseComponents = (
     AngularDamping,
     SweptCcd,
     DropMaterial,
+    Released,
+    ClearOfVehicle,
     (Mass, CenterOfMass, AngularInertia, NoAutoMass, NoAutoCenterOfMass, NoAutoAngularInertia),
 );
 
@@ -329,6 +406,92 @@ mod tests {
         let i = box_inertia(12.0, Vec3::new(2.0, 0.2, 0.1));
         assert!((i.x - 0.05).abs() < 1e-5 && (i.y - 4.01).abs() < 1e-5 && (i.z - 4.04).abs() < 1e-5, "{i}");
         assert!(box_inertia(1.0, Vec3::ZERO).min_element() > 0.0);
+    }
+
+    /// A van that cannot move itself, and a crate let go of with its centre at `from`.
+    fn van_and_crate(from: Vec3) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            PhysicsPlugins::default(),
+        ))
+        .insert_resource(Time::<Fixed>::from_hz(60.0))
+        .insert_resource(bevy::time::TimeUpdateStrategy::FixedTimesteps(1))
+        .init_resource::<BukhankaRegistry>()
+        .add_systems(FixedUpdate, guard_released_items);
+        app.finish();
+        app.cleanup();
+        let world = app.world_mut();
+        let van = world
+            .spawn((
+                RigidBody::Static,
+                crate::bukhanka::body_layout::chassis_collider(),
+                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::World, SimLayer::Player, SimLayer::Item]),
+                Transform::IDENTITY,
+            ))
+            .id();
+        world.spawn((
+            RigidBody::Static,
+            Collider::cuboid(40.0, 1.0, 40.0),
+            CollisionLayers::new(SimLayer::World, [SimLayer::Item]),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ));
+        world.resource_mut::<BukhankaRegistry>().root = Some(van);
+        let crate_ = world
+            .spawn((
+                PhysicalItem {
+                    label: "Crate".to_owned(),
+                    kind: WorkshopKind::VehiclePart,
+                    weight_kg: 20.0,
+                    volume_l: 20.0,
+                    size: carry_class(20.0),
+                    stowed_in: None,
+                    hung_on: None,
+                },
+                RigidBody::Dynamic,
+                Collider::cuboid(0.4, 0.4, 0.4),
+                Mass(20.0),
+                CollisionLayers::new(SimLayer::Item, [SimLayer::World, SimLayer::Item]),
+                Transform::from_translation(from),
+            ))
+            .id();
+        (app, crate_)
+    }
+
+    fn fly(app: &mut App, crate_: Entity, steps: usize) -> (Vec3, f32) {
+        let mut fastest: f32 = 0.0;
+        for _ in 0..steps {
+            app.update();
+            fastest = fastest.max(app.world().get::<LinearVelocity>(crate_).unwrap().0.length());
+        }
+        (app.world().get::<Position>(crate_).unwrap().0, fastest)
+    }
+
+    /// Half in the cab floor, as a part held through it is: it falls out and nothing throws it.
+    #[test]
+    fn a_part_let_go_inside_the_van_is_not_launched() {
+        let (mut app, crate_) = van_and_crate(Vec3::new(0.0, 0.70, 0.0));
+        let (at, fastest) = fly(&mut app, crate_, 120);
+        // Free fall from 0.70 m onto the ground is under 3.5 m/s.
+        assert!(fastest < 3.5, "thrown at {fastest:.1} m/s");
+        assert!((at.y - 0.2).abs() < 0.05, "came to rest at {at}");
+    }
+
+    #[test]
+    fn a_part_clear_of_the_van_may_lean_on_it() {
+        let (mut app, crate_) = van_and_crate(Vec3::new(3.0, 1.0, 0.0));
+        fly(&mut app, crate_, 10);
+        assert!(app.world().get::<ClearOfVehicle>(crate_).is_some());
+        let layers = app.world().get::<CollisionLayers>(crate_).unwrap();
+        assert!(layers.filters.has_all(SimLayer::Vehicle));
+        // Onto the roof: now it stays there.
+        app.world_mut().get_mut::<Position>(crate_).unwrap().0 = Vec3::new(0.0, 2.6, 1.95);
+        app.world_mut().get_mut::<LinearVelocity>(crate_).unwrap().0 = Vec3::ZERO;
+        let (at, _) = fly(&mut app, crate_, 120);
+        assert!(at.y > 1.8, "fell through the van to {at}");
     }
 
     #[test]

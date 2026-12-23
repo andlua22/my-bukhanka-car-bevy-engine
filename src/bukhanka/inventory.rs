@@ -16,7 +16,8 @@ use super::fluids::{
 };
 use super::gearbox_sim::{PartAssemblySocket, check_removal_interlock, spawn_assembly_socket};
 use super::detach::{
-    DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, item_material, let_go,
+    DetachWorld, HullSources, LooseBody, LooseComponents, box_inertia, detach_part, guard_released_items,
+    item_material, let_go,
 };
 use super::messages::{PartDetached, PartInstalled};
 use super::shelf_items::{RestPose, rest_pose, shelf_item};
@@ -315,6 +316,7 @@ impl Plugin for PhysicalInventoryPlugin {
                 )
                     .chain(),
             )
+            .add_systems(FixedUpdate, guard_released_items)
             // Lock held item transform + Avian3D Position/Rotation AFTER PhysicsSystems::Writeback
             // and BEFORE Transform propagation so physics writeback NEVER snaps held parts back to (0,0,0)!
             .add_systems(
