@@ -18,7 +18,7 @@ use super::flexible_wiring::{
 };
 use super::impact_audio::QuietFor;
 use super::fluids::{
-    CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE,
+    CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE, ServicePointKind,
     FUNNEL_MOUTH_M, FUNNEL_STEM_M, RAG_L, SpillDecal, VehicleFluids, pour_amount, puddle_radius, ray_miss, slick_scale, spawn_fluid_droplet, wipe_litres,
     spawn_pour_stream,
 };
@@ -1092,6 +1092,7 @@ fn sync_held_item_transform(
     colliders_q: Query<&Collider>,
     sensors_q: Query<(), With<Sensor>>,
     doorways_q: Query<&DoorwayCollider>,
+    points_q: Query<&FluidServicePoint>,
     // The spatial query reads the poses this writes.
     mut space: ParamSet<(
         SpatialQuery,
@@ -1159,7 +1160,12 @@ fn sync_held_item_transform(
         // Never through a wall: it is drawn in toward the eye instead.
         if let Ok(collider) = colliders_q.get(ent) {
             let filter = SpatialQueryFilter::from_mask(SOLID_LAYERS);
-            let solid = |e| stops_items(e, &sensors_q, &doorways_q);
+            // The drain pan is meant to go over the waste drum, which is no wall to it.
+            let over_drum = items_q.get(ent).is_ok_and(|(i, _)| i.kind == WorkshopKind::OilDrainPan);
+            let solid = |e| {
+                stops_items(e, &sensors_q, &doorways_q)
+                    && !(over_drum && points_q.get(e).is_ok_and(|p| p.kind == ServicePointKind::WasteDrum))
+            };
             at = pulled_back(&space.p0(), collider, cam_tf.translation, at, turn, &filter, &solid);
         }
 

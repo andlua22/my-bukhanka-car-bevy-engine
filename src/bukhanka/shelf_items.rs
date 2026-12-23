@@ -118,8 +118,7 @@ fn cut_head_gasket(
             Mesh3d(meshes.add(Cuboid::from_size(size))),
             MeshMaterial3d(graphite),
             Aabb::from_min_max(size * -0.5, size * 0.5),
-            // The collider is deeper than the sheet: it lies on the underside of it.
-            Transform::from_xyz(0.0, -0.014, 0.0),
+            Transform::IDENTITY,
         ))
         .id();
     queue.entities.push((CODE_BUILT.to_owned(), spare));
@@ -246,6 +245,20 @@ mod tests {
 
     fn boxed(centre: Vec3, size: Vec3) -> (Vec3, Vec3) {
         (centre - size * 0.5, centre + size * 0.5)
+    }
+
+    #[test]
+    fn the_cut_head_gasket_is_a_sheet_about_its_own_origin() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<WorkshopSpawnQueue>()
+            .add_systems(Startup, cut_head_gasket);
+        app.update();
+        // Set any lower, it lay inside the shelf board and only its price was seen.
+        let mut sheets = app.world_mut().query_filtered::<&Transform, With<Mesh3d>>();
+        let sheets: Vec<Vec3> = sheets.iter(app.world()).map(|t| t.translation).collect();
+        assert_eq!(sheets, [Vec3::ZERO]);
     }
 
     fn overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {

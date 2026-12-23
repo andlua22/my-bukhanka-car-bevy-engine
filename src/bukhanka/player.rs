@@ -3954,6 +3954,28 @@ mod tests {
     }
 
     #[test]
+    fn the_drain_pan_is_held_over_the_waste_drum_and_not_in_the_face() {
+        let mut r = Rig::new();
+        let origin = add_workshop(&mut r);
+        let pan = named(&mut r, "Tool_OilDrainPan");
+        take(&mut r, origin, pan);
+        let at = Vec3::new(-8.0, 0.44, 0.0);
+        r.app.world_mut().spawn((
+            FluidServicePoint { kind: ServicePointKind::WasteDrum },
+            FluidContainer { kind: FluidKind::MotorOil, liters: 0.0, max_liters: 200.0 },
+            RigidBody::Static,
+            Collider::cylinder(0.29, 0.88),
+            Transform::from_translation(at),
+        ));
+        r.run(3);
+        let eye = at + Vec3::new(0.0, 0.7, 0.45);
+        r.aim(origin, eye, at + Vec3::Y * 0.2);
+        r.run(3);
+        let reach = r.global(pan).translation.distance(eye);
+        assert!(reach > 0.6, "pulled in to {reach} m from the eye");
+    }
+
+    #[test]
     fn a_thing_too_heavy_to_lift_is_dragged_along_the_floor() {
         let mut r = Rig::new();
         let origin = r.app.world_mut().spawn(Transform::IDENTITY).id();

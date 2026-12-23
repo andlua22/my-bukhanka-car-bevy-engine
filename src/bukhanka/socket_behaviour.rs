@@ -887,8 +887,9 @@ fn update_surface_place_preview(
         *gvis = Visibility::Hidden;
         return;
     };
-    // Jacks have their own green/red axle placement ghost; hide surface ghost when snapping into a socket.
-    if item.kind.is_jack() || target.kind == InteractKind::AssemblySocket {
+    // Jacks have their own green/red axle placement ghost; hide surface ghost when snapping into a socket,
+    // and where what is in the hand is about to be poured or stood in a filler.
+    if item.kind.is_jack() || matches!(target.kind, InteractKind::AssemblySocket | InteractKind::FluidPoint) {
         preview.active = false;
         *gvis = Visibility::Hidden;
         return;
