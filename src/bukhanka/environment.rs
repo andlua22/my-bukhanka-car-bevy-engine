@@ -1336,6 +1336,8 @@ fn setup_garage_and_yard(
                 label,
                 occupied: None,
             },
+            Mesh3d(meshes.add(Torus::new(0.012, 0.04))),
+            MeshMaterial3d(pit_curb_mat.clone()),
             RigidBody::Static,
             Sensor,
             lamp_hook_collider(),
@@ -1608,6 +1610,15 @@ mod tests {
         let tilted = [[218, 128, 218, 255], [38, 128, 218, 255]].concat().repeat(2);
         let n = half_level(2, &tilted, MapKind::Normal, &lut);
         assert_eq!(n[..3], [128, 128, 255]);
+    }
+
+    #[test]
+    fn every_work_lamp_hook_has_a_ring_to_be_seen_by() {
+        let mut app = built_yard();
+        let world = app.world_mut();
+        let mut hooks = world.query_filtered::<(Has<Mesh3d>, Has<MeshMaterial3d<StandardMaterial>>), With<WorkLampHook>>();
+        let seen: Vec<_> = hooks.iter(world).collect();
+        assert_eq!(seen, [(true, true); 3]);
     }
 
     #[test]
