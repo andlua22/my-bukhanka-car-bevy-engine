@@ -233,7 +233,7 @@ fn main() {
         steps.extend([Step::Shot("cover_off", Vec3::new(0.55, 1.85, 0.15), Vec3::new(0.0, 1.1, 1.3)), Step::Wait(0.5)]);
     }
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>())
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {

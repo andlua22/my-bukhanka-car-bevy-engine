@@ -101,7 +101,7 @@ fn main() {
         wanted.iter().flat_map(|w| SHOTS.iter().filter(move |s| s.name.starts_with(w.as_str())).copied()).collect()
     };
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>().set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Bukhanka world QA".to_owned(),
                 resolution: WindowResolution::new(1280, 720),

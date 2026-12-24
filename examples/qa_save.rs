@@ -1257,7 +1257,7 @@ fn main() {
     let made = format!("{out}/made.ron");
     let at_exit = AtExit::default();
     let exit = App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>())
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(slot)
         .insert_resource(at_exit.clone())

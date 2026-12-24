@@ -183,7 +183,7 @@ fn main() {
     app.insert_resource(file);
     app.insert_resource(slot);
     app
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>())
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(probe)
         .insert_resource(Out(out))

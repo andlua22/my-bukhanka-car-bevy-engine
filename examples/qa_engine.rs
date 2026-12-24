@@ -123,7 +123,7 @@ fn main() {
         [Step::Start(0.0), Step::Wait(3.0), Step::CoverOff, Step::Wait(2.0), Step::Shot("engine_built"), Step::Round].into()
     };
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>())
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {

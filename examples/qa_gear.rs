@@ -65,7 +65,7 @@ struct View(Option<GlobalTransform>);
 fn main() {
     let dir = std::env::args().nth(1).expect("output directory");
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>().set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Bukhanka running gear QA".to_owned(),
                 resolution: WindowResolution::new(1280, 720),

@@ -98,7 +98,7 @@ struct Probe {
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.build().disable::<bevy::gilrs::GilrsPlugin>())
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(my_golf_4_car::bukhanka::state::SkipMainMenu)
         .insert_resource(Probe {
