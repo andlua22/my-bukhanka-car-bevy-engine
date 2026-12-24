@@ -2,9 +2,10 @@
 //! slot. Nothing is written unless the writer is armed, which only a game really in progress does:
 //! a new game started, or a load finished.
 //!
-//! Quitting from a menu, closing the window and Ctrl+C all write first. SIGTERM and SIGHUP (the
-//! system shutting down, the launching terminal closed) end the program without it, and what was
-//! played since the last save is lost: Bevy's handler hears only SIGINT.
+//! Quitting from a menu, closing the window and Ctrl+C all write first. Only the first two can be
+//! taken back when the write fails: Bevy asks to exit again every frame after a Ctrl+C. SIGTERM and
+//! SIGHUP (the system shutting down, the launching terminal closed) end the program without a save,
+//! and what was played since the last one is lost: Bevy's handler hears only SIGINT.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

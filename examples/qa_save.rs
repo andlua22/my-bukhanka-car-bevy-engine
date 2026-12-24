@@ -14,7 +14,11 @@
 //! `seat`: New Game, into the driver's seat, the engine started, and quit there. A `continue` with
 //! the same `OUT_DIR` then has to give a driver at the wheel and an engine that runs on.
 //!
-//! `cargo run --example qa_save -- OUT_DIR make|seat|continue|load`
+//! `close`: New Game while the slot is another's, which has to be said and stay said; then, with a
+//! slot nothing can be written to, the window's close is asked for twice: the first has to leave the
+//! window up and say why.
+//!
+//! `cargo run --example qa_save -- OUT_DIR make|seat|continue|load|close`
 //!
 //! Set `XDG_DATA_HOME` to a folder of the probe's own: the slot there is deleted and written. The
 //! game's folder in it has to be empty the first time.
@@ -36,7 +40,7 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::transform::TransformSystems;
 use bevy::ui_widgets::{Activate, Button};
-use bevy::window::{CursorMoved, PresentMode, WindowFocused};
+use bevy::window::{CursorMoved, PresentMode, PrimaryWindow, WindowCloseRequested, WindowFocused};
 use my_golf_4_car::BukhankaGamePlugin;
 use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset, apply_weather_preset};
@@ -50,7 +54,7 @@ use my_golf_4_car::bukhanka::loc_keys::LocKey;
 use my_golf_4_car::bukhanka::messages::PartDetached;
 use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::save::io::{SaveWriter, parse, read, to_ron};
-use my_golf_4_car::bukhanka::save::{Autosave, Baseline, SaveNotice, SaveV1, capture, diff, merge};
+use my_golf_4_car::bukhanka::save::{Autosave, Baseline, SaveNotice, SaveV1, capture, diff, goes_unsaved, merge};
 use my_golf_4_car::bukhanka::shelf_items::{ShopDisplay, SpawnedId};
 use my_golf_4_car::bukhanka::state::{AppState, OverlayAsked, PlayState};
 use my_golf_4_car::bukhanka::tire_physics::TireState;
@@ -965,6 +969,80 @@ fn loaded() -> Vec<Step> {
     steps
 }
 
+/// The slot's lock, held as another run of the game would hold it.
+#[derive(Resource)]
+struct OtherRun(#[allow(dead_code)] std::fs::File);
+
+fn unsaved(world: &World) -> bool {
+    let registry = world.get_resource::<BukhankaRegistry>();
+    goes_unsaved(world.resource::<SaveSlot>(), world.resource::<SaveWriter>(), registry)
+}
+
+fn close_the_window() -> Step {
+    act(|world| {
+        let window = world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).expect("the window");
+        world.write_message(WindowCloseRequested { window });
+    })
+}
+
+fn closing() -> Vec<Step> {
+    use Step::Wait;
+    vec![
+        until("the main menu", 120.0, |w| *w.resource::<State<AppState>>().get() == AppState::MainMenu),
+        Wait(2.0),
+        act(|world| {
+            let mut lock = slot(world).into_os_string();
+            lock.push(".lock");
+            let file = std::fs::File::create(lock).expect("the lock file");
+            file.try_lock().expect("nobody else has it");
+            world.insert_resource(OtherRun(file));
+        }),
+        press(LocKey::MenuNewGame),
+        until("the new game", 60.0, playing),
+        Wait(1.0),
+        act(|world| {
+            let armed = world.resource::<SaveWriter>().armed();
+            let toast = world.resource::<HandsState>().toast.as_ref().map(|t| t.key);
+            let ok = !armed && unsaved(world) && toast == Some(LocKey::SaveElsewhere);
+            check(world, ok, format!("the slot is another's: armed {armed}, said {toast:?}"));
+        }),
+        picture("elsewhere"),
+        Wait(4.0),
+        picture("elsewhere_later"),
+        Wait(0.5),
+        act(|world| {
+            world.remove_resource::<OtherRun>();
+            let path = slot(world);
+            let armed = world.resource_mut::<SaveWriter>().arm(Some(&path));
+            let ok = armed && !unsaved(world);
+            check(world, ok, format!("free again: armed {armed}"));
+            // Under a file, so that nothing can be written there.
+            let not_a_folder = PathBuf::from(&world.resource::<Probe>().out).join("not_a_folder");
+            std::fs::write(&not_a_folder, "").expect("a file in the way");
+            world.resource_mut::<SaveSlot>().0 = Some(not_a_folder.join("slot.ron"));
+        }),
+        Wait(1.0),
+        close_the_window(),
+        Wait(2.0),
+        act(|world| {
+            let windows = world.query::<&Window>().iter(world).count();
+            let overlay = world.get_resource::<State<PlayState>>().is_some_and(|s| *s.get() == PlayState::Overlay);
+            let said = notice(world);
+            let ok = windows == 1 && overlay && said == Some((LocKey::SaveFailedQuit, true));
+            check(world, ok, format!("a close that cannot save: {windows} window, in the settings {overlay}, said {said:?}"));
+        }),
+        picture("close_refused"),
+        Wait(1.0),
+        act(|world| {
+            let fails = world.resource::<Probe>().fails;
+            println!("QA script done, {fails} failures so far; asking to close again");
+        }),
+        close_the_window(),
+        Wait(10.0),
+        act(|world| check(world, false, "asked again, the game did not go".into())),
+    ]
+}
+
 fn probe(world: &mut World) {
     world.resource_scope(|world, mut probe: Mut<Probe>| {
         let now = world.resource::<Time<Real>>().elapsed_secs();
@@ -1160,11 +1238,15 @@ fn main() {
     let slot = SaveSlot::default();
     let path = own_folder::claim(slot.0.as_deref());
     let steps = match part.as_str() {
-        "make" | "seat" => {
+        "make" | "seat" | "close" => {
             for old in beside(&path) {
                 let _ = std::fs::remove_file(old);
             }
-            if part == "make" { script() } else { seated() }
+            match part.as_str() {
+                "make" => script(),
+                "seat" => seated(),
+                _ => closing(),
+            }
         }
         "continue" => continued().into_iter().chain(quit()).collect(),
         "load" => loaded(),
