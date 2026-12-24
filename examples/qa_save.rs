@@ -717,9 +717,7 @@ fn mark_places() -> Step {
     })
 }
 
-/// What has gone more than 2 cm from where it was marked. A drawn bolt has nothing to stop its
-/// rolling: it is still on its way long after it was dropped, with no load at all (the steps of
-/// `make` show it), and a save keeps no speed. So it is listed and given more room.
+/// What has gone more than 2 cm from where it was marked: listed, and past 5 cm a failure.
 fn moved(label: &'static str) -> Step {
     act(move |world| {
         let marked = world.remove_resource::<Still>().expect("marked places");
@@ -731,7 +729,7 @@ fn moved(label: &'static str) -> Step {
             .collect();
         gone.sort_by(|a, b| b.0.total_cmp(&a.0));
         let worst = gone.first().map_or(0.0, |g| g.0);
-        let bad = gone.iter().any(|(d, name)| *d >= if name.starts_with("Loose_Bolt") { 0.15 } else { 0.05 });
+        let bad = gone.iter().any(|(d, _)| *d >= 0.05);
         check(world, !bad, format!("{label}: of {} bodies {} moved over 2 cm, the most {worst:.3} m", marked.0.len(), gone.len()));
         for (d, name) in gone.iter().take(10) {
             println!("QA      {name} {d:.3} m");

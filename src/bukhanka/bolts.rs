@@ -75,15 +75,17 @@ impl LooseFastener {
     }
 }
 
-/// A cylinder round the prototype mesh, whose bolt axis is +Y.
+/// A box round the prototype mesh, whose bolt axis is +Y: the flats of a hex head, on which a
+/// bolt that is let go lies where it lands. A smooth cylinder rolled on for tens of seconds.
 fn collider_of(mesh: &Mesh) -> Option<(Collider, Vec3)> {
     let VertexAttributeValues::Float32x3(points) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
     let (lo, hi) = points
         .iter()
         .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p.into()), hi.max(p.into())));
     let size = hi - lo;
-    let cylinder = Collider::cylinder(0.5 * size.x.max(size.z), size.y);
-    Some((Collider::compound(vec![((lo + hi) * 0.5, Quat::IDENTITY, cylinder)]), size))
+    let across = size.x.max(size.z);
+    let flats = Collider::cuboid(across, size.y, across);
+    Some((Collider::compound(vec![((lo + hi) * 0.5, Quat::IDENTITY, flats)]), size))
 }
 
 /// Puts one bolt of `size` into the world at `at`.
@@ -100,7 +102,7 @@ pub fn spawn_fastener(
     let proto = prototype(size).map_or("Bolt_M8_13mm", |p| p.0);
     let found = library.meshes.iter().find(|(name, _)| name.starts_with(proto));
     let shape = found.and_then(|(_, mesh)| meshes.get(mesh)).and_then(collider_of);
-    let (collider, extent) = shape.unwrap_or_else(|| (Collider::cylinder(0.01, 0.035), Vec3::new(0.02, 0.035, 0.02)));
+    let (collider, extent) = shape.unwrap_or_else(|| (Collider::cuboid(0.02, 0.035, 0.02), Vec3::new(0.02, 0.035, 0.02)));
     let body = LooseBody {
         collider,
         mass_kg: fastener.mass_kg(),
@@ -133,6 +135,49 @@ pub fn spawn_fastener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::time::TimeUpdateStrategy;
+    use std::time::Duration;
+
+    #[test]
+    fn a_bolt_that_rolls_on_a_flat_floor_soon_lies_still() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
+            PhysicsPlugins::default(),
+        ))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 64.0)));
+        app.finish();
+        app.cleanup();
+        app.world_mut().spawn((RigidBody::Static, Collider::cuboid(40.0, 1.0, 40.0), Transform::from_xyz(0.0, -0.5, 0.0)));
+        // On its side, rolling as fast as one does that is let go of carelessly.
+        let at = Transform::from_xyz(0.0, 0.012, 0.0).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+        // Round, as the prototype's mesh is seen from its axis: the collider is made from it as in
+        // the game.
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Cylinder::new(0.0085, 0.035));
+        let bolt = app
+            .world_mut()
+            .run_system_once(move |mut commands: Commands, meshes: Res<Assets<Mesh>>| {
+                let mut library = FastenerLibrary::default();
+                library.meshes.insert("Bolt_M8_13mm.steel".into(), mesh.clone());
+                let rolling = Vec3::Z * 0.6;
+                spawn_fastener(&mut commands, &library, &meshes, 13, at, rolling)
+            })
+            .unwrap();
+        for _ in 0..64 * 4 {
+            app.update();
+        }
+        let after = app.world().get::<Position>(bolt).unwrap().0;
+        for _ in 0..64 * 20 {
+            app.update();
+        }
+        let at_last = app.world().get::<Position>(bolt).unwrap().0;
+        assert!(after.xz().length() < 0.25, "rolled {after}");
+        assert!(at_last.distance(after) < 0.005, "still going after four seconds: {after} to {at_last}");
+    }
 
     #[test]
     fn a_handful_holds_eight_of_a_size() {
