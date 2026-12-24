@@ -738,6 +738,8 @@
         "SettingsTaa": "TAA",
         "SettingsFog": "Туман",
         "SettingsShadows": "Тіні",
+        "SettingsFullscreen": "На весь екран",
+        "SettingsVsync": "Вертикальна синхронізація",
         "SettingsFov": "Кут огляду",
         "SettingsDegrees": "{0}°",
         "SettingsMouse": "Миша і стік",

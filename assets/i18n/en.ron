@@ -738,6 +738,8 @@
         "SettingsTaa": "TAA",
         "SettingsFog": "Fog",
         "SettingsShadows": "Shadows",
+        "SettingsFullscreen": "Full screen",
+        "SettingsVsync": "Vertical sync",
         "SettingsFov": "Field of view",
         "SettingsDegrees": "{0}°",
         "SettingsMouse": "Mouse and stick",

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use bevy::window::PrimaryWindow;
+use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
@@ -15,6 +15,7 @@ use my_golf_4_car::bukhanka::input::{Action, Bindings, Input};
 use my_golf_4_car::bukhanka::player::LookCaptureState;
 use my_golf_4_car::bukhanka::settings::{
     FOV_RANGE, GameSettings, SENSITIVITY_RANGE, SettingsFile, SettingsFilePlugin, SettingsPlugin, Volumes, data_dir,
+    show_window,
 };
 use my_golf_4_car::bukhanka::state::SkipMainMenu;
 
@@ -58,6 +59,8 @@ fn changed() -> GameSettings {
         taa: false,
         fog: Some(true),
         shadows: false,
+        fullscreen: true,
+        vsync: false,
         fov_deg: 91.0,
         volume: Volumes { master: 0.5, engine: 0.25, effects: 0.0, ambient: 0.75, interface: 0.1 },
         mouse_sensitivity: 2.5,
@@ -335,4 +338,51 @@ fn what_was_saved_is_handed_to_the_game_and_time_and_weather_only_once() {
     let atmos = app.world().resource::<AtmosControlState>();
     assert_eq!((atmos.fog_enabled, atmos.fog_before), (false, Some((180.0, 0.85))));
     assert_eq!(knobs::get("fog.distance", 1.0), 0.0);
+}
+
+#[test]
+fn the_window_follows_its_two_settings_and_is_left_alone_at_the_defaults() {
+    let mut app = App::new();
+    app.init_resource::<GameSettings>()
+        .add_systems(Update, show_window.run_if(resource_changed::<GameSettings>));
+    // As a probe opens it: at the defaults that stays.
+    let window = Window { present_mode: PresentMode::AutoNoVsync, ..default() };
+    let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+    let shown = |app: &App| {
+        let window = app.world().get::<Window>(window).unwrap();
+        (window.mode, window.present_mode)
+    };
+    app.update();
+    assert_eq!(shown(&app), (WindowMode::Windowed, PresentMode::AutoNoVsync));
+
+    let borderless = WindowMode::BorderlessFullscreen(MonitorSelection::Current);
+    settings(&mut app).fullscreen = true;
+    app.update();
+    assert_eq!(shown(&app), (borderless, PresentMode::AutoNoVsync));
+    settings(&mut app).vsync = false;
+    app.update();
+    settings(&mut app).vsync = true;
+    app.update();
+    assert_eq!(shown(&app), (borderless, PresentMode::Fifo));
+    settings(&mut app).fullscreen = false;
+    app.update();
+    assert_eq!(shown(&app), (WindowMode::Windowed, PresentMode::Fifo));
+}
+
+#[test]
+fn settings_read_from_a_file_reach_the_window_at_the_start() {
+    let mut app = App::new();
+    app.insert_resource(GameSettings::from_ron("(fullscreen: true, vsync: false)").unwrap())
+        .add_systems(Update, show_window.run_if(resource_changed::<GameSettings>));
+    let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+    app.update();
+    let window = app.world().get::<Window>(window).unwrap();
+    assert_eq!(window.mode, WindowMode::BorderlessFullscreen(MonitorSelection::Current));
+    assert_eq!(window.present_mode, PresentMode::AutoNoVsync);
+}
+
+#[test]
+fn an_older_file_leaves_the_window_as_it_was() {
+    let old = GameSettings::from_ron("(language: En, taa: false)").unwrap();
+    assert_eq!((old.fullscreen, old.vsync), (false, true));
 }

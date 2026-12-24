@@ -11,6 +11,7 @@ use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::app::OnAppExitSystems;
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
+use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,10 @@ pub struct GameSettings {
     /// `None`: as the look has it.
     pub fog: Option<bool>,
     pub shadows: bool,
+    /// Borderless over the monitor the window is on; otherwise a window.
+    pub fullscreen: bool,
+    /// Frames wait for the screen.
+    pub vsync: bool,
     pub fov_deg: f32,
     pub volume: Volumes,
     pub mouse_sensitivity: f32,
@@ -84,6 +89,8 @@ impl Default for GameSettings {
             taa: true,
             fog: None,
             shadows: true,
+            fullscreen: false,
+            vsync: true,
             fov_deg: LookCaptureState::default().base_fov_deg,
             volume: Volumes::default(),
             mouse_sensitivity: 1.0,
@@ -272,7 +279,34 @@ impl Plugin for SettingsPlugin {
             // After the atmosphere has its knobs, and again where the F9 editor may have turned them.
             .add_systems(PostStartup, read_look)
             .add_systems(OnEnter(PlayState::Overlay), (read_look, follow_the_editor).chain())
-            .add_systems(Update, apply.run_if(resource_changed::<GameSettings>).before(sync_controls_to_atmos));
+            .add_systems(
+                Update,
+                (apply.before(sync_controls_to_atmos), show_window).run_if(resource_changed::<GameSettings>),
+            );
+    }
+}
+
+/// Gives the window its mode and its wait for the screen. Only what differs from the last time, so
+/// that at the defaults a window is left as whoever opened it set it up. No exclusive fullscreen:
+/// on Wayland it does nothing.
+pub fn show_window(
+    settings: Res<GameSettings>,
+    mut handed: Local<Option<(bool, bool)>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let Ok(mut window) = windows.single_mut() else { return };
+    let now = (settings.fullscreen, settings.vsync);
+    let usual = GameSettings::default();
+    let was = handed.replace(now).unwrap_or((usual.fullscreen, usual.vsync));
+    if now.0 != was.0 {
+        window.mode = if now.0 {
+            WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+        } else {
+            WindowMode::Windowed
+        };
+    }
+    if now.1 != was.1 {
+        window.present_mode = if now.1 { PresentMode::Fifo } else { PresentMode::AutoNoVsync };
     }
 }
 

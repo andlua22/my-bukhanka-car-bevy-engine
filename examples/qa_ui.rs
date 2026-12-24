@@ -1,7 +1,7 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load]`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load|window|boot]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
 //! `save` changes the settings and quits; `load`, run next, finds them after the restart. Both use
@@ -18,6 +18,8 @@ mod settings;
 mod sizes;
 #[path = "qa_ui_parts/tabs.rs"]
 mod tabs;
+#[path = "qa_ui_parts/window.rs"]
+mod window;
 
 use std::collections::VecDeque;
 
@@ -164,6 +166,10 @@ fn main() {
     } else {
         let path = std::path::Path::new(&out).join("settings.ron");
         let _ = std::fs::remove_file(&path);
+        if part == "boot" {
+            std::fs::create_dir_all(&out).expect("an output folder");
+            std::fs::write(&path, window::BOOT_FILE).expect("the settings to start from");
+        }
         SettingsFile(Some(std::path::absolute(path).expect("an output folder")))
     };
     // The same for the saved game.
@@ -727,6 +733,17 @@ fn script(out: &str, part: &str) -> Vec<Step> {
         s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
         s.push(Step::Seconds(WARMUP_S));
         s.extend(if part == "save" { settings::change_all() } else { settings::after_a_restart() });
+        s.extend(quit());
+        return s;
+    }
+    if matches!(part, "window" | "boot") {
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        if part == "boot" {
+            s.extend(window::after_boot());
+        } else {
+            s.extend(window::script());
+        }
         s.extend(quit());
         return s;
     }

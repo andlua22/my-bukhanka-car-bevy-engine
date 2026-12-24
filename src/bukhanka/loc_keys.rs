@@ -760,6 +760,8 @@ loc_keys!(
     SettingsTaa,
     SettingsFog,
     SettingsShadows,
+    SettingsFullscreen,
+    SettingsVsync,
     SettingsFov,
     SettingsDegrees,
     SettingsMouse,
