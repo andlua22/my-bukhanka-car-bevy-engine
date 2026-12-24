@@ -507,6 +507,7 @@ loc_keys!(
     MenuOldNotKept,
     SaveDone,
     SaveFailed,
+    SaveFailedQuit,
     LoadingSave,
     LoadMissing,
     LoadNewer,

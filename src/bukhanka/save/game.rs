@@ -1,21 +1,28 @@
 //! The save in the running game: the world as it was born, and when the game is written to the
 //! slot. Nothing is written unless the writer is armed, which only a game really in progress does:
 //! a new game started, or a load finished.
+//!
+//! Quitting from a menu, closing the window and Ctrl+C all write first. SIGTERM and SIGHUP (the
+//! system shutting down, the launching terminal closed) end the program without it, and what was
+//! played since the last save is lost: Bevy's handler hears only SIGINT.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bevy::app::OnAppExitSystems;
+use bevy::ecs::message::MessageCursor;
 use bevy::prelude::*;
+use bevy::window::{PrimaryWindow, WindowCloseRequested, close_when_requested};
 
 use super::super::assets::{BUKHANKA_GLBS, BukhankaRegistry, WorkshopSpawnQueue};
 use super::super::fluids::VehicleFluids;
 use super::super::i18n::{LocKey, Msg};
 use super::super::inventory::HandsState;
 use super::super::engine_sim::EngineSimState;
-use super::super::state::{AppState, PlayState, SkipMainMenu};
+use super::super::state::{AppState, OverlayAsked, PlayState, SkipMainMenu};
 use super::super::tire_physics::VehicleTiresState;
 use super::super::ui::main_menu::SaveSlot;
+use super::super::ui::overlay::Tab;
 use super::capture::capture;
 use super::dto::SaveV1;
 use super::io::{SaveWriter, WriteError};
@@ -47,6 +54,8 @@ pub struct Autosave {
     telling: bool,
     was_in_cab: bool,
     not_before: Duration,
+    /// A quit was stopped because the game could not be written: the next one is not.
+    quit_stopped: bool,
 }
 
 impl Default for Autosave {
@@ -59,6 +68,7 @@ impl Default for Autosave {
             telling: false,
             was_in_cab: false,
             not_before: Duration::ZERO,
+            quit_stopped: false,
         }
     }
 }
@@ -68,8 +78,10 @@ impl Default for Autosave {
 #[derive(Resource, Debug, Default)]
 pub struct SaveNotice(pub Option<(Msg, bool)>);
 
-fn forget_the_notice(mut notice: ResMut<SaveNotice>) {
+fn forget_the_notice(mut notice: ResMut<SaveNotice>, mut auto: ResMut<Autosave>) {
     notice.0 = None;
+    // Back in play, the next quit is a new one and is warned of again.
+    auto.quit_stopped = false;
 }
 
 impl Autosave {
@@ -91,6 +103,7 @@ impl Plugin for SavePlugin {
             .add_systems(PreStartup, probes_keep_no_game)
             .add_systems(OnExit(PlayState::Overlay), forget_the_notice)
             .add_systems(OnExit(AppState::MainMenu), forget_the_notice)
+            .add_systems(Last, hold_the_window.before(close_when_requested))
             // In `Last`: what the frame's commands ask for is done, and the player who left the cab
             // has been set down beside it. Closing the window says `AppExit` here too.
             .add_systems(
@@ -165,7 +178,10 @@ pub(super) fn say(world: &mut World, what: LocKey) {
     if let Some(mut hands) = world.get_resource_mut::<HandsState>() {
         hands.notify(what);
     }
-    let wrong = matches!(what, LocKey::SaveFailed | LocKey::LoadNotKept | LocKey::SaveElsewhere);
+    let wrong = matches!(
+        what,
+        LocKey::SaveFailed | LocKey::SaveFailedQuit | LocKey::LoadNotKept | LocKey::SaveElsewhere
+    );
     if let Some(mut notice) = world.get_resource_mut::<SaveNotice>() {
         notice.0 = Some((what.into(), wrong));
     }
@@ -189,6 +205,7 @@ pub(super) fn written(world: &mut World, result: Result<(), WriteError>) {
     match result {
         Ok(()) => {
             info!("save: written");
+            auto.quit_stopped = false;
             if telling {
                 say(world, LocKey::SaveDone);
             }
@@ -248,9 +265,26 @@ fn keep_the_game(world: &mut World) {
     }
 }
 
+/// Closing the window asks to quit like the Quit buttons, and the window is not to go before the
+/// game is written: a write that fails is said on it.
+fn hold_the_window(world: &mut World) {
+    if slot_of_the_game(world).is_none() {
+        return;
+    }
+    let primary = world.query_filtered::<Entity, With<PrimaryWindow>>().iter(world).next();
+    let Some(asked) = world.get_resource::<Messages<WindowCloseRequested>>() else { return };
+    if !MessageCursor::default().read(asked).any(|close| Some(close.window) == primary) {
+        return;
+    }
+    world.resource_mut::<Messages<WindowCloseRequested>>().clear();
+    world.resource_mut::<Messages<AppExit>>().write(AppExit::Success);
+}
+
 /// The game is closing: what is being written is finished, then the game as it is now is written
-/// before the program goes.
+/// before the program goes. If that write of a game in play fails, the game stays and says so;
+/// quitting again leaves all the same.
 fn leave(world: &mut World, slot: Option<PathBuf>) {
+    let in_play = slot.is_some();
     let result = match slot {
         Some(slot) => {
             let save = timed_capture(world);
@@ -260,7 +294,31 @@ fn leave(world: &mut World, slot: Option<PathBuf>) {
     };
     match result {
         Some(Ok(())) => info!("save: written on leaving"),
-        Some(Err(error)) => error!("save: not written on leaving: {error:?}"),
+        Some(Err(error)) => {
+            error!("save: not written on leaving: {error:?}");
+            if in_play && !world.resource::<Autosave>().quit_stopped {
+                stay(world, error);
+            }
+        }
         None => {}
+    }
+}
+
+/// Takes the quit back, and shows the settings, where it is said whatever was on the screen.
+fn stay(world: &mut World, error: WriteError) {
+    world.resource_mut::<Messages<AppExit>>().clear();
+    written(world, Err(error));
+    world.resource_mut::<Autosave>().quit_stopped = true;
+    say(world, LocKey::SaveFailedQuit);
+    if let Some(mut tab) = world.get_resource_mut::<Tab>() {
+        tab.set_if_neq(Tab::Settings);
+    }
+    if let Some(mut asked) = world.get_resource_mut::<OverlayAsked>() {
+        *asked = OverlayAsked::Settings;
+    }
+    if world.get_resource::<State<PlayState>>().is_some_and(|s| *s.get() == PlayState::Running)
+        && let Some(mut next) = world.get_resource_mut::<NextState<PlayState>>()
+    {
+        next.set(PlayState::Overlay);
     }
 }

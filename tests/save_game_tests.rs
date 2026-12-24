@@ -10,6 +10,7 @@ use bevy::input::InputPlugin;
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
 use bevy::time::TimeUpdateStrategy;
+use bevy::window::{PrimaryWindow, WindowCloseRequested};
 use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart, VehicleModule};
 use my_golf_4_car::bukhanka::bolts::LooseFastener;
 use my_golf_4_car::bukhanka::detach::ClearOfVehicle;
@@ -557,4 +558,62 @@ fn a_game_whose_slot_another_run_has_is_loaded_and_not_written() {
     set_money(&mut app, 5);
     quit(&mut app);
     assert_eq!(money(&slot), Some(100), "the other's game");
+}
+
+/// A slot under a file, which nothing can be written to.
+fn blocked(name: &str) -> PathBuf {
+    let not_a_folder = folder(name).join("file");
+    fs::write(&not_a_folder, "").unwrap();
+    not_a_folder.join("slot.ron")
+}
+
+#[test]
+fn a_quit_whose_save_fails_is_stopped_once_and_said() {
+    let mut app = playing(&blocked("quit-fail"));
+    quit(&mut app);
+    assert_eq!(app.should_exit(), None, "the game stays");
+    assert!(toast(&app).unwrap().contains(LocKey::SaveFailedQuit.id()), "{:?}", toast(&app));
+    app.update();
+    assert_eq!(stage_of_play(&app), Some(PlayState::Overlay), "where it can be read");
+    quit(&mut app);
+    assert_eq!(app.should_exit(), Some(AppExit::Success), "asked again, it goes");
+
+    // Gone back to the game, the next quit is warned of anew.
+    let mut app = playing(&blocked("quit-fail-twice"));
+    quit(&mut app);
+    app.update();
+    app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Running);
+    app.update();
+    app.update();
+    quit(&mut app);
+    assert_eq!(app.should_exit(), None);
+}
+
+/// The window's close button, where there is a window.
+fn close_the_window(app: &mut App) {
+    app.add_message::<WindowCloseRequested>();
+    let window = app.world_mut().spawn(PrimaryWindow).id();
+    app.world_mut().write_message(WindowCloseRequested { window });
+    app.update();
+}
+
+#[test]
+fn closing_the_window_writes_the_game_before_it_goes() {
+    let slot = folder("close").join("slot.ron");
+    let mut app = playing(&slot);
+    set_money(&mut app, 9);
+    close_the_window(&mut app);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    assert_eq!(money(&slot), Some(9));
+
+    let mut app = playing(&blocked("close-fail"));
+    close_the_window(&mut app);
+    assert_eq!(app.should_exit(), None);
+    assert!(app.world().resource::<Messages<WindowCloseRequested>>().is_empty(), "the window stays open");
+
+    // With no game in play the window is Bevy's to close.
+    let mut app = game(&slot);
+    go(&mut app, AppState::MainMenu);
+    close_the_window(&mut app);
+    assert!(!app.world().resource::<Messages<WindowCloseRequested>>().is_empty());
 }

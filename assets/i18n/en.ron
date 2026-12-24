@@ -485,6 +485,7 @@
         "MenuOldNotKept": "The saved game could not be copied, so no new game was started.",
         "SaveDone": "Game saved.",
         "SaveFailed": "The game could not be saved.",
+        "SaveFailedQuit": "The game could not be saved. Quit again to leave without saving.",
         "LoadingSave": "Loading the saved game...",
         "LoadMissing": "There is no saved game.",
         "LoadNewer": "The saved game is from a newer version of the game. It was left as it is.",
