@@ -5,7 +5,8 @@
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
 //! `save` changes the settings and quits; `load`, run next, finds them after the restart. Both use
-//! the game's own settings file under `XDG_DATA_HOME`; the other parts keep theirs in `OUT_DIR`.
+//! the game's own settings file and save slot under `XDG_DATA_HOME`; the other parts keep theirs in
+//! `OUT_DIR`. A new game is written to its slot, so no part may be left with the player's own.
 
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
@@ -163,8 +164,25 @@ fn main() {
         let _ = std::fs::remove_file(&path);
         SettingsFile(Some(std::path::absolute(path).expect("an output folder")))
     };
+    // The same for the saved game.
+    let slot = if matches!(part.as_str(), "save" | "load") {
+        let xdg = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
+        let slot = SaveSlot::default();
+        assert!(slot.0.as_ref().is_some_and(|p| p.starts_with(&xdg)), "the slot is not under XDG_DATA_HOME");
+        slot
+    } else {
+        let path = std::path::Path::new(&out).join("slot.ron");
+        SaveSlot(Some(std::path::absolute(path).expect("an output folder")))
+    };
+    if part != "load" {
+        for path in slot.0.iter() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(path.with_extension("ron.bak"));
+        }
+    }
     let mut app = App::new();
     app.insert_resource(file);
+    app.insert_resource(slot);
     app
         .add_plugins(DefaultPlugins)
         .add_plugins(BukhankaGamePlugin)

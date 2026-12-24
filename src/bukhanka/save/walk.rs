@@ -77,7 +77,8 @@ impl Walk {
 
     /// Radians: a whole turn more is the same direction.
     pub fn angle(&mut self, value: &mut f32, other: &f32) {
-        let near = if self.mending() { *other } else { *value + (*other - *value + PI).rem_euclid(TAU) - PI };
+        // The turn between them is bracketed: added and taken away again, `PI` leaves a trace.
+        let near = if self.mending() { *other } else { *value + ((*other - *value + PI).rem_euclid(TAU) - PI) };
         self.number(value, near, self.tolerance.unwrap_or(0.0));
     }
 

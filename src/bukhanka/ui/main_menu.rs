@@ -1,7 +1,7 @@
 //! The main menu: a panel on the left third over the live world, while the camera goes round the van.
 
 use std::f32::consts::TAU;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bevy::input::ButtonState;
 use bevy::input::keyboard::KeyboardInput;
@@ -17,6 +17,7 @@ use crate::bukhanka::i18n::LocKey;
 use crate::bukhanka::inventory::InteractionTarget;
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
 use crate::bukhanka::player_character::FpSegment;
+use crate::bukhanka::save::io::{self, SaveWriter};
 use crate::bukhanka::settings::data_dir;
 use crate::bukhanka::state::AppState;
 
@@ -32,8 +33,9 @@ impl Default for SaveSlot {
 }
 
 impl SaveSlot {
+    /// Whether there is a game to continue, in the slot or in the one before it.
     pub fn exists(&self) -> bool {
-        self.0.as_deref().is_some_and(Path::is_file)
+        self.0.as_deref().is_some_and(io::exists)
     }
 }
 
@@ -70,6 +72,8 @@ enum Screen {
     Start,
     /// Asked before a new game where there is a saved one.
     StartOver,
+    /// The saved game could not be copied aside, so no new one was started.
+    NotKept,
     Settings,
     /// The first screen again, on the button that led away from it.
     BackFromStartOver,
@@ -79,7 +83,7 @@ enum Screen {
 impl Screen {
     fn back(self) -> Option<Self> {
         match self {
-            Self::StartOver => Some(Self::BackFromStartOver),
+            Self::StartOver | Self::NotKept => Some(Self::BackFromStartOver),
             Self::Settings => Some(Self::BackFromSettings),
             _ => None,
         }
@@ -98,6 +102,7 @@ pub struct MainMenuPlugin;
 impl Plugin for MainMenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SaveSlot>()
+            .init_resource::<SaveWriter>()
             .init_resource::<Screen>()
             .insert_resource(MenuOrbit(0.6))
             .add_systems(OnEnter(AppState::MainMenu), (spawn_menu, step_out_of_the_world))
@@ -188,6 +193,7 @@ fn fill_menu(
             start_screen(menu, &fonts, *screen, slot.exists())
         }
         Screen::StartOver => start_over_screen(menu, &fonts),
+        Screen::NotKept => not_kept_screen(menu, &fonts),
         Screen::Settings => {
             menu.spawn(header(&fonts, LocKey::MenuSettings, 15.0));
             menu.spawn(settings_panel::panel());
@@ -201,21 +207,45 @@ fn play(_: On<Activate>, mut next: ResMut<NextState<AppState>>) {
     next.set(AppState::InGame);
 }
 
+/// The saved game, if there is one, is first copied where nothing writes over it: the new game's
+/// own saves are to take its place. From here on the game is written.
+fn new_game(
+    _: On<Activate>,
+    slot: Res<SaveSlot>,
+    mut writer: ResMut<SaveWriter>,
+    mut screen: ResMut<Screen>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if let Some(slot) = &slot.0 {
+        match io::keep_old(slot) {
+            Ok(copies) => copies.iter().for_each(|copy| info!("save: the old game is kept as {}", copy.display())),
+            Err(error) => {
+                warn!("save: cannot keep the old game: {error}");
+                *screen = Screen::NotKept;
+                return;
+            }
+        }
+    }
+    writer.arm();
+    next.set(AppState::InGame);
+}
+
 fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, saved: bool) {
-    // Phase 9 loads the slot here.
+    // TODO(9.3): load the slot here. Until then the writer stays unarmed, so that the world that
+    // is not the saved game is never written over it.
     if saved {
         menu.spawn(button(fonts, LocKey::MenuContinue)).observe(play);
     } else {
         menu.spawn(disabled_button(fonts, LocKey::MenuContinue));
     }
-    let mut new_game = menu.spawn(button(fonts, LocKey::MenuNewGame));
+    let mut new = menu.spawn(button(fonts, LocKey::MenuNewGame));
     if saved {
-        new_game.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::StartOver);
+        new.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::StartOver);
     } else {
-        new_game.observe(play);
+        new.observe(new_game);
     }
     if screen != Screen::BackFromSettings {
-        new_game.insert(AutoFocus);
+        new.insert(AutoFocus);
     }
     let mut settings = menu.spawn(button(fonts, LocKey::MenuSettings));
     settings.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::Settings);
@@ -230,9 +260,15 @@ fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, 
 
 fn start_over_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts) {
     menu.spawn(text(fonts, LocKey::MenuStartOver, 14.0, TEXT));
-    menu.spawn(button(fonts, LocKey::MenuStartOverYes)).observe(play);
+    menu.spawn(button(fonts, LocKey::MenuStartOverYes)).observe(new_game);
     // The harmless answer is the one Enter finds.
     menu.spawn((button(fonts, LocKey::MenuStartOverNo), AutoFocus))
+        .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromStartOver);
+}
+
+fn not_kept_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts) {
+    menu.spawn(text(fonts, LocKey::MenuOldNotKept, 14.0, TEXT));
+    menu.spawn((button(fonts, LocKey::MenuBack), AutoFocus))
         .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromStartOver);
 }
 

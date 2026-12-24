@@ -85,7 +85,7 @@ impl Plugin for BukhankaGamePlugin {
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,
-                (ui::GameUiPlugin, state::AppStatePlugin, settings::SettingsPlugin),
+                (ui::GameUiPlugin, state::AppStatePlugin, settings::SettingsPlugin, save::SavePlugin),
             ));
     }
 }

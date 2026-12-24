@@ -6,9 +6,9 @@ use bevy::input::{ButtonState, InputSystems};
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
-use super::assets::BukhankaRegistry;
 use super::audio::{AmbientChan, EngineChan, SfxChan};
 use super::player::LookCaptureState;
+use super::save::Baseline;
 
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AppState {
@@ -76,11 +76,12 @@ impl Plugin for AppStatePlugin {
 
 fn leave_boot(
     time: Res<Time>,
-    registry: Res<BukhankaRegistry>,
+    // Taken once the world is complete, which the registry's two flags alone do not say.
+    baseline: Option<Res<Baseline>>,
     skip: Option<Res<SkipMainMenu>>,
     mut next: ResMut<NextState<AppState>>,
 ) {
-    if registry.vehicle_ready && registry.tools_ready && time.elapsed_secs() > BOOT_MIN_S {
+    if baseline.is_some() && time.elapsed_secs() > BOOT_MIN_S {
         next.set(if skip.is_some() { AppState::InGame } else { AppState::MainMenu });
     }
 }

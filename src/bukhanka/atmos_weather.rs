@@ -58,6 +58,8 @@ pub struct AtmosControlState {
     pub hour: f32,
     pub time_speed: f32,
     pub preset: WeatherPreset,
+    /// Whether `preset` was chosen: otherwise the sky is the look's own, whatever it says.
+    pub weather_chosen: bool,
     pub ssao_enabled: bool,
     pub fog_enabled: bool,
     pub shadows_enabled: bool,
@@ -78,6 +80,7 @@ impl Default for AtmosControlState {
             hour: 10.5,
             time_speed: 6.0,
             preset: WeatherPreset::Clear,
+            weather_chosen: false,
             ssao_enabled: true,
             fog_enabled: true,
             shadows_enabled: true,
@@ -186,7 +189,7 @@ fn seed_knobs(defaults: &[(&str, f32)]) {
 }
 
 pub fn apply_weather_preset(ctrl: &mut AtmosControlState, preset: WeatherPreset) {
-    ctrl.preset = preset;
+    (ctrl.preset, ctrl.weather_chosen) = (preset, true);
     // The new weather brings its own fog.
     ctrl.fog_before = None;
     if preset == WeatherPreset::FoggyMorning {
@@ -216,7 +219,7 @@ pub fn restore_look(ctrl: &mut AtmosControlState, saved: &BTreeMap<String, f32>,
     for name in WEATHER_KNOBS {
         knobs::set(name, of(name));
     }
-    (ctrl.preset, ctrl.dirty) = (WeatherPreset::default(), false);
+    (ctrl.preset, ctrl.dirty, ctrl.weather_chosen) = (WeatherPreset::default(), false, false);
 
     let haze = (of("fog.distance").unwrap_or(0.0), of("shafts.strength").unwrap_or(0.0));
     let hazy = haze.0 > 0.0 || haze.1 > 0.0;
