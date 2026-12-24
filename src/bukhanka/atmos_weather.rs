@@ -15,7 +15,9 @@ pub fn camera_volumetrics() -> VolumetricFog {
         ambient_color: Color::srgb(0.76, 0.82, 0.90),
         ambient_intensity: 0.05,
         jitter: 0.5,
-        step_count: 28,
+        // Each step looks up the shadow maps of the sun and the lamps for every pixel: 28 steps cost
+        // some 5 ms more in the garage, for a picture that cannot be told from this one.
+        step_count: 16,
     }
 }
 
@@ -167,7 +169,7 @@ const LOOK_DEFAULTS: &[(&str, f32)] = &[
     ("fog.distance", 240.0),
     ("shafts.strength", 0.85),
     // Atmos replaces the camera's VolumetricFog when its step count differs from this.
-    ("shafts.steps", 28.0),
+    ("shafts.steps", 16.0),
     ("shadows.contact", 1.0),
     ("shadows.distance", 110.0),
     ("shadows.cascades", 4.0),
