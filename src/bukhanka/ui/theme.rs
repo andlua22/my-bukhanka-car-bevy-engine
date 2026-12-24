@@ -141,6 +141,11 @@ pub fn button(fonts: &Fonts, msg: impl Into<Msg>) -> impl Bundle {
     (Button, frame(UiRect::axes(px(x), px(y))), children![bold(fonts, msg, 14.0, TEXT)])
 }
 
+/// A button that fits a line of a list.
+pub fn small_button(fonts: &Fonts, msg: impl Into<Msg>) -> impl Bundle {
+    (Button, frame(UiRect::axes(px(8), px(2))), children![text(fonts, msg, 12.0, TEXT)])
+}
+
 /// A button that cannot be pressed: the focus passes it by.
 pub fn disabled_button(fonts: &Fonts, msg: impl Into<Msg>) -> impl Bundle {
     let (x, y) = BUTTON_PADDING;

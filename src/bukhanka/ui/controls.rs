@@ -1,0 +1,435 @@
+//! The controls page of the settings: what is on every action, by keys and by pad, and the putting of
+//! something else there.
+
+use bevy::ecs::message::MessageCursor;
+use bevy::input::InputSystems;
+use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
+use bevy::input::mouse::MouseButtonInput;
+use bevy::input_focus::{AutoFocus, FocusCause, InputFocus, InputFocusSystems};
+use bevy::picking::Pickable;
+use bevy::picking::hover::Hovered;
+use bevy::platform::collections::HashSet;
+use bevy::prelude::*;
+use bevy::ui_widgets::Activate;
+
+use super::settings_panel::SettingsPanel;
+use super::theme::{
+    AMBER, ALERT, Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, panel, small_button, text,
+};
+use crate::bukhanka::i18n::{LocKey, Msg};
+use crate::bukhanka::input::{Action, Bindings, Context, Device, Input, WatchPads, action_list, bindable, names_of};
+use crate::bukhanka::settings::GameSettings;
+
+/// Which page of the bindings the settings show, if any.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlsPage {
+    #[default]
+    Closed,
+    Foot,
+    Cab,
+}
+
+/// The putting of a new button on an action, from the press on its row until that button is let go.
+#[derive(Resource, Default)]
+pub struct Rebind {
+    target: Option<(Action, Device)>,
+    /// What started it is still held.
+    waiting: bool,
+    /// The new button is taken, and nobody else is to hear it.
+    swallowing: bool,
+    /// The row button, which has the focus again afterwards.
+    from: Option<Entity>,
+    /// What there is to say of the last change.
+    said: Vec<Msg>,
+    /// The page was left by its own way back: the focus goes to the button that leads to it.
+    pub came_back: bool,
+}
+
+impl Rebind {
+    /// While this is so, the menus hear no key and no pad button.
+    pub fn busy(&self) -> bool {
+        self.target.is_some() || self.swallowing
+    }
+}
+
+/// The button that shows, and changes, what is on an action.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Binding(pub Action, pub Device);
+
+/// The page's own buttons.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub enum PageButton {
+    Page(ControlsPage),
+    Reset,
+    Back,
+    Cancel,
+}
+
+/// Over everything while a button is waited for, so that a click reaches nothing under it.
+#[derive(Component)]
+struct Veil;
+
+#[derive(Component)]
+struct Said(usize);
+
+/// The panel builds the page; the capture and the labels are looked after here.
+pub struct ControlsPlugin;
+
+/// Takes the keys and the pad before the menus see them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CaptureInput;
+
+impl Plugin for ControlsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ControlsPage>()
+            .init_resource::<Rebind>()
+            .add_systems(
+                PreUpdate,
+                capture.in_set(CaptureInput).after(InputSystems).after(WatchPads).before(InputFocusSystems::Dispatch),
+            )
+            .add_systems(Update, show_bindings);
+    }
+}
+
+/// What is held down, told from the messages: in the menus `ButtonInput` is emptied every frame.
+#[derive(Default)]
+struct Held {
+    keys: HashSet<KeyCode>,
+    mouse: HashSet<MouseButton>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture(
+    mut commands: Commands,
+    mut page: ResMut<ControlsPage>,
+    mut rebind: ResMut<Rebind>,
+    mut keyboard: ResMut<Messages<KeyboardInput>>,
+    mut cursor: Local<MessageCursor<KeyboardInput>>,
+    mut clicks: MessageReader<MouseButtonInput>,
+    mut lost: MessageReader<KeyboardFocusLost>,
+    mut held: Local<Held>,
+    mut pads: Query<&mut Gamepad>,
+    settings: Option<ResMut<GameSettings>>,
+    panels: Query<(), With<SettingsPanel>>,
+    veils: Query<Entity, With<Veil>>,
+    cancel: Query<(&PageButton, &Hovered)>,
+    focus: Option<ResMut<InputFocus>>,
+    mut editor: Local<bool>,
+) {
+    let mut pressed = Vec::new();
+    for key in cursor.read(&keyboard) {
+        if key.state.is_pressed() {
+            held.keys.insert(key.key_code);
+            if !key.repeat {
+                pressed.push(key.key_code);
+            }
+        } else {
+            held.keys.remove(&key.key_code);
+        }
+    }
+    let mut clicked = Vec::new();
+    for click in clicks.read() {
+        if click.state.is_pressed() {
+            held.mouse.insert(click.button);
+            clicked.push(click.button);
+        } else {
+            held.mouse.remove(&click.button);
+        }
+    }
+    if lost.read().count() > 0 {
+        held.keys.clear();
+        held.mouse.clear();
+    }
+    let pad_pressed: Vec<GamepadButton> = pads.iter().flat_map(|p| p.get_just_pressed().copied().collect::<Vec<_>>()).collect();
+    let pad_held = pads.iter().any(|p| p.get_pressed().next().is_some());
+
+    let close_veil = |commands: &mut Commands| {
+        for veil in &veils {
+            commands.entity(veil).despawn();
+        }
+    };
+    // The settings are gone, and the page and what it waited for with them.
+    if panels.is_empty() {
+        page.set_if_neq(ControlsPage::Closed);
+        if rebind.busy() {
+            close_veil(&mut commands);
+        }
+        (rebind.target, rebind.swallowing) = (None, false);
+        rebind.said.clear();
+        return;
+    }
+    // The F9 editor over the menu has the keys and the pad.
+    let was = std::mem::replace(&mut *editor, bevy_atmos::editor::open());
+    let out = pressed.contains(&KeyCode::Escape) || pad_pressed.contains(&GamepadButton::East);
+    let swallow = |keyboard: &mut Messages<KeyboardInput>, pads: &mut Query<&mut Gamepad>| {
+        keyboard.clear();
+        for mut pad in pads.iter_mut() {
+            pad.bypass_change_detection().digital_mut().clear();
+        }
+    };
+    if !rebind.busy() {
+        // Esc and a pad's `B` leave the controls page before they leave anything else.
+        if *page != ControlsPage::Closed && out && !was && !*editor {
+            *page = ControlsPage::Closed;
+            rebind.came_back = true;
+            rebind.said.clear();
+            swallow(&mut keyboard, &mut pads);
+        }
+        return;
+    }
+    swallow(&mut keyboard, &mut pads);
+    let free = held.keys.is_empty() && held.mouse.is_empty() && !pad_held;
+    if rebind.swallowing {
+        if free {
+            rebind.swallowing = false;
+            close_veil(&mut commands);
+            if let (Some(mut focus), Some(from)) = (focus, rebind.from.take()) {
+                focus.set(from, FocusCause::Navigated);
+            }
+        }
+        return;
+    }
+    if rebind.waiting {
+        rebind.waiting = !free;
+        return;
+    }
+    let Some((action, device)) = rebind.target else { return };
+    let over_cancel = cancel.iter().any(|(b, hovered)| *b == PageButton::Cancel && hovered.get());
+    let start = pad_pressed.contains(&GamepadButton::Start);
+    let mut done = pressed.contains(&KeyCode::Escape) || start || (over_cancel && clicked.contains(&MouseButton::Left));
+    let chosen = if done {
+        // Giving up leaves no "press another" behind.
+        rebind.said.clear();
+        None
+    } else {
+        match device {
+            Device::Keys => pressed.first().map(|&k| Input::Key(k)).or_else(|| clicked.first().map(|&b| Input::Mouse(b))),
+            Device::Pad => pad_pressed.first().map(|&b| Input::Pad(b)),
+        }
+    };
+    if let Some(input) = chosen {
+        if !bindable(input) {
+            rebind.said = vec![LocKey::ControlsFixed.into()];
+        } else if let Some(mut settings) = settings {
+            let mut bindings = settings.bindings.clone();
+            let taken = bindings.bind(action, input);
+            rebind.said = Vec::new();
+            if !taken.from.is_empty() {
+                let what = crate::bukhanka::input::shown(input);
+                rebind.said.push(LocKey::ControlsTaken.with(what).with(action_list(&taken.from)));
+            }
+            if !taken.bare.is_empty() {
+                rebind.said.push(LocKey::ControlsBare.with(action_list(&taken.bare)));
+            }
+            if settings.bindings != bindings {
+                settings.bindings = bindings;
+            }
+            done = true;
+        }
+    }
+    if done {
+        rebind.target = None;
+        rebind.swallowing = true;
+    }
+}
+
+/// A row's button was pressed: what is put on it next is its own.
+fn ask_for_a_button(
+    press: On<Activate>,
+    mut commands: Commands,
+    buttons: Query<&Binding>,
+    mut rebind: ResMut<Rebind>,
+    focus: Option<ResMut<InputFocus>>,
+    fonts: Res<Fonts>,
+) {
+    let Ok(&Binding(action, device)) = buttons.get(press.entity) else { return };
+    if rebind.busy() {
+        return;
+    }
+    rebind.target = Some((action, device));
+    rebind.waiting = true;
+    rebind.from = Some(press.entity);
+    rebind.said.clear();
+    // Or Enter and Space would press the row again.
+    if let Some(mut focus) = focus {
+        focus.clear();
+    }
+    let (ask, out) = match device {
+        Device::Keys => (LocKey::ControlsPressKey, LocKey::ControlsCancelKey),
+        Device::Pad => (LocKey::ControlsPressPad, LocKey::ControlsCancelPad),
+    };
+    commands
+        .spawn((
+            Name::new("RebindVeil"),
+            Veil,
+            Node {
+                position_type: PositionType::Absolute,
+                width: percent(100),
+                height: percent(100),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.65)),
+            GlobalZIndex(50),
+        ))
+        .with_children(|veil| {
+            let node = Node {
+                padding: UiRect::all(px(20)),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: px(12),
+                ..default()
+            };
+            // Solid: the rows under it would read through.
+            veil.spawn(panel(node)).insert(BackgroundColor(Color::srgb(0.08, 0.09, 0.07))).with_children(|card| {
+                card.spawn(bold(&fonts, ask.with(action.label()), 16.0, TEXT));
+                card.spawn(text(&fonts, out, 12.0, MUTED));
+                card.spawn((Said(0), text(&fonts, LocKey::Empty, 12.0, ALERT)));
+                card.spawn((button(&fonts, LocKey::ControlsCancel), PageButton::Cancel));
+            });
+        });
+}
+
+fn turn_to(
+    press: On<Activate>,
+    buttons: Query<&PageButton>,
+    mut page: ResMut<ControlsPage>,
+    mut rebind: ResMut<Rebind>,
+    settings: Option<ResMut<GameSettings>>,
+) {
+    if rebind.busy() {
+        return;
+    }
+    match buttons.get(press.entity) {
+        Ok(&PageButton::Page(to)) => {
+            rebind.said.clear();
+            page.set_if_neq(to);
+        }
+        Ok(PageButton::Reset) => {
+            if let Some(mut settings) = settings {
+                settings.bindings = Bindings::default();
+                rebind.said = vec![LocKey::ControlsRestored.into()];
+            }
+        }
+        Ok(PageButton::Back) => {
+            rebind.said.clear();
+            rebind.came_back = true;
+            page.set_if_neq(ControlsPage::Closed);
+        }
+        _ => {}
+    }
+}
+
+/// The page itself, spawned by the settings panel in place of its columns.
+pub(super) fn build(parent: &mut ChildSpawnerCommands, fonts: &Fonts, shown: ControlsPage, bindings: &Bindings) {
+    let here = if shown == ControlsPage::Cab { Context::Cab } else { Context::Foot };
+    let actions: Vec<Action> = Action::ALL.iter().copied().filter(|a| a.context(Device::Pad).meets(here)).collect();
+    let column = Node { width: percent(100), flex_direction: FlexDirection::Column, row_gap: px(6), ..default() };
+    parent.spawn((column, Pickable::IGNORE)).with_children(|body| {
+        let row = Node { column_gap: px(GAP), align_items: AlignItems::Center, ..default() };
+        body.spawn((row, Pickable::IGNORE)).with_children(|row| {
+            for (label, page) in [(LocKey::ControlsOnFoot, ControlsPage::Foot), (LocKey::ControlsAtWheel, ControlsPage::Cab)] {
+                let mut made = row.spawn((button(fonts, label), PageButton::Page(page), Chosen(page == shown)));
+                made.observe(turn_to);
+                if page == shown {
+                    made.insert(AutoFocus);
+                }
+            }
+            row.spawn((Node { flex_grow: 1.0, ..default() }, Pickable::IGNORE));
+            row.spawn((button(fonts, LocKey::ControlsReset), PageButton::Reset)).observe(turn_to);
+            row.spawn((button(fonts, LocKey::MenuBack), PageButton::Back)).observe(turn_to);
+        });
+        body.spawn(text(fonts, LocKey::ControlsHint, 11.0, MUTED));
+        for line in 0..2 {
+            body.spawn((Said(line), text(fonts, LocKey::Empty, 12.0, AMBER)));
+        }
+        let both = Node { column_gap: px(24), ..default() };
+        body.spawn((both, Pickable::IGNORE)).with_children(|both| {
+            for half in actions.chunks(actions.len().div_ceil(2)) {
+                let node = Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_width: px(0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(3),
+                    ..default()
+                };
+                both.spawn((node, Pickable::IGNORE)).with_children(|list| {
+                    let line = || Node { column_gap: px(6), align_items: AlignItems::Center, min_height: px(24), ..default() };
+                    let label = || Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0), ..default() };
+                    let cell = |wide: f32| Node { width: px(wide), flex_shrink: 0.0, flex_direction: FlexDirection::Column, ..default() };
+                    list.spawn((line(), Pickable::IGNORE)).with_children(|head| {
+                        head.spawn((label(), Pickable::IGNORE));
+                        for (title, wide) in [(LocKey::ControlsColumnKeys, KEYS_PX), (LocKey::ControlsColumnPad, PAD_PX)] {
+                            head.spawn((cell(wide), Pickable::IGNORE, children![text(fonts, title, 11.0, MUTED)]));
+                        }
+                    });
+                    for &action in half {
+                        list.spawn((line(), Pickable::IGNORE)).with_children(|row| {
+                            row.spawn((label(), Pickable::IGNORE, children![text(fonts, action.label(), 12.0, TEXT)]));
+                            for (device, wide) in [(Device::Keys, KEYS_PX), (Device::Pad, PAD_PX)] {
+                                row.spawn((cell(wide), Pickable::IGNORE)).with_children(|cell| {
+                                    let name = on_row(bindings, action, device);
+                                    cell.spawn((small_button(fonts, name), Binding(action, device)))
+                                        .observe(ask_for_a_button);
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+}
+
+/// What a row's button says. A pad walks, looks and steers by its sticks: where no button is put on
+/// such an action besides, the stick is named.
+fn on_row(bindings: &Bindings, action: Action, device: Device) -> Msg {
+    use Action::*;
+    let stick = match action {
+        Forward | Back | Left | Right | SteerLeft | SteerRight => Some(LocKey::KeyLeftStick),
+        LookUp | LookDown | LookLeft | LookRight => Some(LocKey::KeyRightStick),
+        _ => None,
+    };
+    match stick {
+        Some(stick) if device == Device::Pad && bindings.of(action, device).is_empty() => stick.into(),
+        _ => names_of(bindings, action, device),
+    }
+}
+
+const KEYS_PX: f32 = 170.0;
+const PAD_PX: f32 = 130.0;
+
+/// The rows and the notices follow the bindings, whoever changed them.
+fn show_bindings(
+    settings: Option<Res<GameSettings>>,
+    rebind: Res<Rebind>,
+    rows: Query<(Ref<Binding>, &Children)>,
+    mut said: Query<(&Said, &mut Tr, &mut Node), Without<Binding>>,
+    mut texts: Query<&mut Tr, Without<Said>>,
+) {
+    if let Some(settings) = settings {
+        for (binding, children) in &rows {
+            if !(settings.is_changed() || binding.is_added()) {
+                continue;
+            }
+            let name = Tr(on_row(&settings.bindings, binding.0, binding.1));
+            for &child in children {
+                if let Ok(mut tr) = texts.get_mut(child) {
+                    tr.set_if_neq(name.clone());
+                }
+            }
+        }
+    }
+    for (&Said(line), mut tr, mut node) in &mut said {
+        let (msg, display) = match rebind.said.get(line) {
+            Some(msg) => (msg.clone(), Display::Flex),
+            None => (LocKey::Empty.into(), Display::None),
+        };
+        tr.set_if_neq(Tr(msg));
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}

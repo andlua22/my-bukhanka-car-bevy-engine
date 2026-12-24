@@ -10,6 +10,7 @@ use bevy_kira_audio::prelude::*;
 use super::audio::{AmbientChan, EngineChan, SfxChan};
 use super::player::LookCaptureState;
 use super::save::Baseline;
+use super::ui::controls::CaptureInput;
 
 #[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AppState {
@@ -65,7 +66,9 @@ impl Plugin for AppStatePlugin {
                 PreUpdate,
                 (toggle_overlay, mute_game_input.run_if(not(in_state(PlayState::Running))))
                     .chain()
-                    .after(InputSystems),
+                    .after(InputSystems)
+                    // A button being bound on the controls page is not Esc to anyone else.
+                    .after(CaptureInput),
             )
             .add_systems(Update, leave_boot.run_if(in_state(AppState::Boot)))
             // Loading can last, or never end: the pointer is the player's until there is a game.

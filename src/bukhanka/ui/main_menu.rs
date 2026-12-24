@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::ui_widgets::Activate;
 
+use super::controls::{ControlsPage, Rebind};
 use super::settings_panel;
 use super::theme::{Fonts, GAP, TEXT, button, disabled_button, editor_has_the_pad, header, panel, text};
 use crate::bukhanka::assets::BukhankaRegistry;
@@ -199,8 +200,17 @@ fn fill_menu(
         Screen::Settings => {
             menu.spawn(header(&fonts, LocKey::MenuSettings, 15.0));
             menu.spawn(settings_panel::panel());
-            menu.spawn((button(&fonts, LocKey::MenuBack), AutoFocus))
-                .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromSettings);
+            menu.spawn((button(&fonts, LocKey::MenuBack), AutoFocus)).observe(
+                |_: On<Activate>, mut screen: ResMut<Screen>, mut page: ResMut<ControlsPage>, mut rebind: ResMut<Rebind>| {
+                    // From the controls page it leads to the settings, as the page's own does.
+                    if *page == ControlsPage::Closed {
+                        *screen = Screen::BackFromSettings;
+                    } else {
+                        *page = ControlsPage::Closed;
+                        rebind.came_back = true;
+                    }
+                },
+            );
         }
     });
 }

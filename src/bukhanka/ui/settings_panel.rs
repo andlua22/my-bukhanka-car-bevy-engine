@@ -8,6 +8,7 @@ use bevy::ui::Checked;
 use bevy::ui_widgets::{Activate, SliderPrecision, ValueChange};
 use bevy_atmos::time::TimeOfDay;
 
+use super::controls::{self, ControlsPage, Rebind};
 use super::tabs::card;
 use super::theme::{ALERT, Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
 use crate::bukhanka::assets::BukhankaRoot;
@@ -39,6 +40,8 @@ pub enum Control {
     Interface,
     Sensitivity,
     InvertY,
+    /// Turns the panel to the controls page.
+    Controls,
     /// Sets the clock to this hour.
     Hour(f32),
     Weather(WeatherPreset),
@@ -256,7 +259,9 @@ fn column() -> impl Bundle {
 #[allow(clippy::too_many_arguments)]
 fn fill(
     mut commands: Commands,
-    panels: Query<Entity, Added<SettingsPanel>>,
+    panels: Query<(Entity, Ref<SettingsPanel>)>,
+    mut page: ResMut<ControlsPage>,
+    mut rebind: ResMut<Rebind>,
     fonts: Res<Fonts>,
     loc: Res<Loc>,
     settings: Res<GameSettings>,
@@ -267,9 +272,23 @@ fn fill(
 ) {
     // At the menu there is no game to save, and Continue is the button that loads.
     let in_game = state.is_some_and(|s| *s.get() == AppState::InGame);
-    for panel in &panels {
+    // Turning to the controls page or from it builds the panel anew.
+    let turned = page.is_changed();
+    for (panel, made) in &panels {
+        if made.is_added() {
+            // New settings open on their first page.
+            *page.bypass_change_detection() = ControlsPage::Closed;
+            rebind.came_back = false;
+        } else if !turned {
+            continue;
+        }
+        let back = std::mem::take(&mut rebind.came_back);
         let on = |control| flag(control, &settings, &atmos, &lamps).unwrap_or(false);
-        commands.entity(panel).with_children(|panel| {
+        commands.entity(panel).despawn_related::<Children>().with_children(|panel| {
+            if *page != ControlsPage::Closed {
+                controls::build(panel, &fonts, *page, &settings.bindings);
+                return;
+            }
             panel.spawn(column()).with_children(|col| {
                 card(col, &fonts, LocKey::SettingsGraphics, Node::default()).with_children(|card| {
                     card.spawn(folding()).with_children(|row| {
@@ -287,6 +306,11 @@ fn fill(
                 card(col, &fonts, LocKey::SettingsMouse, Node::default()).with_children(|card| {
                     slide(card, &fonts, LocKey::SettingsSensitivity, Control::Sensitivity, &settings);
                     check(card, &fonts, LocKey::SettingsInvertY, Control::InvertY, on(Control::InvertY));
+                    let mut open = card.spawn((button(&fonts, LocKey::SettingsControls), Control::Controls));
+                    open.observe(|_: On<Activate>, mut page: ResMut<ControlsPage>| *page = ControlsPage::Foot);
+                    if back {
+                        open.insert(AutoFocus);
+                    }
                 });
                 card(col, &fonts, LocKey::SettingsLanguage, Node::default()).with_children(|card| {
                     card.spawn(folding()).with_children(|row| languages(row, &fonts, loc.lang));
