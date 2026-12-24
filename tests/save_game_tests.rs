@@ -14,12 +14,13 @@ use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot, Detachable
 use my_golf_4_car::bukhanka::bolts::LooseFastener;
 use my_golf_4_car::bukhanka::detach::ClearOfVehicle;
 use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
-use my_golf_4_car::bukhanka::fluids::{ServicePointKind, VehicleFluids};
+use my_golf_4_car::bukhanka::fluids::{DipstickFilm, ServicePointKind, VehicleFluids};
 use my_golf_4_car::bukhanka::inventory::{HandsState, ItemSizeClass, PhysicalItem, StorageContainer, WorkshopKind};
 use my_golf_4_car::bukhanka::loc_keys::LocKey;
 use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::LookCaptureState;
 use my_golf_4_car::bukhanka::save::io::{SaveWriter, read, to_ron};
+use my_golf_4_car::bukhanka::save::apply;
 use my_golf_4_car::bukhanka::save::load::{self, LoadError, LoadJob};
 use my_golf_4_car::bukhanka::save::{
     Autosave, Baseline, Place, PlayerDto, SaveNotice, SavePlugin, SaveV1, capture, diff, merge,
@@ -505,4 +506,14 @@ fn a_file_that_was_not_all_loaded_is_kept_beside_the_slot() {
     assert_eq!(copy.map(|(_, held)| held), Some(bytes));
     assert!(toast(&app).unwrap().contains(LocKey::LoadPartial.id()), "{:?}", toast(&app));
     assert!(armed(&app));
+}
+
+#[test]
+fn a_dipstick_s_film_made_while_a_load_waits_does_not_outlive_it() {
+    let mut world = World::new();
+    apply::strip(&mut world);
+    // With the stick out, the game wets it from the old world's oil while the load waits.
+    let film = world.spawn(DipstickFilm).id();
+    apply::apply(&mut world, &SaveV1::default(), &apply::Made::default());
+    assert!(world.get_entity(film).is_err(), "left showing what the sump held before");
 }

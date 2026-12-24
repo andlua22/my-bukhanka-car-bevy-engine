@@ -102,7 +102,6 @@ pub fn strip(world: &mut World) -> Vec<String> {
         all::<PartAssemblySocket>(world),
         all::<SpillDecal>(world),
         all::<FluidDroplet>(world),
-        all::<DipstickFilm>(world),
     ]
     .concat();
     for entity in made {
@@ -281,6 +280,12 @@ pub fn apply(world: &mut World, save: &SaveV1, made: &Made) -> Vec<String> {
                 half.despawn();
             }
         }
+    }
+
+    // A stick that is out was wetted from the old world's sump while the load waited: wiped, so
+    // that it is drawn anew from the saved one. First, so that the hull it is given has no film.
+    for film in all::<DipstickFilm>(world) {
+        world.despawn(film);
     }
 
     // The van first: what rides in it and the point over each jack are given in its frame.
