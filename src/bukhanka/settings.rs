@@ -65,8 +65,10 @@ pub struct GameSettings {
     pub fog: Option<bool>,
     pub shadows: bool,
     /// A cheaper picture: no shafts of light in the air, smaller shadow maps and fewer of them for
-    /// the sun, rougher clouds. Choosing it turns the occlusion off too (`set_low_graphics`).
+    /// the sun, rougher clouds, no occlusion.
     pub low_graphics: bool,
+    /// The occlusion was asked for again while the lower graphics was chosen.
+    pub low_ssao: bool,
     /// Borderless over the monitor the window is on; otherwise a window.
     pub fullscreen: bool,
     /// Frames wait for the screen.
@@ -94,6 +96,7 @@ impl Default for GameSettings {
             fog: None,
             shadows: true,
             low_graphics: false,
+            low_ssao: false,
             fullscreen: false,
             vsync: true,
             fov_deg: LookCaptureState::default().base_fov_deg,
@@ -109,10 +112,17 @@ impl Default for GameSettings {
 }
 
 impl GameSettings {
-    /// The preset also turns a switch the player sees and may turn again.
+    /// The occlusion's own choice (`ssao`) is not touched: it is what there is again when the lower
+    /// graphics goes.
     pub fn set_low_graphics(&mut self, on: bool) {
         self.low_graphics = on;
-        self.ssao = Some(!on);
+        self.low_ssao = false;
+    }
+
+    /// The player's word on the occlusion, which holds under the lower graphics too.
+    pub fn choose_ssao(&mut self, on: bool) {
+        self.ssao = Some(on);
+        self.low_ssao = on && self.low_graphics;
     }
 
     pub fn choose_hour(&mut self, hour: f32) {
@@ -341,12 +351,36 @@ impl Default for LookEditor {
 }
 
 /// What the lower graphics holds down, each knob and the most it may be.
-const LOW_KNOBS: [(&str, f32); 2] = [("clouds.quality", 1.0), ("shadows.cascades", 2.0)];
+const LOW_KNOBS: [(&str, f32); 3] = [("clouds.quality", 1.0), ("shadows.cascades", 2.0), (SSAO, 0.0)];
+const SSAO: &str = "ssao.enabled";
 
 /// For each of `LOW_KNOBS` that is held, what the look had before, `None` inside for a knob that was
 /// unset.
 #[derive(Resource, Default)]
 struct LowHold([Option<Option<f32>>; LOW_KNOBS.len()]);
+
+impl LowHold {
+    fn slot(&mut self, name: &str) -> Option<&mut Option<f32>> {
+        let at = LOW_KNOBS.iter().position(|(knob, _)| *knob == name)?;
+        self.0[at].as_mut()
+    }
+
+    /// What the look has at `name`, held or not.
+    fn look(&mut self, name: &str, default: f32) -> f32 {
+        match self.slot(name) {
+            Some(was) => was.unwrap_or(default),
+            None => knobs::get(name, default),
+        }
+    }
+
+    /// Turns the look's own `name`: under a hold, what will be there when it goes.
+    fn set_look(&mut self, name: &str, value: f32) {
+        match self.slot(name) {
+            Some(was) => *was = Some(value),
+            None => knobs::set(name, Some(value)),
+        }
+    }
+}
 
 /// Holds the knobs of `LOW_KNOBS` and the size of the shadow maps down while the lower graphics is
 /// chosen, and puts back what was there when it no longer is, or while the look is being edited.
@@ -365,7 +399,7 @@ fn hold_low_graphics(
         let look = knobs::all();
         for ((name, most), held) in LOW_KNOBS.into_iter().zip(held.0.iter_mut()) {
             let now = look.get(name).copied();
-            if !hold {
+            if !hold || (name == SSAO && settings.low_ssao) {
                 if let Some(was) = held.take()
                     && now == Some(most)
                 {
@@ -413,8 +447,8 @@ fn put_shafts_away(
 
 /// Takes from the look what it has on and how its clock runs, so that the panel shows it and a
 /// weather chosen later does not undo it.
-fn read_look(mut atmos: ResMut<AtmosControlState>) {
-    atmos.ssao_enabled = knobs::get("ssao.enabled", 1.0) > 0.5;
+fn read_look(mut atmos: ResMut<AtmosControlState>, mut held: ResMut<LowHold>) {
+    atmos.ssao_enabled = held.look(SSAO, 1.0) > 0.5;
     atmos.fog_enabled = knobs::get("fog.distance", 0.0) > 0.0 || knobs::get("shafts.strength", 0.0) > 0.0;
     atmos.time_speed = knobs::get("time.speed", atmos.time_speed);
     // Unset once the clock has got where it was sent.
@@ -427,6 +461,9 @@ fn read_look(mut atmos: ResMut<AtmosControlState>) {
 fn follow_the_editor(mut settings: ResMut<GameSettings>, atmos: Res<AtmosControlState>) {
     if settings.ssao.is_some_and(|on| on != atmos.ssao_enabled) {
         settings.ssao = None;
+    }
+    if settings.low_ssao && !atmos.ssao_enabled {
+        settings.low_ssao = false;
     }
     if settings.fog.is_some_and(|on| on != atmos.fog_enabled) {
         settings.fog = None;
@@ -454,6 +491,7 @@ fn apply(
     mut lamps: Query<(Entity, &mut SpotLight, Has<ShadowsHeld>), With<ShopLampLight>>,
     looks: Option<Res<AtmosSettings>>,
     level: Option<Res<AtmosLevel>>,
+    mut held: ResMut<LowHold>,
 ) {
     if loc.lang != settings.language {
         loc.lang = settings.language;
@@ -462,9 +500,9 @@ fn apply(
         capture.base_fov_deg = settings.fov_deg;
     }
     if let Some(on) = settings.ssao
-        && on != (knobs::get("ssao.enabled", 1.0) > 0.5)
+        && on != (held.look(SSAO, 1.0) > 0.5)
     {
-        knobs::set("ssao.enabled", Some(f32::from(u8::from(on))));
+        held.set_look(SSAO, f32::from(u8::from(on)));
         atmos.ssao_enabled = on;
     }
     if let Some(on) = settings.fog

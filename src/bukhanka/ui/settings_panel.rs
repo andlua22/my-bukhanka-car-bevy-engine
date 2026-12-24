@@ -136,7 +136,9 @@ fn flag(
     lamps: &GarageLightsState,
 ) -> Option<bool> {
     Some(match control {
-        // Until the player has said, the look says.
+        // Off under the lower graphics unless asked for again. Else, until the player has said, the
+        // look says.
+        Control::Ssao if settings.low_graphics => settings.low_ssao,
         Control::Ssao => settings.ssao.unwrap_or(atmos.ssao_enabled),
         Control::Taa => settings.taa,
         Control::Fog => settings.fog.unwrap_or(atmos.fog_enabled),
@@ -213,7 +215,7 @@ fn check(parent: &mut ChildSpawnerCommands, fonts: &Fonts, label: LocKey, contro
         move |change: On<ValueChange<bool>>, mut settings: ResMut<GameSettings>, mut lamps: ResMut<GarageLightsState>| {
             let on = change.value;
             match control {
-                Control::Ssao => settings.ssao = Some(on),
+                Control::Ssao => settings.choose_ssao(on),
                 Control::Taa => settings.taa = on,
                 Control::Fog => settings.fog = Some(on),
                 Control::Shadows => settings.shadows = on,

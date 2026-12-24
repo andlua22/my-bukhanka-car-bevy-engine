@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy::light::{DirectionalLightShadowMap, FogVolume, PointLightShadowMap};
@@ -20,6 +21,9 @@ use my_golf_4_car::bukhanka::settings::{
     show_window,
 };
 use my_golf_4_car::bukhanka::state::SkipMainMenu;
+
+/// The knobs are the whole process's: the tests that turn them take turns.
+static KNOBS: Mutex<()> = Mutex::new(());
 
 /// A folder of this test's own, empty.
 fn folder(name: &str) -> PathBuf {
@@ -62,6 +66,7 @@ fn changed() -> GameSettings {
         fog: Some(true),
         shadows: false,
         low_graphics: true,
+        low_ssao: true,
         fullscreen: true,
         vsync: false,
         fov_deg: 91.0,
@@ -264,6 +269,7 @@ fn a_probe_reads_nothing_and_writes_nothing() {
 /// Knobs are global: this is the only test here that goes near them.
 #[test]
 fn what_was_saved_is_handed_to_the_game_and_time_and_weather_only_once() {
+    let _knobs = KNOBS.lock().unwrap_or_else(PoisonError::into_inner);
     let file = folder("apply").join("settings.ron");
     fs::write(&file, "(language: En, fov_deg: 90.0, hour: Some(17.75), weather: Some(FoggyMorning))").unwrap();
     knobs::set("fog.distance", Some(200.0));
@@ -390,9 +396,9 @@ fn an_older_file_leaves_the_window_as_it_was() {
     assert_eq!((old.fullscreen, old.vsync), (false, true));
 }
 
-/// Knobs are global: this is the only test that turns the ones of the lower graphics.
 #[test]
 fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
+    let _knobs = KNOBS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .insert_resource(SettingsFile(None))
@@ -404,6 +410,8 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
         .add_plugins(SettingsPlugin);
     knobs::set("clouds.quality", Some(2.0));
     knobs::set("shadows.cascades", Some(4.0));
+    knobs::set("ssao.enabled", Some(1.0));
+    let ssao = || knobs::get("ssao.enabled", 1.0);
     let held = |app: &App| {
         (
             knobs::get("clouds.quality", 2.0),
@@ -427,8 +435,7 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
     *app.world_mut().get_mut::<GlobalTransform>(volume).unwrap() = GlobalTransform::IDENTITY;
     frames(&mut app, 1);
     assert!(shafts_at(&app) > 1.0e4);
-    assert_eq!(settings(&mut app).ssao, Some(false));
-    assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
+    assert_eq!((ssao(), settings(&mut app).ssao), (0.0, None), "off, and nothing chosen for the player");
     // A look loaded over it, or the editor, does not undo it.
     knobs::set("clouds.quality", Some(3.0));
     frames(&mut app, 1);
@@ -437,7 +444,7 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
     settings(&mut app).set_low_graphics(false);
     frames(&mut app, 2);
     assert_eq!(held(&app), (3.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX));
-    assert_eq!(knobs::get("ssao.enabled", 0.0), 1.0);
+    assert_eq!((ssao(), settings(&mut app).ssao), (1.0, None));
 
     // Clouds already off stay off.
     knobs::set("clouds.quality", Some(0.0));
@@ -471,4 +478,64 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
     settings(&mut app).set_low_graphics(false);
     frames(&mut app, 2);
     assert_eq!((knobs::get("clouds.quality", 2.0), knobs::get("shadows.cascades", 4.0)), (0.0, 4.0));
+
+    // Off before, by the player's own box or by the look's: off after.
+    settings(&mut app).choose_ssao(false);
+    frames(&mut app, 2);
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!((ssao(), settings(&mut app).ssao), (0.0, Some(false)));
+    settings(&mut app).ssao = None;
+    knobs::set("ssao.enabled", Some(0.0));
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!(ssao(), 0.0);
+
+    // Ticked again under the lower graphics: on, and it stays on.
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    settings(&mut app).choose_ssao(true);
+    frames(&mut app, 2);
+    assert_eq!(ssao(), 1.0);
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!(ssao(), 1.0);
+
+    // Held under it, the editor sees and saves what the look has.
+    settings(&mut app).ssao = None;
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    assert_eq!(ssao(), 0.0);
+    app.insert_resource(LookEditor(|| true));
+    app.update();
+    assert_eq!(knobs::parse(&knobs::to_text("test"))["ssao.enabled"], 1.0);
+    app.insert_resource(LookEditor(|| false));
+    app.update();
+    assert_eq!(ssao(), 0.0);
+}
+
+/// A player who had the occlusion off and chose the lower graphics last time, under a look that has
+/// it on.
+#[test]
+fn an_occlusion_turned_off_stays_off_through_a_start_in_the_lower_graphics() {
+    let _knobs = KNOBS.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = folder("low-ssao").join("settings.ron");
+    fs::write(&file, "(ssao: Some(false), low_graphics: true)").unwrap();
+    knobs::set("ssao.enabled", Some(1.0));
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(SettingsFile(Some(file)))
+        .init_resource::<Loc>()
+        .init_resource::<AtmosControlState>()
+        .init_resource::<LookCaptureState>()
+        .add_plugins(SettingsPlugin);
+    frames(&mut app, 2);
+    assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
 }
