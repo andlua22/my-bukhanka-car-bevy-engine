@@ -11,7 +11,7 @@ use super::surface::Surface;
 use super::wheels::{index_of, is_tyre, mount_world, rim_of, spec_for, tyre_of};
 
 /// What is actually bolted onto the rim. Winter is the default: the game is set in a cold yard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TireCompound {
     Summer,
     #[default]

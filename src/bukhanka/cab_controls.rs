@@ -22,7 +22,7 @@ pub enum IgnitionPos {
 const WIPER_INTERVAL_S: f32 = 4.0;
 
 /// 4-step windshield wiper switch state toggled via `Part_Switch_Wipers`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum WiperMode {
     #[default]
     Off,

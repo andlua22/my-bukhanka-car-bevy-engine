@@ -28,6 +28,7 @@ pub mod particles;
 pub mod part_spec;
 pub mod player;
 pub mod player_character;
+pub mod save;
 pub mod settings;
 pub mod shelf_items;
 pub mod storage;

@@ -13,7 +13,7 @@ use super::assets::{HingePart, BoltSocket, BukhankaRegistry, DetachablePart};
 use super::environment::terrain_height_at;
 
 /// Unified real-time liquid types for the UAZ-452 simulator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FluidKind {
     MotorOil,
     Coolant,
@@ -180,7 +180,7 @@ pub struct FluidServicePoint {
     pub kind: ServicePointKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServicePointKind {
     OilFiller,
     OilDipstick,
@@ -190,7 +190,7 @@ pub enum ServicePointKind {
     WasteDrum,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FuelTankSelect {
     #[default]
     Left,
@@ -976,7 +976,7 @@ const DRAIN_PLUG: Vec3 = Vec3::new(0.045, 0.516, 0.88);
 const DROP_LIFE_S: f32 = 8.0;
 /// Slicks of one fluid closer than this run together, and there are never more than `PUDDLES_MAX`.
 const PUDDLE_MERGE_M: f32 = 0.85;
-const PUDDLES_MAX: usize = 24;
+pub const PUDDLES_MAX: usize = 24;
 /// A slick lies this deep, and spreads no wider than `PUDDLE_MAX_M`; what comes after deepens it.
 const PUDDLE_DEPTH_M: f32 = 0.002;
 const PUDDLE_MAX_M: f32 = 0.68;

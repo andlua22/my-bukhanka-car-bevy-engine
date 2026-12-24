@@ -173,7 +173,7 @@ pub struct AnimWheel {
     pub rest_pos: Vec3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum WheelCorner {
     FrontLeft,
     FrontRight,
