@@ -2,6 +2,10 @@
 //! `Entity`. A derived `Default` would mean a removed part and a slack bolt, so what a file leaves
 //! out is either as the factory had it, or "not said" (`None`, `UNSAID`) for `merge` to fill from
 //! the world as it was born.
+//!
+//! A name a DTO does not know is an error: a misspelled block would otherwise load as if it had
+//! been left out, and the next saves would write over what it held. So a field added here needs a
+//! new `VERSION` if an older game is to say "newer" of the file rather than "broken".
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +35,7 @@ pub const SPAWNED: &str = "spawned:";
 /// `parts`, `bolts`, `wires`, `items`, `tires` and `jacks` name things the world is born with;
 /// bought items, `loose_fasteners` and `puddles` are the file's own, and its list is the whole list.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SaveV1 {
     pub version: u32,
     /// Unix seconds.
@@ -64,7 +68,7 @@ pub struct SaveV1 {
 
 /// Where something is and how it is turned (x, y, z, w).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Pose {
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -96,6 +100,7 @@ impl Pose {
 
 /// Where a part out of the van, an item or a handful of bolts is. One place each.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Place {
     /// Lying free. `clear`: it has been outside the van, which it then collides with.
     Loose {
@@ -146,7 +151,7 @@ impl Place {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PartDto {
     pub installed: bool,
     /// Only the consumable parts wear.
@@ -162,7 +167,7 @@ impl Default for PartDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BoltDto {
     pub tightness: f32,
     pub occupied: bool,
@@ -175,7 +180,7 @@ impl Default for BoltDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FastenerDto {
     /// The wrench that fits.
     pub size: u8,
@@ -200,7 +205,7 @@ pub enum WireEnd {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WireDto {
     pub a: WireEnd,
     pub b: WireEnd,
@@ -208,7 +213,7 @@ pub struct WireDto {
 
 /// A thing of the workshop or the shop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ItemDto {
     /// The GLB node it is made from; a bought one is made again from the shelf's display of it.
     pub node: String,
@@ -223,7 +228,7 @@ pub struct ItemDto {
 
 /// What is in the hands and on the back, by id: a part, an item or a handful of bolts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HandsDto {
     pub main: Option<String>,
     pub off: Option<String>,
@@ -231,7 +236,7 @@ pub struct HandsDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FluidDto {
     pub kind: FluidKind,
     pub litres: f32,
@@ -245,7 +250,7 @@ impl Default for FluidDto {
 
 /// The van's fluids and the drum they are drained into.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FluidsDto {
     pub oil_l: f32,
     pub coolant_l: f32,
@@ -273,7 +278,7 @@ impl Default for FluidsDto {
 
 /// A slick on the ground. How wide it is follows from the litres.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PuddleDto {
     pub kind: FluidKind,
     pub litres: f32,
@@ -289,7 +294,7 @@ impl Default for PuddleDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TyreDto {
     pub compound: TireCompound,
     pub pressure_bar: f32,
@@ -312,7 +317,7 @@ impl Default for TyreDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EngineDto {
     pub ignition_on: bool,
     pub running: bool,
@@ -353,7 +358,7 @@ impl Default for EngineDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CabDto {
     pub wiper_mode: WiperMode,
     pub heater_fan_on: bool,
@@ -382,7 +387,7 @@ impl Default for CabDto {
 
 /// The point of the van over a jack (van's frame) and its height when the saddle met it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SaddleDto {
     pub at: [f32; 3],
     pub rest: f32,
@@ -396,7 +401,7 @@ impl Default for SaddleDto {
 
 /// Where the jack itself stands is its item's place.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct JackDto {
     pub corner: Option<WheelCorner>,
     /// Under an axle: `Some(true)` the front one.
@@ -407,7 +412,7 @@ pub struct JackDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorldDto {
     /// Time of day, hours.
     pub hour: f32,
@@ -445,7 +450,7 @@ impl Default for WorldDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OrdersDto {
     pub money_uah: i32,
     pub completed: u32,
@@ -472,7 +477,7 @@ impl Default for OrdersDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlayerDto {
     /// The middle of the capsule.
     pub pos: [f32; 3],

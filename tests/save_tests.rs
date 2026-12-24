@@ -763,3 +763,16 @@ fn oil_over_the_upper_mark_is_not_cut() {
     warned(&warnings, "oil_l");
     assert_eq!(merged.fluids.unwrap().oil_l, OIL_BRIM_L);
 }
+
+#[test]
+fn a_misspelled_name_is_not_passed_over() {
+    for text in [
+        "(version: 1, oders: Some((money_uah: 5)))",
+        "(version: 1, orders: Some((mony_uah: 5)))",
+        r#"(version: 1, parts: {"a": (instaled: false)})"#,
+        r#"(version: 1, items: {"a": (place: Some(Loose(att: (), clear: true)))})"#,
+        r#"(version: 1, van: Some((pos: (0.0, 0.0, 0.0), turn: 1)))"#,
+    ] {
+        assert!(matches!(parse(text), Err(Unreadable::Broken(_))), "{text}");
+    }
+}
