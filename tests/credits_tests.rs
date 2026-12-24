@@ -73,6 +73,12 @@ fn the_crates_listed_are_the_ones_locked() {
     }
 }
 
+/// Its file is `libminiz_oxide`, so a name turned to `-` finds nothing.
+#[test]
+fn a_crate_of_the_standard_library_with_an_underscore_is_listed() {
+    assert!(entries().any(|e| e.kind == Kind::Std && e.name.starts_with("miniz_oxide ")));
+}
+
 #[test]
 fn the_licence_file_names_every_part_and_says_where_mpl_source_is() {
     let texts = read(TEXTS_FILE);

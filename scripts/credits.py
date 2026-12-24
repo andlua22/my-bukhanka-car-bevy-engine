@@ -324,10 +324,11 @@ def main():
                ("Apache-2.0", standard("Apache-2.0")), ("Unicode-3.0", standard("Unicode-3.0")),
                ("compiler-builtins", read(library / "compiler-builtins" / "LICENSE.txt"))])
     target_libs = Path(run("rustc", "--print", "target-libdir").strip())
-    rlibs = {p.name.removeprefix("lib").rsplit("-", 1)[0].replace("_", "-") for p in target_libs.glob("*.rlib")}
+    # A library's file name has `_` where its package may have `-`, or `_` as well.
+    rlibs = {p.name.removeprefix("lib").rsplit("-", 1)[0] for p in target_libs.glob("*.rlib")}
     lock = read(library / "Cargo.lock")
     for name, used, source in re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"\n(source = )?', lock):
-        if not source or name not in rlibs or name in STD_NOT_LINKED:
+        if not source or name.replace("-", "_") not in rlibs or name in STD_NOT_LINKED:
             continue
         folder = library / "vendor" / f"{name}-{used}"
         files = licence_files(folder, None) if folder.is_dir() else []

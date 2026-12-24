@@ -433,5 +433,6 @@ std	LW	gimli 0.34.0	Apache-2.0 OR MIT	in the Rust standard library
 std	LW	hashbrown 0.17.1	Apache-2.0 OR MIT	in the Rust standard library
 std	LW	libc 0.2.189	Apache-2.0 OR MIT	in the Rust standard library
 std	LW	memchr 2.8.3	MIT OR Unlicense	in the Rust standard library
+std	LW	miniz_oxide 0.9.1	Apache-2.0 OR MIT OR Zlib	in the Rust standard library
 std	LW	object 0.39.1	Apache-2.0 OR MIT	in the Rust standard library
 std	LW	rustc-demangle 0.1.28	Apache-2.0 OR MIT	in the Rust standard library
