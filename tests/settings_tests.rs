@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap};
+use bevy::light::{DirectionalLightShadowMap, FogVolume, PointLightShadowMap};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
@@ -404,10 +404,8 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
         .add_plugins(SettingsPlugin);
     knobs::set("clouds.quality", Some(2.0));
     knobs::set("shadows.cascades", Some(4.0));
-    knobs::set("shafts.enabled", None);
     let held = |app: &App| {
         (
-            knobs::get("shafts.enabled", 1.0),
             knobs::get("clouds.quality", 2.0),
             knobs::get("shadows.cascades", 4.0),
             app.world().resource::<DirectionalLightShadowMap>().size,
@@ -415,11 +413,11 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
         )
     };
     app.update();
-    assert_eq!(held(&app), (1.0, 2.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX), "the usual graphics touches nothing");
+    assert_eq!(held(&app), (2.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX), "the usual graphics touches nothing");
 
     settings(&mut app).set_low_graphics(true);
     frames(&mut app, 2);
-    assert_eq!(held(&app), (0.0, 1.0, 2.0, SUN_SHADOW_PX / 2, LAMP_SHADOW_PX / 2));
+    assert_eq!(held(&app), (1.0, 2.0, SUN_SHADOW_PX / 2, LAMP_SHADOW_PX / 2));
     assert_eq!(settings(&mut app).ssao, Some(false));
     assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
     // A look loaded over it, or the editor, does not undo it.
@@ -429,8 +427,7 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
 
     settings(&mut app).set_low_graphics(false);
     frames(&mut app, 2);
-    assert_eq!(held(&app), (1.0, 3.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX));
-    assert!(!knobs::is_set("shafts.enabled"), "what was unset is unset again");
+    assert_eq!(held(&app), (3.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX));
     assert_eq!(knobs::get("ssao.enabled", 0.0), 1.0);
 
     // Clouds already off stay off.
@@ -438,4 +435,27 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
     settings(&mut app).set_low_graphics(true);
     frames(&mut app, 2);
     assert_eq!(knobs::get("clouds.quality", 2.0), 0.0);
+}
+
+/// The shafts' volume is moved, and the knob that says how strong they are is not.
+#[test]
+fn the_lower_graphics_puts_the_shafts_out_of_sight() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(SettingsFile(None))
+        .insert_resource(AtmosControlState::default())
+        .insert_resource(Loc::default())
+        .insert_resource(LookCaptureState::default())
+        .add_plugins(SettingsPlugin);
+    let volume = app.world_mut().spawn(FogVolume::default()).id();
+    let at = |app: &App| app.world().get::<GlobalTransform>(volume).unwrap().translation();
+    app.update();
+    assert_eq!(at(&app), Vec3::ZERO, "the usual graphics leaves them");
+    settings(&mut app).low_graphics = true;
+    app.update();
+    assert!(at(&app).length() > 1.0e4, "{}", at(&app));
+    // The atmosphere takes it back to the camera every frame, as here; it is put away again.
+    *app.world_mut().get_mut::<GlobalTransform>(volume).unwrap() = GlobalTransform::IDENTITY;
+    app.update();
+    assert!(at(&app).length() > 1.0e4);
 }

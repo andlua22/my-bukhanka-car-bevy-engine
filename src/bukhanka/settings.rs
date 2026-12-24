@@ -9,7 +9,7 @@ use std::{env, fs};
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::app::OnAppExitSystems;
-use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap};
+use bevy::light::{DirectionalLightShadowMap, FogVolume, PointLightShadowMap};
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
@@ -295,7 +295,9 @@ impl Plugin for SettingsPlugin {
                 (apply.before(sync_controls_to_atmos), show_window).run_if(resource_changed::<GameSettings>),
             )
             // Every frame: a look loaded or the editor's turn would otherwise undo it.
-            .add_systems(Update, hold_low_graphics.before(LookSet));
+            .add_systems(Update, hold_low_graphics.before(LookSet))
+            // After the atmosphere has brought its volume to the camera.
+            .add_systems(Last, put_shafts_away);
     }
 }
 
@@ -324,7 +326,7 @@ pub fn show_window(
 }
 
 /// What the lower graphics holds down, each knob and the most it may be.
-const LOW_KNOBS: [(&str, f32); 3] = [("shafts.enabled", 0.0), ("clouds.quality", 1.0), ("shadows.cascades", 2.0)];
+const LOW_KNOBS: [(&str, f32); 2] = [("clouds.quality", 1.0), ("shadows.cascades", 2.0)];
 
 /// Holds the knobs of `LOW_KNOBS` and the size of the shadow maps down while the lower graphics is
 /// chosen, and puts back what was there when it no longer is.
@@ -356,6 +358,21 @@ fn hold_low_graphics(
         && maps.size != smaller(LAMP_SHADOW_PX)
     {
         maps.size = smaller(LAMP_SHADOW_PX);
+    }
+}
+
+/// Where the volume of the shafts is put: so far off that no pixel looks into it.
+const OUT_OF_SIGHT: Vec3 = Vec3::new(0.0, -1.0e5, 0.0);
+
+/// The lower graphics has no shafts of light. How strong they are is the look's and the weather's to
+/// say, and they keep saying it: it is the volume the atmosphere keeps round the camera that is put
+/// where nothing sees it. The atmosphere brings it back every frame it is not.
+fn put_shafts_away(settings: Res<GameSettings>, mut volumes: Query<&mut GlobalTransform, With<FogVolume>>) {
+    if !settings.low_graphics {
+        return;
+    }
+    for mut at in &mut volumes {
+        *at = GlobalTransform::from_translation(OUT_OF_SIGHT);
     }
 }
 

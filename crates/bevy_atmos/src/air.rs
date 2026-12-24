@@ -82,8 +82,7 @@ fn shafts(
 ) {
     let strength = crate::knobs::get("shafts.strength", 1.0).clamp(0.0, 5.0);
     let steps = crate::knobs::get("shafts.steps", 24.0).clamp(4.0, 96.0) as u32;
-    // Off for a game's lower graphics, whatever strength the weather asks for.
-    let on = strength > 0.0 && crate::knobs::get("shafts.enabled", 1.0) >= 0.5;
+    let on = strength > 0.0;
     for (e, fog) in &cameras {
         match (on, fog) {
             (true, Some(f)) if f.step_count == steps => {}
