@@ -893,7 +893,7 @@
         "ControlsHint": "Esc, Tab, F8, F9, Start і Select не змінюються. Стіки ходять, дивляться та кермують.",
         "ControlsPressKey": "Натисніть клавішу чи кнопку миші для дії: {0}",
         "ControlsPressPad": "Натисніть кнопку геймпада для дії: {0}",
-        "ControlsCancelKey": "Esc: залишити як є",
+        "ControlsCancelKey": "Esc, Start чи B: залишити як є",
         "ControlsCancelPad": "Start чи Esc: залишити як є",
         "ControlsCancel": "Скасувати",
         "ControlsFixed": "Цю не можна зайняти; натисніть іншу.",

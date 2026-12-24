@@ -205,8 +205,10 @@ fn capture(
     }
     let Some((action, device)) = rebind.target else { return };
     let over_cancel = cancel.iter().any(|(b, hovered)| *b == PageButton::Cancel && hovered.get());
-    let start = pad_pressed.contains(&GamepadButton::Start);
-    let mut done = pressed.contains(&KeyCode::Escape) || start || (over_cancel && clicked.contains(&MouseButton::Left));
+    // A key or a mouse button is waited for: `B` cannot be meant as the choice, so it means no.
+    let pad_out = pad_pressed.contains(&GamepadButton::Start)
+        || (device == Device::Keys && pad_pressed.contains(&GamepadButton::East));
+    let mut done = pressed.contains(&KeyCode::Escape) || pad_out || (over_cancel && clicked.contains(&MouseButton::Left));
     // Nothing is taken until what opened the prompt is let go. The way out is open all along.
     if rebind.waiting && !done {
         rebind.waiting = !(typed_free && !pad_held);
@@ -587,6 +589,24 @@ mod tests {
             assert!(!page.asking(), "{out:?}");
             page.button(GamepadButton::Other(1), false);
         }
+    }
+
+    #[test]
+    fn b_leaves_a_prompt_for_a_key_and_is_a_choice_in_a_prompt_for_a_button() {
+        let mut page = Page::new();
+        let before = page.on_jump(Device::Keys);
+        page.ask(Device::Keys);
+        page.button(GamepadButton::East, true);
+        page.button(GamepadButton::East, false);
+        page.frames(2);
+        assert!(!page.asking());
+        assert_eq!(page.on_jump(Device::Keys), before);
+
+        page.ask(Device::Pad);
+        page.button(GamepadButton::East, true);
+        page.button(GamepadButton::East, false);
+        page.frames(2);
+        assert_eq!(page.on_jump(Device::Pad), [Input::Pad(GamepadButton::East)]);
     }
 
     #[test]

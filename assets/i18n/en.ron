@@ -893,7 +893,7 @@
         "ControlsHint": "Esc, Tab, F8, F9, Start and Select stay as they are. The sticks walk, look and steer.",
         "ControlsPressKey": "Press a key or a mouse button for: {0}",
         "ControlsPressPad": "Press a gamepad button for: {0}",
-        "ControlsCancelKey": "Esc: leave it as it is",
+        "ControlsCancelKey": "Esc, Start or B: leave it as it is",
         "ControlsCancelPad": "Start or Esc: leave it as it is",
         "ControlsCancel": "Cancel",
         "ControlsFixed": "That one stays as it is; press another.",
