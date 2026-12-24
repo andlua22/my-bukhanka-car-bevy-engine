@@ -1,6 +1,7 @@
 //! What the player can change, in three columns: the main menu and the overlay show the same ones.
 
 use avian3d::prelude::{AngularVelocity, LinearVelocity, Position, Rotation};
+use bevy::input_focus::AutoFocus;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::ui::Checked;
@@ -17,6 +18,7 @@ use crate::bukhanka::i18n::{Lang, Loc, LocKey, Msg};
 use crate::bukhanka::save::{Autosave, SaveNotice, load};
 use crate::bukhanka::state::AppState;
 use crate::bukhanka::settings::{FOV_RANGE, GameSettings, SENSITIVITY_RANGE};
+use crate::bukhanka::ui::main_menu::SaveSlot;
 
 /// The button that turns every text to its language.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -46,8 +48,15 @@ pub enum Control {
     ResetVan,
     Save,
     Load,
+    /// The two answers to what `Load` asks.
+    LoadYes,
+    LoadNo,
     Quit,
 }
+
+/// Where Save and Load are, or what Load asks before it does anything.
+#[derive(Component)]
+struct GameRow;
 
 /// The reading beside a slider.
 #[derive(Component)]
@@ -329,15 +338,9 @@ fn fill(
                     card.spawn((button(&fonts, LocKey::SettingsResetVan), Control::ResetVan)).observe(reset_van);
                 });
                 card(col, &fonts, LocKey::SettingsGame, Node::default()).with_children(|card| {
-                    card.spawn(folding()).with_children(|row| {
-                        if in_game {
-                            row.spawn((button(&fonts, LocKey::SettingsSave), Control::Save)).observe(ask_to_save);
-                            row.spawn((button(&fonts, LocKey::SettingsLoad), Control::Load))
-                                .observe(|_: On<Activate>, mut commands: Commands| commands.queue(load::ask));
-                        } else {
-                            row.spawn((disabled_button(&fonts, LocKey::SettingsSave), Control::Save));
-                            row.spawn((disabled_button(&fonts, LocKey::SettingsLoad), Control::Load));
-                        }
+                    let column = Node { flex_direction: FlexDirection::Column, row_gap: px(6), ..default() };
+                    card.spawn((GameRow, column, Pickable::IGNORE)).with_children(|game| {
+                        save_and_load(game, &fonts, in_game, false);
                     });
                     card.spawn(notice_line(&fonts));
                     card.spawn((button(&fonts, LocKey::MenuQuit), Control::Quit)).observe(
@@ -382,6 +385,68 @@ fn reset_van(
         (at.translation, at.rotation) = (home, Quat::IDENTITY);
         (position.0, rotation.0) = (home, Quat::IDENTITY);
         (linear.0, angular.0) = (Vec3::ZERO, Vec3::ZERO);
+    }
+}
+
+/// `back`: the question was answered no, and the focus goes back to where it was asked from.
+fn save_and_load(game: &mut ChildSpawnerCommands, fonts: &Fonts, in_game: bool, back: bool) {
+    game.spawn(folding()).with_children(|row| {
+        if !in_game {
+            row.spawn((disabled_button(fonts, LocKey::SettingsSave), Control::Save));
+            row.spawn((disabled_button(fonts, LocKey::SettingsLoad), Control::Load));
+            return;
+        }
+        row.spawn((button(fonts, LocKey::SettingsSave), Control::Save)).observe(ask_to_save);
+        let mut load = row.spawn((button(fonts, LocKey::SettingsLoad), Control::Load));
+        load.observe(ask_before_loading);
+        if back {
+            load.insert(AutoFocus);
+        }
+    });
+}
+
+/// One press of Load must not throw away what was played since the last save.
+fn ask_before_loading(
+    _: On<Activate>,
+    mut commands: Commands,
+    slot: Res<SaveSlot>,
+    fonts: Res<Fonts>,
+    rows: Query<Entity, With<GameRow>>,
+    mut notice: ResMut<SaveNotice>,
+) {
+    // With nothing saved there is nothing to ask about: the load itself says so.
+    if !slot.exists() {
+        commands.queue(load::ask);
+        return;
+    }
+    notice.0 = None;
+    for row in &rows {
+        commands.entity(row).despawn_related::<Children>().with_children(|game| {
+            game.spawn(text(&fonts, LocKey::SettingsLoadAsk, 12.0, TEXT));
+            game.spawn(folding()).with_children(|row| {
+                row.spawn((button(&fonts, LocKey::SettingsLoad), Control::LoadYes)).observe(answer_load);
+                // The harmless answer is the one Enter finds.
+                row.spawn((button(&fonts, LocKey::MenuStartOverNo), Control::LoadNo, AutoFocus)).observe(answer_load);
+            });
+        });
+    }
+}
+
+fn answer_load(
+    answer: On<Activate>,
+    mut commands: Commands,
+    controls: Query<&Control>,
+    fonts: Res<Fonts>,
+    rows: Query<Entity, With<GameRow>>,
+) {
+    let yes = controls.get(answer.entity) == Ok(&Control::LoadYes);
+    for row in &rows {
+        commands.entity(row).despawn_related::<Children>().with_children(|game| {
+            save_and_load(game, &fonts, true, !yes);
+        });
+    }
+    if yes {
+        commands.queue(load::ask);
     }
 }
 

@@ -606,6 +606,8 @@ fn born_and_back() -> Vec<Step> {
             open_settings(),
             Step::Wait(1.0),
             press(LocKey::SettingsLoad),
+            Step::Wait(0.3),
+            press(LocKey::SettingsLoad),
             until("the game after Load", 60.0, playing),
             against_slot(label),
             mark_places(),
@@ -870,6 +872,16 @@ fn loaded() -> Vec<Step> {
         own_eyes(),
         open_settings(),
         Wait(1.0),
+        // Asked first: nothing happens until the answer.
+        press(LocKey::SettingsLoad),
+        Wait(0.5),
+        picture("asked"),
+        act(|world| {
+            let overlay = world.get_resource::<State<PlayState>>().is_some_and(|s| *s.get() == PlayState::Overlay);
+            let asked = button(world, LocKey::MenuStartOverNo).is_some();
+            check(world, overlay && asked, format!("Load asks first: still under the overlay {overlay}, a way out {asked}"));
+        }),
+        Wait(0.3),
         press(LocKey::SettingsLoad),
         until("the game after Load", 60.0, playing),
         against_slot("loaded over a played world"),
@@ -900,6 +912,8 @@ fn loaded() -> Vec<Step> {
         open_settings(),
         Wait(1.0),
         press(LocKey::SettingsLoad),
+        Wait(0.3),
+        press(LocKey::SettingsLoad),
         until("the game after Load in the cab", 60.0, playing),
         against_slot("loaded in the cab"),
         mark_places(),
@@ -913,6 +927,8 @@ fn loaded() -> Vec<Step> {
         act(|world| {
             std::fs::write(slot(world), "(version: 99)").expect("the slot");
         }),
+        press(LocKey::SettingsLoad),
+        Wait(0.3),
         press(LocKey::SettingsLoad),
         Wait(1.0),
         picture("newer"),
@@ -931,6 +947,8 @@ fn loaded() -> Vec<Step> {
         act(|world| {
             std::fs::remove_file(slot(world)).expect("the slot");
         }),
+        press(LocKey::SettingsLoad),
+        Wait(0.3),
         press(LocKey::SettingsLoad),
         until("the game from the backup", 60.0, playing),
         Wait(0.5),

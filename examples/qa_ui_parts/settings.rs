@@ -650,8 +650,8 @@ fn said(world: &World, what: LocKey) -> bool {
     world.resource::<SaveNotice>().0.as_ref().is_some_and(|(msg, _)| *msg == what.into())
 }
 
-/// Save writes the slot and says so; Load puts the world back from it and shuts the overlay, which is
-/// opened again for what follows.
+/// Save writes the slot and says so; Load asks first, and on the yes puts the world back from it and
+/// shuts the overlay, which is opened again for what follows.
 fn save_and_load() -> Vec<Step> {
     let mut s = press(Control::Save);
     s.extend([Step::Seconds(1.0), expect("Save writes the game and says so", |w| {
@@ -659,6 +659,14 @@ fn save_and_load() -> Vec<Step> {
         said(w, LocKey::SaveDone) && read(&slot).is_ok_and(|l| !l.backup)
     })]);
     s.extend(press(Control::Load));
+    s.extend([Step::Frames(6), expect("Load asks before anything happens", |w| {
+        state(w) == AppState::InGame && w.resource::<LookCaptureState>().menu_open
+    })]);
+    s.extend(press(Control::LoadNo));
+    s.push(Step::Frames(6));
+    s.extend(press(Control::Load));
+    s.push(Step::Frames(6));
+    s.extend(press(Control::LoadYes));
     s.extend([until_loaded(), Step::Seconds(1.0), expect("Load ends in the game, the overlay shut", |w| {
         !w.resource::<LookCaptureState>().menu_open && state(w) == AppState::InGame
     })]);

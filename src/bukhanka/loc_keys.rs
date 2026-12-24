@@ -779,6 +779,7 @@ loc_keys!(
     SettingsGame,
     SettingsSave,
     SettingsLoad,
+    SettingsLoadAsk,
     SettingsEditorKey,
     ManualGearbox,
     ManualStep,

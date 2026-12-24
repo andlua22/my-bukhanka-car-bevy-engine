@@ -757,6 +757,7 @@
         "SettingsGame": "Game",
         "SettingsSave": "Save",
         "SettingsLoad": "Load",
+        "SettingsLoadAsk": "Load the saved game? What you did since the last save will be lost.",
         "SettingsEditorKey": "F9 while playing opens the atmosphere editor: sky, light and weather.",
         "ManualGearbox": "Gearbox: taking it apart",
         "ManualStep": "{0}. {1}",
