@@ -21,3 +21,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# What is shipped. `cargo test --release` builds with this too, and so links every test and probe
+# the slow way.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
