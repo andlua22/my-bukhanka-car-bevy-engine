@@ -1,26 +1,45 @@
-# Rust / Bevy build artifacts
+# Rust / Bevy build output
 /target/
 **/*.rs.bk
-__pycache__/
 *.pdb
+perf.data*
+flamegraph.svg
+*.profraw
 
-# Blender auto-backups & temp files (keep .blend and .glb tracked for rollback!)
-*.blend1
-*.blend2
+# Python caches
+__pycache__/
+*.pyc
+
+# Blender backups (.blend and .glb themselves stay tracked)
+*.blend[0-9]*
 *.blend@
 
-# Agent local state / caches / SQLite DBs
+# Local state of editors and agents
 .claude/settings.local.json
+.claude/worktrees/
+.claude/*.lock
 .context-mode/
+.gemini/
+.antigravity/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
 *.db
 *.db-wal
 *.db-shm
+.env
+.env.*
 
-# Temp QA renders & OS/editor junk
-/looks/
+# Written by the game and the QA probes when run from the repository
+looks/
 *.log
 *.tmp
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+/*.png
+/*.ron
+/*.csv
+/*.passes.txt
+/qa_probe.marker
