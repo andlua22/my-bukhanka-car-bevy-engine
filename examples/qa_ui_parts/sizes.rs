@@ -4,7 +4,7 @@
 use bevy::input_focus::InputFocus;
 use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
-use bevy::ui::UiGlobalTransform;
+use bevy::ui::{InteractionDisabled, UiGlobalTransform};
 use bevy::ui::auto_directional_navigation::AutoDirectionalNavigation;
 use bevy::ui_widgets::{Button, Checkbox, Slider};
 use bevy::window::{CursorMoved, WindowEvent};
@@ -15,7 +15,7 @@ use my_golf_4_car::bukhanka::ui::overlay::{Tab, TabButton};
 
 use super::settings::walk;
 use super::tabs::expect_tab;
-use super::{SIZES, Sent, Step, act, check, click, key, resize, until_state, window_of};
+use super::{SIZES, Sent, Step, act, check, click, key, resize, until_state, widget, window_of};
 
 type Widgets = Or<(With<Button>, With<Checkbox>, With<Slider>)>;
 
@@ -128,9 +128,17 @@ pub fn script(slot: String) -> Vec<Step> {
         std::fs::write(&slot, "()").expect("a slot in the output folder");
         world.insert_resource(SaveSlot(Some(slot.clone().into())));
     }));
+    // The menu is built when its screen changes: a look at the settings and back shows the save.
+    s.extend(click(LocKey::MenuSettings, true));
+    s.push(Step::Frames(6));
+    s.extend(click(LocKey::MenuBack, true));
     s.push(Step::Frames(6));
     s.extend(at_each_size(|width| {
-        let mut s = controls("the menu with a save", width, "the menu with a save");
+        let mut s = vec![act(|world| {
+            let live = widget(world, LocKey::MenuContinue).is_some_and(|e| world.get::<InteractionDisabled>(e).is_none());
+            check(world, live, "Continue can be used when there is a save");
+        })];
+        s.extend(controls("the menu with a save", width, "the menu with a save"));
         s.extend(click(LocKey::MenuNewGame, true));
         s.push(Step::Frames(6));
         s.extend(controls("start over?", width, "start over?"));
