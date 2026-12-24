@@ -38,6 +38,7 @@ use super::gearbox_sim::{
 };
 use super::shelf_items::ShopDisplay;
 use super::wear::fits_socket;
+use super::save::PlayerDto;
 use super::inventory::{
     HandsState, InteractKind, InteractionTarget, PhysicalItem, SimLayer, StorageContainer,
     ToolReq, WorkshopKind, item_name,
@@ -50,11 +51,21 @@ pub enum PlayerControlScheme {
 }
 
 #[derive(Component)]
+#[require(BodyMemory)]
 pub struct FirstPersonPlayer {
     pub yaw: f32,
     pub pitch: f32,
     pub crouching: bool,
     pub bob_phase: f32,
+}
+
+/// What the body remembers from one frame to the next: whether it was in the cab, how the van was
+/// turned then, and whether it has its crouching capsule.
+#[derive(Component, Default)]
+pub struct BodyMemory {
+    was_driving: bool,
+    prev_veh_yaw: f32,
+    short: bool,
 }
 
 #[derive(Component)]
@@ -273,17 +284,17 @@ pub(crate) fn update_mouse_look_and_cab_cam(
             &mut Position,
             &mut LinearVelocity,
             Option<&mut GravityScale>,
+            &mut BodyMemory,
         ),
         Without<PlayerCamera>,
     >,
     mut cam_q: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
     mut commands: Commands,
-    mut was_driving: Local<bool>,
-    mut prev_veh_yaw: Local<f32>,
     mut logged_ready: Local<bool>,
     settings: Res<GameSettings>,
 ) {
-    let Ok((pe, mut player, mut body_tf, mut phys_pos, mut vel, mut grav_opt)) = player_q.single_mut() else {
+    let Ok((pe, mut player, mut body_tf, mut phys_pos, mut vel, mut grav_opt, mut memory)) = player_q.single_mut()
+    else {
         return;
     };
     let Ok((mut cam_tf, mut proj)) = cam_q.single_mut() else {
@@ -307,29 +318,29 @@ pub(crate) fn update_mouse_look_and_cab_cam(
     // Sitting in the cab: the player body becomes kinematic AND its collider is switched off.
     // A capsule parked inside the cab otherwise shoves the van's hollow shell (kinematic bodies
     // have infinite mass), which is what tipped the Bukhanka onto one side and shook it.
-    if sim.driving_mode && !*was_driving {
+    if sim.driving_mode && !memory.was_driving {
         commands
             .entity(pe)
             .insert((RigidBody::Kinematic, ColliderDisabled));
-    } else if !sim.driving_mode && *was_driving {
+    } else if !sim.driving_mode && memory.was_driving {
         commands.entity(pe).insert(RigidBody::Dynamic);
         commands.entity(pe).remove::<ColliderDisabled>();
     }
 
     // When entering the cab, immediately face straight forward out the windshield (+Z in Bevy = yaw PI)!
-    if sim.driving_mode && !*was_driving {
+    if sim.driving_mode && !memory.was_driving {
         player.yaw = sim.veh_yaw + std::f32::consts::PI;
         player.pitch = -0.05;
-        *prev_veh_yaw = sim.veh_yaw;
+        memory.prev_veh_yaw = sim.veh_yaw;
         if let Some(ref mut g) = grav_opt { g.0 = 0.0; }
         vel.0 = Vec3::ZERO;
     } else if sim.driving_mode {
-        let dyaw = sim.veh_yaw - *prev_veh_yaw;
+        let dyaw = sim.veh_yaw - memory.prev_veh_yaw;
         player.yaw += dyaw;
-        *prev_veh_yaw = sim.veh_yaw;
+        memory.prev_veh_yaw = sim.veh_yaw;
         if let Some(ref mut g) = grav_opt { g.0 = 0.0; }
         vel.0 = Vec3::ZERO;
-    } else if *was_driving {
+    } else if memory.was_driving {
         // Restore physics gravity & place player gently beside the left driver door (+X) upon exiting!
         if let Some(ref mut g) = grav_opt { g.0 = 1.0; }
         vel.0 = Vec3::ZERO;
@@ -338,7 +349,7 @@ pub(crate) fn update_mouse_look_and_cab_cam(
         body_tf.translation = exit_w;
         phys_pos.0 = exit_w;
     }
-    *was_driving = sim.driving_mode;
+    memory.was_driving = sim.driving_mode;
 
     // Look delta: raw AccumulatedMouseMotion first, Wayland CursorMoved delta fallback (while captured OR dragging RMB),
     // plus Arrow keys fallback when on foot!
@@ -444,13 +455,43 @@ pub(crate) fn update_mouse_look_and_cab_cam(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Puts the player where a save had them: standing, crouched or seated. What getting in or out of
+/// the cab does to the body is done here, and `BodyMemory` says so, so that it is not done again.
+pub(crate) fn put_player(world: &mut World, saved: &PlayerDto, veh_yaw: f32) {
+    let Ok(me) = world.query_filtered::<Entity, With<FirstPersonPlayer>>().single(world) else { return };
+    let PlayerDto { pos, yaw, pitch, in_cab, crouching } = *saved;
+    let at = Vec3::from_array(pos);
+    let mut body = world.entity_mut(me);
+    if let Some(mut player) = body.get_mut::<FirstPersonPlayer>() {
+        (player.yaw, player.pitch, player.crouching) = (yaw, pitch, crouching);
+    }
+    body.insert((
+        BodyMemory { was_driving: in_cab, prev_veh_yaw: veh_yaw, short: crouching },
+        Transform::from_translation(at),
+        Position(at),
+        LinearVelocity::ZERO,
+        Collider::capsule(BODY_RADIUS_M, if crouching { CROUCH_LENGTH_M } else { STAND_LENGTH_M }),
+        GravityScale(if in_cab { 0.0 } else { 1.0 }),
+        if in_cab { RigidBody::Kinematic } else { RigidBody::Dynamic },
+    ));
+    // A solid capsule left in the cab would shove the van over.
+    if in_cab {
+        body.insert(ColliderDisabled);
+    } else {
+        body.remove::<ColliderDisabled>();
+    }
+    let eye = if crouching { CROUCH_EYE_M - CROUCH_FLOAT_M } else { STAND_EYE_M };
+    let mut cameras = world.query_filtered::<&mut Transform, With<PlayerCamera>>();
+    for mut camera in cameras.iter_mut(world) {
+        camera.translation = Vec3::new(0.0, eye, 0.0);
+    }
+}
+
 pub(crate) fn update_player_controls(
     mut commands: Commands,
     spatial: SpatialQuery,
     sensors: Query<(), With<Sensor>>,
     doorways: Query<&DoorwayCollider>,
-    // Whether the body has its crouching capsule.
-    mut short: Local<bool>,
     keys: Res<ButtonInput<KeyCode>>,
     capture: Res<LookCaptureState>,
     hands: Res<HandsState>,
@@ -461,11 +502,12 @@ pub(crate) fn update_player_controls(
         &mut TnuaController<PlayerControlScheme>,
         &Transform,
         &TnuaConfig<PlayerControlScheme>,
+        &mut BodyMemory,
     )>,
     slicks_q: Query<(&SpillDecal, &Transform)>,
     configs: Option<ResMut<Assets<PlayerControlSchemeConfig>>>,
 ) {
-    let Ok((me, mut player, mut controller, body, config)) = query.single_mut() else {
+    let Ok((me, mut player, mut controller, body, config, mut memory)) = query.single_mut() else {
         return;
     };
     let walking = !(sim.driving_mode || capture.menu_open || bevy_atmos::editor::open());
@@ -479,7 +521,7 @@ pub(crate) fn update_player_controls(
             .map(|hit| hit.distance);
         // Getting up needs the room to stand in.
         let mut blocked = false;
-        if *short && !key {
+        if memory.short && !key {
             let up = STAND_FLOAT_M - floor.unwrap_or(CROUCH_FLOAT_M);
             let standing = Collider::capsule(BODY_RADIUS_M - 0.01, STAND_LENGTH_M);
             spatial.shape_intersections_callback(
@@ -494,13 +536,13 @@ pub(crate) fn update_player_controls(
             );
         }
         player.crouching = key || blocked;
-        if player.crouching != *short {
+        if player.crouching != memory.short {
             // The long capsule goes back once the legs have lifted the body clear of the floor.
             let clear = floor.is_none_or(|d| d >= BODY_RADIUS_M + STAND_LENGTH_M * 0.5 + 0.01);
             if player.crouching || clear {
                 let length = if player.crouching { CROUCH_LENGTH_M } else { STAND_LENGTH_M };
                 commands.entity(me).insert(Collider::capsule(BODY_RADIUS_M, length));
-                *short = player.crouching;
+                memory.short = player.crouching;
             }
         }
     }

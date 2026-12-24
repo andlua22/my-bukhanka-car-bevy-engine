@@ -20,16 +20,20 @@ use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
 use my_golf_4_car::bukhanka::environment::{GarageLightsState, ShopLampLight};
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc, LocKey};
 use my_golf_4_car::bukhanka::orders::OrdersState;
-use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, PlayerCamera};
+use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::save::SaveNotice;
+use my_golf_4_car::bukhanka::save::io::read;
 use my_golf_4_car::bukhanka::settings::{GameSettings, SettingsFile};
 use my_golf_4_car::bukhanka::state::AppState;
+use my_golf_4_car::bukhanka::ui::main_menu::SaveSlot;
 use my_golf_4_car::bukhanka::ui::overlay::{Tab, TabButton};
 use my_golf_4_car::bukhanka::ui::settings_panel::{ClockReading, Control, LanguageChoice};
 use my_golf_4_car::bukhanka::ui::tabs::map::PX_PER_M;
 
 use super::hud::teleport;
 use super::{
-    Log, Step, act, check, click, click_on, connect_a_pad, key, pad, pictures, resize, send_key, shot, speak, state, until_state,
+    Log, Step, act, check, click, click_on, connect_a_pad, key, pad, pictures, resize, send_key, shot, speak, state, until_loaded,
+    until_state,
 };
 
 fn control(world: &mut World, want: Control) -> Option<Entity> {
@@ -642,6 +646,27 @@ fn mouse_look() -> Vec<Step> {
     s
 }
 
+fn said(world: &World, what: LocKey) -> bool {
+    world.resource::<SaveNotice>().0.as_ref().is_some_and(|(msg, _)| *msg == what.into())
+}
+
+/// Save writes the slot and says so; Load puts the world back from it and shuts the overlay, which is
+/// opened again for what follows.
+fn save_and_load() -> Vec<Step> {
+    let mut s = press(Control::Save);
+    s.extend([Step::Seconds(1.0), expect("Save writes the game and says so", |w| {
+        let slot = w.resource::<SaveSlot>().0.clone().expect("a slot in the output folder");
+        said(w, LocKey::SaveDone) && read(&slot).is_ok_and(|l| !l.backup)
+    })]);
+    s.extend(press(Control::Load));
+    s.extend([until_loaded(), Step::Seconds(1.0), expect("Load ends in the game, the overlay shut", |w| {
+        !w.resource::<LookCaptureState>().menu_open && state(w) == AppState::InGame
+    })]);
+    s.extend(key(KeyCode::Escape));
+    s.push(Step::Frames(8));
+    s
+}
+
 /// Under the overlay. Ends with it shut.
 pub fn script() -> Vec<Step> {
     let mut s = vec![resize(1280, 720), speak(Lang::Uk), Step::Seconds(1.0)];
@@ -662,9 +687,7 @@ pub fn script() -> Vec<Step> {
     s.extend(graphics(press));
     s.extend(sliders_by_pointer());
     s.extend(time_and_weather());
-    for dead in [Control::Save, Control::Load] {
-        s.extend(click_on(format!("{dead:?}"), move |world| control(world, dead), 0.5, false));
-    }
+    s.extend(save_and_load());
     for (lang, key) in [(Lang::En, LocKey::LanguageEnglish), (Lang::Uk, LocKey::LanguageUkrainian)] {
         s.extend(click(key, true));
         s.push(act(move |world| {
@@ -717,6 +740,10 @@ pub fn in_the_menu() -> Vec<Step> {
         let at = world.resource::<InputFocus>().get();
         at.filter(|&e| world.get::<AutoDirectionalNavigation>(e).is_some())
     }));
+    // No game is in play behind the menu: Save and Load are not to be had there.
+    for dead in [Control::Save, Control::Load] {
+        s.extend(click_on(format!("{dead:?}"), move |world| control(world, dead), 0.5, false));
+    }
     s.extend(graphics(press));
     s.extend(press_at(Control::Fov, 1.0));
     s.extend([Step::Frames(4), expect("the menu shows the new field of view", |w| (fov_deg(w) - 100.0).abs() < 0.5)]);

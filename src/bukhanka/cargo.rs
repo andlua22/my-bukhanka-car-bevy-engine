@@ -179,16 +179,21 @@ pub fn lock_resting_cargo(
         }
         let local = Transform::from_translation(into_van * (at.0 - van_at.0)).with_rotation(into_van * turn.0);
         let locked = CargoLocked { local, mass_kg: mass.0, com: com.0, inertia: inertia.principal };
-        // The body goes first and only then does the collider join the van: the other way round
-        // Avian loses which body it belongs to.
-        commands
-            .entity(entity)
-            .remove::<(RigidBody, Position, Rotation, LinearVelocity, AngularVelocity)>()
-            .remove::<(Mass, CenterOfMass, AngularInertia, NoAutoMass, NoAutoCenterOfMass, NoAutoAngularInertia)>()
-            .remove::<(SweptCcd, Released, ClearOfVehicle, Settling)>()
-            .insert((local, ChildOf(root), locked, loose_layers()));
+        lock_cargo(&mut commands, entity, root, local, locked);
         readout.dirty_timer = 0.0;
     }
+}
+
+/// Makes a thing that has a body part of the van, lying where `local` has it in the van's frame.
+pub fn lock_cargo(commands: &mut Commands, entity: Entity, root: Entity, local: Transform, locked: CargoLocked) {
+    // The body goes first and only then does the collider join the van: the other way round
+    // Avian loses which body it belongs to.
+    commands
+        .entity(entity)
+        .remove::<(RigidBody, Position, Rotation, LinearVelocity, AngularVelocity)>()
+        .remove::<(Mass, CenterOfMass, AngularInertia, NoAutoMass, NoAutoCenterOfMass, NoAutoAngularInertia)>()
+        .remove::<(SweptCcd, Released, ClearOfVehicle, Settling)>()
+        .insert((local, ChildOf(root), locked, loose_layers()));
 }
 
 /// Gives a locked thing its body back where it is now, moving at `velocity`.

@@ -1174,32 +1174,48 @@ fn simulate_droplets_and_puddles(
         count += 1;
         let id = *puddle_counter;
         *puddle_counter = puddle_counter.wrapping_add(1);
-        let variant = (id as usize) % 4;
         let yaw = hash2(id as i32, 3, 991) * std::f32::consts::TAU;
         let aspect = 0.82 + hash2(id as i32, 9, 991) * 0.44;
         // A hair above the floor, and no two quite level.
         let impact = at + Vec3::Y * (0.004 + (id % 16) as f32 * 0.0007);
-        let mat = match kind {
-            FluidKind::MotorOil => assets.oil_puddle_mats[variant].clone(),
-            FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
-            FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
-        };
-        let radius = puddle_radius(litres);
-        commands.spawn((
-            Name::new(format!("FluidSpill_{kind:?}")),
-            SpillDecal { kind, litres, radius, aspect },
-            LastFed(now),
-            Mesh3d(assets.puddle_mesh.clone()),
-            MeshMaterial3d(mat),
-            Sensor,
-            CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
-            // Scaled with the quad, it is as wide as what is seen.
-            Collider::cylinder(PUDDLE_CORE, 0.025),
-            Transform::from_translation(impact)
-                .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(slick_scale(radius, aspect)),
-        ));
+        spawn_puddle(&mut commands, &assets, Slick { kind, litres, aspect, at: impact, yaw }, id, now);
     }
+}
+
+/// A slick on the ground, as it is first spilt or as a save had it.
+#[derive(Debug, Clone, Copy)]
+pub struct Slick {
+    pub kind: FluidKind,
+    pub litres: f32,
+    pub aspect: f32,
+    pub at: Vec3,
+    pub yaw: f32,
+}
+
+/// `id` picks one of the four looks; `now` is when it was last added to.
+pub fn spawn_puddle(commands: &mut Commands, assets: &FluidAssets, slick: Slick, id: u32, now: f32) {
+    let Slick { kind, litres, aspect, at, yaw } = slick;
+    let variant = (id as usize) % 4;
+    let mat = match kind {
+        FluidKind::MotorOil => assets.oil_puddle_mats[variant].clone(),
+        FluidKind::Coolant => assets.coolant_puddle_mats[variant].clone(),
+        FluidKind::Gasoline => assets.fuel_puddle_mats[variant].clone(),
+    };
+    let radius = puddle_radius(litres);
+    commands.spawn((
+        Name::new(format!("FluidSpill_{kind:?}")),
+        SpillDecal { kind, litres, radius, aspect },
+        LastFed(now),
+        Mesh3d(assets.puddle_mesh.clone()),
+        MeshMaterial3d(mat),
+        Sensor,
+        CollisionLayers::new(super::inventory::SimLayer::Vehicle, [super::inventory::SimLayer::Player]),
+        // Scaled with the quad, it is as wide as what is seen.
+        Collider::cylinder(PUDDLE_CORE, 0.025),
+        Transform::from_translation(at)
+            .with_rotation(Quat::from_rotation_y(yaw))
+            .with_scale(slick_scale(radius, aspect)),
+    ));
 }
 
 /// Public helper for `PhysicalInventoryPlugin` pouring streams.

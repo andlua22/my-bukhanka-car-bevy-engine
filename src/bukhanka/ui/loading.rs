@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use super::theme::{ALERT, AMBER, BORDER, Fonts, MUTED, RADIUS, TEXT, Tr, header, panel, text, text_in};
 use crate::bukhanka::assets::BukhankaRegistry;
 use crate::bukhanka::i18n::{LocKey, Msg};
-use crate::bukhanka::state::AppState;
+use crate::bukhanka::state::{AppState, PlayState};
 
 #[derive(Component)]
 struct LoadingFill;
@@ -20,14 +20,15 @@ pub struct LoadingPlugin;
 impl Plugin for LoadingPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(OnEnter(AppState::Boot), spawn)
+            .add_systems(OnEnter(PlayState::Loading), spawn_for_a_save)
             .add_systems(Update, show_progress);
     }
 }
 
-fn spawn(mut commands: Commands, fonts: Res<Fonts>) {
-    commands.spawn((
+/// What covers the view while the world is not to be seen.
+fn cover() -> impl Bundle {
+    (
         Name::new("LoadingScreen"),
-        DespawnOnExit(AppState::Boot),
         Node {
             position_type: PositionType::Absolute,
             width: percent(100),
@@ -39,6 +40,31 @@ fn spawn(mut commands: Commands, fonts: Res<Fonts>) {
         BackgroundColor(Color::srgb(0.035, 0.042, 0.038)),
         GlobalZIndex(100),
         Pickable::IGNORE,
+    )
+}
+
+fn spawn_for_a_save(mut commands: Commands, fonts: Res<Fonts>) {
+    commands.spawn((
+        cover(),
+        DespawnOnExit(PlayState::Loading),
+        children![(
+            panel(Node {
+                width: px(520),
+                padding: UiRect::all(px(24)),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: px(12),
+                ..default()
+            }),
+            children![header(&fonts, LocKey::GameTitle, 26.0), text(&fonts, LocKey::LoadingSave, 13.0, TEXT)],
+        )],
+    ));
+}
+
+fn spawn(mut commands: Commands, fonts: Res<Fonts>) {
+    commands.spawn((
+        cover(),
+        DespawnOnExit(AppState::Boot),
         children![(
             panel(Node {
                 width: px(520),

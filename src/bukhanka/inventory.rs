@@ -1273,7 +1273,7 @@ fn click_hinge(h: &mut HingePart, cab: &CabControlsState, hands: &mut HandsState
 }
 
 /// Vertical lift of the unlatched engine doghouse cover (it is lifted straight up, not tilted).
-const ENGINE_DOGHOUSE_LIFT_M: f32 = 0.40;
+pub(crate) const ENGINE_DOGHOUSE_LIFT_M: f32 = 0.40;
 
 fn animate_hinges_and_jack(
     time: Res<Time>,
@@ -1474,6 +1474,68 @@ fn is_tyre_display(node: &str) -> bool {
     node.starts_with("Item_Spare_Tire_")
 }
 
+/// What a hand or the back does to a thing: it collides with nothing and stays awake.
+pub(crate) fn held_body() -> impl Bundle {
+    (RigidBody::Kinematic, Sensor, SleepingDisabled, CollisionLayers::new(SimLayer::Item, LayerMask::NONE))
+}
+
+/// Where a lamp hung on the hook at `hook` is.
+pub(crate) fn hang_point(hook: Vec3) -> Vec3 {
+    hook - Vec3::new(0.0, 0.24, 0.0)
+}
+
+pub(crate) fn hung_body(at: Vec3) -> impl Bundle {
+    (
+        RigidBody::Kinematic,
+        Position(at),
+        Rotation(Quat::IDENTITY),
+        Sensor,
+        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
+    )
+}
+
+/// A stood jack is fixed where it was put until it is picked up: as a free body, any overlap with
+/// the ground threw the long trolley jack out from under the van.
+pub(crate) fn stood_body(at: Vec3, turn: Quat) -> impl Bundle {
+    (RigidBody::Static, Position(at), Rotation(turn), loose_layers())
+}
+
+/// On a wheel the chains are the wheel's look; the set itself is neither seen nor found.
+pub(crate) fn wrap_chains(commands: &mut Commands, chains: Entity) {
+    commands.entity(chains).insert(Visibility::Hidden);
+    commands.entity(chains).insert_recursive::<Children>(ColliderDisabled);
+}
+
+/// Puts a part that was a loose body back in its mount, at the closed pose of a door or lid.
+/// `proxied`: the crosshair finds it by its `Col_*` child.
+pub(crate) fn mount_part(commands: &mut Commands, part: Entity, parent: Option<Entity>, at: Transform, proxied: bool) {
+    commands.entity(part).remove::<(CargoLocked, LooseComponents, Dragged)>();
+    commands.entity(part).insert((
+        at,
+        Visibility::Inherited,
+        Sensor,
+        CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+    ));
+    // The box a part had as a loose item sits on its origin, for a door on its hinge, and would
+    // cover the lamps beside it. Without a proxy it keeps the box, and with it `Position` and
+    // `Rotation`: without them no ray would find it.
+    if proxied {
+        commands.entity(part).remove::<(Collider, Sensor, CollisionLayers, Position, Rotation)>();
+    }
+    if let Some(parent) = parent {
+        commands.entity(parent).add_child(part);
+    }
+}
+
+/// The socket of a bolt on a part that is in place: seen, and found by the crosshair.
+pub(crate) fn show_socket(commands: &mut Commands, socket: Entity) {
+    commands.entity(socket).remove::<ColliderDisabled>().insert((
+        Visibility::Inherited,
+        Sensor,
+        CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
+    ));
+}
+
 /// Chains in the hand go over a tyred wheel; Shift with empty hands takes them off again. True when
 /// the click was about chains.
 fn chain_wheel(
@@ -1495,8 +1557,7 @@ fn chain_wheel(
         (Some(chains), None) if tyred => {
             state.chains = Some(chains);
             hands.main_hand = None;
-            commands.entity(chains).insert(Visibility::Hidden);
-            commands.entity(chains).insert_recursive::<Children>(ColliderDisabled);
+            wrap_chains(commands, chains);
             hands.notify(LocKey::InvChainsOn);
         }
         (Some(_), _) => hands.notify(if tyred { LocKey::InvChainsAlready } else { LocKey::InvChainsNeedTyre }),
@@ -2027,14 +2088,10 @@ fn handle_mechanic_interactions(
             hands.push_sfx(MechanicSfx::ErrorBuzz);
             return;
         }
-        // A stood jack is fixed where it was put until it is picked up: as a free body, any
-        // overlap with the ground threw the long trolley jack out from under the van.
-        commands.entity(held_ent).remove::<Sensor>().insert((
-            RigidBody::Static,
-            Position(mq.jack_preview.world_pos),
-            Rotation(mq.jack_preview.world_rot),
-            loose_layers(),
-        ));
+        commands
+            .entity(held_ent)
+            .remove::<Sensor>()
+            .insert(stood_body(mq.jack_preview.world_pos, mq.jack_preview.world_rot));
         if let Ok((_, _, vis_opt, tf_opt)) = mq.items_q.get_mut(held_ent) {
             if let Some(mut v) = vis_opt {
                 *v = Visibility::Visible;
@@ -2428,25 +2485,11 @@ fn handle_mechanic_interactions(
                 .or(spare)
                 .and_then(|_| mq.globals_q.get(part_ent).ok())
                 .map(|g| g.compute_transform());
-            commands.entity(part_ent).remove::<(CargoLocked, LooseComponents, Dragged)>();
             if hands.dragging == Some(part_ent) {
                 hands.dragging = None;
             }
-            commands.entity(part_ent).insert((
-                mount_tf,
-                Visibility::Inherited,
-                Sensor,
-                CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
-            ));
-            // Parts with a `Col_*` proxy are picked by it. The box they had as a loose item sits on the
-            // part's origin, for a door on its hinge, and would cover the lamps beside it. The others keep
-            // their box, and with it `Position` and `Rotation`: without them no ray would find it.
-            if mq.proxies_q.iter().any(|c| c.parent() == part_ent) {
-                commands.entity(part_ent).remove::<(Collider, Sensor, CollisionLayers, Position, Rotation)>();
-            }
-            if let Some(parent) = mount_parent {
-                commands.entity(parent).add_child(part_ent);
-            }
+            let proxied = mq.proxies_q.iter().any(|c| c.parent() == part_ent);
+            mount_part(&mut commands, part_ent, mount_parent, mount_tf, proxied);
             // Where the old service part was packed, if it was.
             let packed = spare
                 .and_then(|_| mq.items_q.get(part_ent).ok())
@@ -2468,11 +2511,7 @@ fn handle_mechanic_interactions(
                         sync_bolt_mesh_transform(&b, &mut mq.bolt_tf_q);
                     }
                 }
-                commands.entity(b_ent).remove::<ColliderDisabled>().insert((
-                    Visibility::Inherited,
-                    Sensor,
-                    CollisionLayers::new(SimLayer::Vehicle, [SimLayer::Player]),
-                ));
+                show_socket(&mut commands, b_ent);
             }
             if let Ok(mut p) = mq.parts_q.get_mut(part_ent) {
                 p.installed = true;
@@ -2608,17 +2647,11 @@ fn handle_mechanic_interactions(
                 && let Ok((mut hook, hgtf)) = mq.hooks_q.get_mut(t_ent)
                 && hook.occupied.is_none()
             {
-                let hpos = hgtf.translation() - Vec3::new(0.0, 0.24, 0.0);
+                let hpos = hang_point(hgtf.translation());
                 if let Ok((mut item, _, _, tf_opt)) = mq.items_q.get_mut(held_ent) {
                     item.hung_on = Some(t_ent);
                     hook.occupied = Some(held_ent);
-                    commands.entity(held_ent).insert((
-                        RigidBody::Kinematic,
-                        Position(hpos),
-                        Rotation(Quat::IDENTITY),
-                        Sensor,
-                        CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                    ));
+                    commands.entity(held_ent).insert(hung_body(hpos));
                     if let Some(mut tf) = tf_opt {
                         tf.translation = hpos;
                         tf.rotation = Quat::IDENTITY;
@@ -2633,12 +2666,7 @@ fn handle_mechanic_interactions(
                 && let Ok((mut item, _, vis, _)) = mq.items_q.get_mut(lamp)
             {
                 (hook.occupied, item.hung_on) = (None, None);
-                commands.entity(lamp).insert((
-                    RigidBody::Kinematic,
-                    Sensor,
-                    SleepingDisabled,
-                    CollisionLayers::new(SimLayer::Item, LayerMask::NONE),
-                ));
+                commands.entity(lamp).insert(held_body());
                 if let Some(mut vis) = vis {
                     *vis = Visibility::Visible;
                 }

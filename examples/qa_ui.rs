@@ -42,8 +42,10 @@ use my_golf_4_car::bukhanka::inventory::{InteractKind, InteractionTarget};
 use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::player_character::FpSegment;
+use my_golf_4_car::bukhanka::save::io::to_ron;
+use my_golf_4_car::bukhanka::save::{Baseline, VERSION};
 use my_golf_4_car::bukhanka::settings::{GameSettings, SettingsFile};
-use my_golf_4_car::bukhanka::state::AppState;
+use my_golf_4_car::bukhanka::state::{AppState, PlayState};
 use my_golf_4_car::bukhanka::ui::main_menu::{MenuOrbit, SaveSlot, orbit_eye};
 use my_golf_4_car::bukhanka::ui::settings_panel::{Control, LanguageChoice};
 use my_golf_4_car::bukhanka::ui::theme::{Chosen, Tr};
@@ -593,6 +595,13 @@ fn until_state(want: AppState) -> Step {
     Step::Until("the state", 120.0, Box::new(move |world| state(world) == want))
 }
 
+/// A saved game is in the world and the player has it.
+fn until_loaded() -> Step {
+    Step::Until("the load", 60.0, Box::new(|world| {
+        world.get_resource::<State<PlayState>>().is_some_and(|s| *s.get() == PlayState::Running)
+    }))
+}
+
 /// What must hold while the main menu is up.
 fn menu_is_quiet() -> Step {
     act(|world| {
@@ -695,7 +704,10 @@ fn script(out: &str, part: &str) -> Vec<Step> {
         if part == "settings" {
             s.extend(settings::in_the_menu());
             // And out by the overlay's own Quit.
+            // Its Save left a game in the slot, so New Game asks first.
             s.extend(click(LocKey::MenuNewGame, true));
+            s.push(Step::Frames(6));
+            s.extend(click(LocKey::MenuStartOverYes, true));
             s.extend([until_state(AppState::InGame), Step::Seconds(2.0)]);
             s.extend(key(KeyCode::Escape));
             s.push(Step::Frames(6));
@@ -837,7 +849,9 @@ fn script(out: &str, part: &str) -> Vec<Step> {
 
     // With a saved game.
     s.push(act(move |world| {
-        std::fs::write(&slot, "()").expect("a slot in the output folder");
+        let mut save = world.resource::<Baseline>().0.clone();
+        save.version = VERSION;
+        std::fs::write(&slot, to_ron(&save)).expect("a slot in the output folder");
         world.insert_resource(SaveSlot(Some(slot.clone().into())));
     }));
     s.extend(back_to_the_menu());
@@ -865,7 +879,7 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
     s.extend(back_to_the_menu());
     s.extend(click(LocKey::MenuContinue, true));
-    s.extend([until_state(AppState::InGame), Step::Seconds(2.0), game_is_on()]);
+    s.extend([until_state(AppState::InGame), until_loaded(), Step::Seconds(2.0), game_is_on()]);
     if part.is_empty() {
         s.extend(hud::script());
         s.extend(tabs::script(false));

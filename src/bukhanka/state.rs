@@ -1,4 +1,5 @@
-//! Where the program is: loading, at the main menu, playing, or paused under the overlay.
+//! Where the program is: loading, at the main menu, playing, paused under the overlay, or putting a
+//! saved game into the world.
 
 use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -26,6 +27,8 @@ pub enum PlayState {
     Running,
     /// The tabs are open and the world stands still.
     Overlay,
+    /// A saved game is being put into the world, out of sight (see `save::load`).
+    Loading,
 }
 
 /// Which tab an opening overlay is to show.
@@ -55,8 +58,9 @@ impl Plugin for AppStatePlugin {
         app.init_state::<AppState>()
             .add_sub_state::<PlayState>()
             .init_resource::<OverlayAsked>()
-            .configure_sets(Update, InWorld.run_if(in_state(AppState::InGame)))
-            .configure_sets(PostUpdate, InWorld.run_if(in_state(AppState::InGame)))
+            // A half loaded world pays no orders and puts nothing on the map.
+            .configure_sets(Update, InWorld.run_if(in_state(AppState::InGame).and_then(not(in_state(PlayState::Loading)))))
+            .configure_sets(PostUpdate, InWorld.run_if(in_state(AppState::InGame).and_then(not(in_state(PlayState::Loading)))))
             .add_systems(
                 PreUpdate,
                 (toggle_overlay, mute_game_input.run_if(not(in_state(PlayState::Running))))
@@ -70,7 +74,9 @@ impl Plugin for AppStatePlugin {
             .add_systems(OnEnter(PlayState::Running), take_the_cursor)
             .add_systems(OnExit(PlayState::Running), free_the_cursor)
             .add_systems(OnEnter(PlayState::Overlay), stop_the_world)
-            .add_systems(OnExit(PlayState::Overlay), start_the_world);
+            .add_systems(OnExit(PlayState::Overlay), start_the_world)
+            .add_systems(OnEnter(PlayState::Loading), stop_the_world)
+            .add_systems(OnExit(PlayState::Loading), start_the_world);
     }
 }
 

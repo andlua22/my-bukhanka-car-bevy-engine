@@ -127,7 +127,7 @@ const DROP_POINTS: &[(f32, f32)] = &[
 
 const ORDER_SEQUENCE: [OrderKind; 3] = [OrderKind::Firewood, OrderKind::Milk, OrderKind::SpareParts];
 
-fn make_order(index: u32) -> Order {
+pub(crate) fn make_order(index: u32) -> Order {
     let kind = ORDER_SEQUENCE[(index as usize) % ORDER_SEQUENCE.len()];
     let (x, z) = DROP_POINTS[(index as usize + 1) % DROP_POINTS.len()];
     let payload_kg = match kind {

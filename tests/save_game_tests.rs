@@ -20,7 +20,10 @@ use my_golf_4_car::bukhanka::loc_keys::LocKey;
 use my_golf_4_car::bukhanka::orders::OrdersState;
 use my_golf_4_car::bukhanka::player::LookCaptureState;
 use my_golf_4_car::bukhanka::save::io::{SaveWriter, read, to_ron};
-use my_golf_4_car::bukhanka::save::{Autosave, Place, PlayerDto, SavePlugin, SaveV1, capture, diff, merge};
+use my_golf_4_car::bukhanka::save::load::{self, LoadError, LoadJob};
+use my_golf_4_car::bukhanka::save::{
+    Autosave, Baseline, Place, PlayerDto, SaveNotice, SavePlugin, SaveV1, capture, diff, merge,
+};
 use my_golf_4_car::bukhanka::shelf_items::SpawnedId;
 use my_golf_4_car::bukhanka::state::{AppState, AppStatePlugin, PlayState, SkipMainMenu};
 use my_golf_4_car::bukhanka::storage::Stowed;
@@ -339,4 +342,167 @@ fn an_angle_is_not_unlike_itself() {
     let mut save = SaveV1::default();
     save.player = Some(PlayerDto { pos: [0.0; 3], yaw: -0.735_439_8, pitch: 0.011_769_881_5, ..default() });
     assert_eq!(diff(&save, &save, 0.0), Vec::<String>::new());
+}
+
+/// What the folder holds: each file's name and bytes.
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+        .collect();
+    all.sort();
+    all
+}
+
+/// A slot that holds a game with this much money, and an app that has its baseline.
+fn saved_game(dir: &Path, money: i32) -> (PathBuf, App) {
+    let slot = dir.join("slot.ron");
+    let mut app = playing(&slot);
+    set_money(&mut app, money);
+    quit(&mut app);
+    let mut app = game(&slot);
+    let baseline = capture(app.world_mut());
+    app.insert_resource(Baseline(baseline));
+    (slot, app)
+}
+
+fn stage_of_play(app: &App) -> Option<PlayState> {
+    app.world().get_resource::<State<PlayState>>().map(|s| *s.get())
+}
+
+fn armed(app: &App) -> bool {
+    app.world().resource::<SaveWriter>().armed()
+}
+
+/// Frames of a load until the world is the player's.
+fn until_loaded(app: &mut App, mut each: impl FnMut(&App)) {
+    for _ in 0..2000 {
+        app.update();
+        if stage_of_play(app) == Some(PlayState::Running) {
+            return;
+        }
+        each(app);
+    }
+    panic!("the load never ends");
+}
+
+#[test]
+fn a_save_that_cannot_be_opened_changes_nothing() {
+    let newer = "(version: 99)";
+    for (name, text, both) in [("missing", None, false), ("broken", Some("(version: 1, pla"), true), ("newer", Some(newer), false)] {
+        let dir = folder(&format!("unreadable-{name}"));
+        let (slot, mut app) = saved_game(&dir, 100);
+        for file in [slot.clone(), dir.join("slot.ron.bak")] {
+            let _ = fs::remove_file(&file);
+        }
+        if let Some(text) = text {
+            fs::write(&slot, text).unwrap();
+            if both {
+                fs::write(dir.join("slot.ron.bak"), text).unwrap();
+            }
+        }
+        let before = files(&dir);
+
+        // From the menu, as Continue asks.
+        go(&mut app, AppState::MainMenu);
+        set_money(&mut app, 5);
+        let why = load::begin(app.world_mut()).unwrap_err();
+        match name {
+            "missing" => assert_eq!(why, LoadError::Missing),
+            "newer" => assert_eq!(why, LoadError::Newer(99)),
+            _ => assert!(matches!(why, LoadError::Broken(_)), "{why:?}"),
+        }
+        load::ask(app.world_mut());
+        assert!(app.world().resource::<SaveNotice>().0.as_ref().is_some_and(|(_, wrong)| *wrong), "{name}: said");
+        every(&mut app, 0.5);
+        frames(&mut app, 20);
+        assert_eq!(*app.world().resource::<State<AppState>>().get(), AppState::MainMenu, "{name}");
+        assert!(!app.world().contains_resource::<LoadJob>() && !armed(&app), "{name}");
+        quit(&mut app);
+        assert_eq!(app.world().resource::<OrdersState>().money_uah, 5, "{name}");
+        assert_eq!(files(&dir), before, "{name}: from the menu");
+    }
+}
+
+#[test]
+fn a_load_that_is_refused_leaves_the_game_in_play_as_it_was() {
+    let dir = folder("refused");
+    let (slot, mut app) = saved_game(&dir, 100);
+    go(&mut app, AppState::InGame);
+    app.world_mut().resource_mut::<SaveWriter>().arm();
+    // A newer game's file is never fallen back from, even with a good one beside it.
+    fs::write(dir.join("slot.ron.bak"), fs::read(&slot).unwrap()).unwrap();
+    fs::write(&slot, "(version: 99)").unwrap();
+    let before = files(&dir);
+    load::ask(app.world_mut());
+    app.update();
+    assert_eq!(stage_of_play(&app), Some(PlayState::Running));
+    assert!(armed(&app), "the game in play is still the player's");
+    assert_eq!(files(&dir), before);
+
+    // A model that would not load.
+    fs::write(&slot, fs::read(dir.join("slot.ron.bak")).unwrap()).unwrap();
+    app.world_mut().resource_mut::<BukhankaRegistry>().failed_files.push("06_ToolsWorkshop.glb");
+    let why = load::begin(app.world_mut()).unwrap_err();
+    assert!(matches!(why, LoadError::Models(_)), "{why:?}");
+    assert!(!app.world().contains_resource::<LoadJob>());
+}
+
+#[test]
+fn nothing_is_written_while_a_save_is_loading() {
+    for quit_in_the_middle in [false, true] {
+        let dir = folder(&format!("loading-{quit_in_the_middle}"));
+        let (slot, mut app) = saved_game(&dir, 100);
+        // Over a game in play, which is armed and due to be written every frame.
+        go(&mut app, AppState::InGame);
+        app.world_mut().resource_mut::<SaveWriter>().arm();
+        set_money(&mut app, 5);
+        let before = files(&dir);
+        load::begin(app.world_mut()).unwrap();
+        assert!(!armed(&app), "disarmed before the next frame");
+        every(&mut app, 0.01);
+        app.update();
+        assert_eq!(stage_of_play(&app), Some(PlayState::Loading));
+        app.world_mut().resource_mut::<Autosave>().ask();
+        if quit_in_the_middle {
+            app.update();
+            quit(&mut app);
+            assert_eq!(files(&dir), before);
+            continue;
+        }
+        until_loaded(&mut app, |app| {
+            // The job's last frame arms the writer while the state still says Loading.
+            assert!(!armed(app) || !app.world().contains_resource::<LoadJob>());
+            assert_eq!(files(&dir), before);
+        });
+        assert_eq!(app.world().resource::<OrdersState>().money_uah, 100);
+        assert!(armed(&app));
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+        every(&mut app, 1000.0);
+        set_money(&mut app, 101);
+        quit(&mut app);
+        assert_eq!(money(&slot), Some(101), "written once it is the player's game");
+    }
+}
+
+#[test]
+fn a_file_that_was_not_all_loaded_is_kept_beside_the_slot() {
+    let dir = folder("partial");
+    let (slot, mut app) = saved_game(&dir, 100);
+    // A bought thing the shop does not sell: the merge drops it.
+    let mut save = read(&slot).unwrap().save;
+    save.items.insert(
+        "spawned:nothing:1".to_owned(),
+        my_golf_4_car::bukhanka::save::ItemDto { node: "Item_Nothing".to_owned(), ..default() },
+    );
+    fs::write(&slot, to_ron(&save)).unwrap();
+    let bytes = fs::read(&slot).unwrap();
+    go(&mut app, AppState::MainMenu);
+    load::begin(app.world_mut()).unwrap();
+    until_loaded(&mut app, |_| {});
+    let copy = files(&dir).into_iter().find(|(name, _)| name.starts_with("slot.ron.partial-"));
+    assert_eq!(copy.map(|(_, held)| held), Some(bytes));
+    assert!(toast(&app).unwrap().contains(LocKey::LoadPartial.id()), "{:?}", toast(&app));
+    assert!(armed(&app));
 }

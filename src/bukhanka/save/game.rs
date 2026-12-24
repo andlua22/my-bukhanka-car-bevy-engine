@@ -10,7 +10,7 @@ use bevy::prelude::*;
 
 use super::super::assets::{BUKHANKA_GLBS, BukhankaRegistry, WorkshopSpawnQueue};
 use super::super::fluids::VehicleFluids;
-use super::super::i18n::LocKey;
+use super::super::i18n::{LocKey, Msg};
 use super::super::inventory::HandsState;
 use super::super::engine_sim::EngineSimState;
 use super::super::state::{AppState, PlayState, SkipMainMenu};
@@ -19,6 +19,7 @@ use super::super::ui::main_menu::SaveSlot;
 use super::capture::capture;
 use super::dto::SaveV1;
 use super::io::{SaveWriter, WriteError};
+use super::load::LoadPlugin;
 
 /// Seconds of play between two saves of its own.
 pub const AUTOSAVE_S: f32 = 120.0;
@@ -62,6 +63,15 @@ impl Default for Autosave {
     }
 }
 
+/// What the menu and the settings tab say of the save, where no HUD is there to say it. The flag:
+/// something went wrong.
+#[derive(Resource, Debug, Default)]
+pub struct SaveNotice(pub Option<(Msg, bool)>);
+
+fn forget_the_notice(mut notice: ResMut<SaveNotice>) {
+    notice.0 = None;
+}
+
 impl Autosave {
     /// The Save button.
     pub fn ask(&mut self) {
@@ -76,7 +86,11 @@ impl Plugin for SavePlugin {
         app.init_resource::<SaveSlot>()
             .init_resource::<SaveWriter>()
             .init_resource::<Autosave>()
+            .init_resource::<SaveNotice>()
+            .add_plugins(LoadPlugin)
             .add_systems(PreStartup, probes_keep_no_game)
+            .add_systems(OnExit(PlayState::Overlay), forget_the_notice)
+            .add_systems(OnExit(AppState::MainMenu), forget_the_notice)
             // In `Last`: what the frame's commands ask for is done, and the player who left the cab
             // has been set down beside it. Closing the window says `AppExit` here too.
             .add_systems(
@@ -137,9 +151,14 @@ fn busy_hands(world: &World) -> bool {
         || world.get_resource::<VehicleFluids>().is_some_and(|f| f.pouring_active)
 }
 
-fn say(world: &mut World, what: LocKey) {
+/// Said on the HUD and where the Save and Load buttons are.
+pub(super) fn say(world: &mut World, what: LocKey) {
     if let Some(mut hands) = world.get_resource_mut::<HandsState>() {
         hands.notify(what);
+    }
+    let wrong = matches!(what, LocKey::SaveFailed | LocKey::LoadNotKept);
+    if let Some(mut notice) = world.get_resource_mut::<SaveNotice>() {
+        notice.0 = Some((what.into(), wrong));
     }
 }
 
@@ -154,7 +173,7 @@ fn timed_capture(world: &mut World) -> SaveV1 {
     save
 }
 
-fn written(world: &mut World, result: Result<(), WriteError>) {
+pub(super) fn written(world: &mut World, result: Result<(), WriteError>) {
     let now = now(world);
     let mut auto = world.resource_mut::<Autosave>();
     let telling = std::mem::take(&mut auto.telling);
@@ -190,7 +209,12 @@ fn keep_the_game(world: &mut World) {
     let mut auto = world.resource_mut::<Autosave>();
     let left_the_cab = std::mem::replace(&mut auto.was_in_cab, in_cab) && !in_cab;
     let Some(slot) = slot else {
+        let asked = auto.asked;
         (auto.played_s, auto.due, auto.asked) = (0.0, false, false);
+        // Asked for and not to be had: said, or the player would think the game saved.
+        if asked {
+            say(world, LocKey::SaveFailed);
+        }
         return;
     };
     auto.played_s += dt;

@@ -109,6 +109,11 @@ impl Harness {
         self.ends[cable][end.index()]
     }
 
+    /// Both ends of a wire as a save had them, in no order of pulling and plugging.
+    pub fn set(&mut self, cable: usize, ends: [Option<&'static str>; 2]) {
+        self.ends[cable] = ends;
+    }
+
     /// Whether some wire joins the two terminals, whichever way round.
     pub fn made(&self, a: &str, b: &str) -> bool {
         self.ends.iter().any(|e| match e {

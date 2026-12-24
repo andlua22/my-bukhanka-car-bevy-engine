@@ -18,6 +18,7 @@ use crate::bukhanka::inventory::InteractionTarget;
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
 use crate::bukhanka::player_character::FpSegment;
 use crate::bukhanka::save::io::{self, SaveWriter};
+use crate::bukhanka::save::load;
 use crate::bukhanka::settings::data_dir;
 use crate::bukhanka::state::AppState;
 
@@ -203,8 +204,8 @@ fn fill_menu(
     });
 }
 
-fn play(_: On<Activate>, mut next: ResMut<NextState<AppState>>) {
-    next.set(AppState::InGame);
+fn play(_: On<Activate>, mut commands: Commands) {
+    commands.queue(load::ask);
 }
 
 /// The saved game, if there is one, is first copied where nothing writes over it: the new game's
@@ -231,8 +232,6 @@ fn new_game(
 }
 
 fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, saved: bool) {
-    // TODO(9.3): load the slot here. Until then the writer stays unarmed, so that the world that
-    // is not the saved game is never written over it.
     if saved {
         menu.spawn(button(fonts, LocKey::MenuContinue)).observe(play);
     } else {
@@ -256,6 +255,8 @@ fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, 
         .observe(|_: On<Activate>, mut exit: MessageWriter<AppExit>| {
             exit.write(AppExit::Success);
         });
+    // Why Continue did not.
+    menu.spawn(settings_panel::notice_line(fonts));
 }
 
 fn start_over_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts) {

@@ -8,12 +8,14 @@ use bevy::ui_widgets::{Activate, SliderPrecision, ValueChange};
 use bevy_atmos::time::TimeOfDay;
 
 use super::tabs::card;
-use super::theme::{Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
+use super::theme::{ALERT, Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
 use crate::bukhanka::assets::BukhankaRoot;
 use crate::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use crate::bukhanka::engine_sim::EngineSimState;
 use crate::bukhanka::environment::GarageLightsState;
 use crate::bukhanka::i18n::{Lang, Loc, LocKey, Msg};
+use crate::bukhanka::save::{Autosave, SaveNotice, load};
+use crate::bukhanka::state::AppState;
 use crate::bukhanka::settings::{FOV_RANGE, GameSettings, SENSITIVITY_RANGE};
 
 /// The button that turns every text to its language.
@@ -55,6 +57,32 @@ struct Reading(Control);
 #[derive(Component)]
 pub struct ClockReading;
 
+/// The line where the menu and the settings say what became of a save or a load.
+#[derive(Component)]
+struct NoticeLine;
+
+pub fn notice_line(fonts: &Fonts) -> impl Bundle {
+    (text(fonts, LocKey::Empty, 12.0, MUTED), NoticeLine)
+}
+
+fn show_notice(
+    notice: Option<Res<SaveNotice>>,
+    mut lines: Query<(&mut Tr, &mut TextColor, &mut Node), With<NoticeLine>>,
+) {
+    let said = notice.as_ref().and_then(|n| n.0.as_ref());
+    for (mut line, mut color, mut node) in &mut lines {
+        let (msg, shade, display) = match said {
+            Some((msg, wrong)) => (msg.clone(), if *wrong { ALERT } else { TEXT }, Display::Flex),
+            None => (LocKey::Empty.into(), MUTED, Display::None),
+        };
+        line.set_if_neq(Tr(msg));
+        color.set_if_neq(TextColor(shade));
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}
+
 /// Where the panel is to be built.
 #[derive(Component)]
 pub struct SettingsPanel;
@@ -81,7 +109,7 @@ pub struct SettingsPanelPlugin;
 
 impl Plugin for SettingsPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (mark_language, fill, show_state).chain());
+        app.add_systems(Update, (mark_language, fill, show_state, show_notice).chain());
     }
 }
 
@@ -226,7 +254,10 @@ fn fill(
     lamps: Res<GarageLightsState>,
     atmos: Res<AtmosControlState>,
     tod: Option<Res<TimeOfDay>>,
+    state: Option<Res<State<AppState>>>,
 ) {
+    // At the menu there is no game to save, and Continue is the button that loads.
+    let in_game = state.is_some_and(|s| *s.get() == AppState::InGame);
     for panel in &panels {
         let on = |control| flag(control, &settings, &atmos, &lamps).unwrap_or(false);
         commands.entity(panel).with_children(|panel| {
@@ -299,11 +330,16 @@ fn fill(
                 });
                 card(col, &fonts, LocKey::SettingsGame, Node::default()).with_children(|card| {
                     card.spawn(folding()).with_children(|row| {
-                        // Phase 9 saves and loads.
-                        row.spawn((disabled_button(&fonts, LocKey::SettingsSave), Control::Save));
-                        row.spawn((disabled_button(&fonts, LocKey::SettingsLoad), Control::Load));
+                        if in_game {
+                            row.spawn((button(&fonts, LocKey::SettingsSave), Control::Save)).observe(ask_to_save);
+                            row.spawn((button(&fonts, LocKey::SettingsLoad), Control::Load))
+                                .observe(|_: On<Activate>, mut commands: Commands| commands.queue(load::ask));
+                        } else {
+                            row.spawn((disabled_button(&fonts, LocKey::SettingsSave), Control::Save));
+                            row.spawn((disabled_button(&fonts, LocKey::SettingsLoad), Control::Load));
+                        }
                     });
-                    card.spawn(text(&fonts, LocKey::SettingsNoSaving, 11.0, MUTED));
+                    card.spawn(notice_line(&fonts));
                     card.spawn((button(&fonts, LocKey::MenuQuit), Control::Quit)).observe(
                         |_: On<Activate>, mut exit: MessageWriter<AppExit>| {
                             exit.write(AppExit::Success);
@@ -347,6 +383,12 @@ fn reset_van(
         (position.0, rotation.0) = (home, Quat::IDENTITY);
         (linear.0, angular.0) = (Vec3::ZERO, Vec3::ZERO);
     }
+}
+
+fn ask_to_save(_: On<Activate>, mut autosave: ResMut<Autosave>, mut notice: ResMut<SaveNotice>) {
+    // What was said of the save before would read as said of this one.
+    notice.0 = None;
+    autosave.ask();
 }
 
 fn mark_language(loc: Res<Loc>, mut choices: Query<(&LanguageChoice, &mut Chosen)>) {

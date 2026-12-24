@@ -33,7 +33,7 @@ use super::dto::*;
 use super::io::unix_now;
 
 /// The one fluid container that is not a thing to pick up.
-const WASTE_DRUM: &str = "Garage_WasteDrum";
+pub(super) const WASTE_DRUM: &str = "Garage_WasteDrum";
 
 fn all<C: Component>(world: &mut World) -> Vec<Entity> {
     world.query_filtered::<Entity, With<C>>().iter(world).collect()
