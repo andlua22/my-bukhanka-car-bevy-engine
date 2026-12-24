@@ -16,6 +16,7 @@ pub mod fluids;
 pub mod hands;
 pub mod i18n;
 pub mod impact_audio;
+pub mod input;
 pub mod gearbox_sim;
 pub mod inventory;
 pub mod jacks;
@@ -85,7 +86,7 @@ impl Plugin for BukhankaGamePlugin {
                 player::FirstPersonPlayerPlugin,
                 player_character::PlayerCharacterPlugin,
                 socket_behaviour::SocketBehaviourPlugin,
-                (ui::GameUiPlugin, state::AppStatePlugin, settings::SettingsPlugin, save::SavePlugin),
+                (ui::GameUiPlugin, state::AppStatePlugin, settings::SettingsPlugin, save::SavePlugin, input::ActionsPlugin),
             ));
     }
 }

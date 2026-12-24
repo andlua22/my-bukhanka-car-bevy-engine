@@ -1,6 +1,7 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
+use super::input::{Action, Actions};
 use super::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use super::axle_visuals::animate_running_gear;
 use super::engine_sim::EngineSimState;
@@ -155,7 +156,7 @@ impl Plugin for SuspensionPhysicsPlugin {
 #[allow(clippy::too_many_arguments)]
 fn step_dynamic_suspension_and_tires(
     time: Res<Time<Fixed>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     spatial_query: SpatialQuery,
     sensors_q: Query<(), With<Sensor>>,
     (items_q, cargo_q): (Query<&super::inventory::PhysicalItem>, Query<(), With<super::cargo::CargoLocked>>),
@@ -203,13 +204,10 @@ fn step_dynamic_suspension_and_tires(
     let speed_abs = lin_vel.dot(fwd).abs();
     let max_steer = (0.56 - (speed_abs / 22.0) * 0.28).clamp(0.26, 0.56);
     let steer_target = if sim.driving_mode {
-        let mut s = 0.0_f32;
-        if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
-            s += max_steer;
-        }
-        if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
-            s -= max_steer;
-        }
+        let held = |action| f32::from(u8::from(actions.pressed(action)));
+        // Left is positive; the stick's right is +x.
+        let turn = held(Action::SteerLeft) - held(Action::SteerRight) - actions.left_stick().x;
+        let s = max_steer * turn.clamp(-1.0, 1.0);
         (s + tires.steering_pull + tires.steering_shake).clamp(-0.60, 0.60)
     } else {
         0.0
@@ -339,7 +337,7 @@ fn step_dynamic_suspension_and_tires(
     }
 
     // PASS 2: drivetrain -> per-wheel torque, then a real slip-based tire model.
-    let braking = sim.driving_mode && (keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown));
+    let braking = if sim.driving_mode { actions.value(Action::Brake) } else { 0.0 };
     let engine_health =
         super::wear::torque_factor(sim.air_filter_ok, sim.fuel_filter_ok, drive.rpm, sim.misfire_count)
             * super::engine_heat::heat_torque_factor(sim.overheating, sim.gasket_blown);
@@ -399,7 +397,7 @@ fn step_dynamic_suspension_and_tires(
     );
 
     // Brake torque per wheel (Nm): foot pedal on all four, handbrake on the rear axle only.
-    let foot_brake = if braking { 2_600.0 } else { 0.0 };
+    let foot_brake = 2_600.0 * braking;
     let hand_brake = if sim.handbrake { 2_200.0 } else { 0.0 };
 
     for (i, spec) in WHEEL_SPECS.iter().enumerate() {

@@ -179,53 +179,57 @@ fn wheels_and_tools(col: &mut ChildSpawnerCommands, fonts: &Fonts) {
     });
 }
 
-/// A key's name: as printed on it, or in words.
+/// A text with `{@..}` in it, which reads as the button bound just now.
 fn printed(key: &str) -> Msg {
     LocKey::Plain.with(key)
 }
 
+fn held(key: &str) -> Msg {
+    LocKey::KeyHeld.with(printed(key))
+}
+
 fn keys(col: &mut ChildSpawnerCommands, fonts: &Fonts) {
     let on_foot: [(LocKey, Msg); 18] = [
-        (LocKey::ActWalk, printed("WASD")),
-        (LocKey::ActRun, printed("Shift")),
-        (LocKey::ActCrouch, printed("C / Ctrl")),
-        (LocKey::ActJump, LocKey::KeySpace.into()),
-        (LocKey::ActLook, LocKey::KeyMouseArrows.into()),
-        (LocKey::ActCloser, LocKey::KeyRightHeld.into()),
-        (LocKey::ActUse, LocKey::KeyUse.into()),
-        (LocKey::ActTurn, LocKey::KeyUseHeld.into()),
-        (LocKey::ActLoosen, LocKey::KeyWithShift.into()),
-        (LocKey::ActPour, LocKey::KeyPourHeld.into()),
-        (LocKey::ActDrop, printed("Q")),
-        (LocKey::ActToss, printed("Shift+Q")),
-        (LocKey::ActPack, printed("F")),
-        (LocKey::ActBackpack, printed("B")),
-        (LocKey::ActJack, printed("G / Shift+G")),
-        (LocKey::ActSocket, printed("H")),
-        (LocKey::ActTakeOff, printed("Shift+E")),
-        (LocKey::ActLights, printed("L")),
+        (LocKey::ActWalk, printed("{@move}")),
+        (LocKey::ActRun, printed("{@run.1}")),
+        (LocKey::ActCrouch, printed("{@crouch}")),
+        (LocKey::ActJump, printed("{@jump}")),
+        (LocKey::ActLook, printed("{@look}")),
+        (LocKey::ActCloser, held("{@zoom.foot}")),
+        (LocKey::ActUse, printed("{@use.foot}")),
+        (LocKey::ActTurn, held("{@use.foot}, {@pour.1}")),
+        (LocKey::ActLoosen, LocKey::KeyWithShift.with(printed("{@loosen.1}"))),
+        (LocKey::ActPour, held("{@pour}")),
+        (LocKey::ActDrop, printed("{@drop}")),
+        (LocKey::ActToss, printed("{@modifier.1}+{@drop}")),
+        (LocKey::ActPack, printed("{@pack}")),
+        (LocKey::ActBackpack, printed("{@backpack}")),
+        (LocKey::ActJack, LocKey::KeyPair.with(printed("{@jack}")).with(printed("{@modifier.1}+{@jack}"))),
+        (LocKey::ActSocket, printed("{@socketoff}")),
+        (LocKey::ActTakeOff, printed("{@modifier.1}+{@use.foot.1}")),
+        (LocKey::ActLights, printed("{@lights}")),
     ];
     let at_the_wheel: [(LocKey, Msg); 14] = [
-        (LocKey::ActGas, LocKey::KeyGas.into()),
-        (LocKey::ActBrake, LocKey::KeyBrake.into()),
-        (LocKey::ActSteer, LocKey::KeySteer.into()),
-        (LocKey::ActClutch, printed("Shift")),
-        (LocKey::ActGears, printed("E / Q")),
-        (LocKey::ActIgnition, printed("I")),
-        (LocKey::ActStarter, LocKey::KeyStarterHeld.into()),
-        (LocKey::ActDriveMode, printed("T")),
-        (LocKey::ActTank, printed("V")),
-        (LocKey::ActHandbrake, LocKey::KeySpace.into()),
-        (LocKey::ActChoke, LocKey::KeyChokeHeld.into()),
-        (LocKey::ActLights, printed("L")),
-        (LocKey::ActCabSwitches, LocKey::KeyLeftClick.into()),
-        (LocKey::ActGetOut, printed("F")),
+        (LocKey::ActGas, printed("{@gas}")),
+        (LocKey::ActBrake, printed("{@brake}")),
+        (LocKey::ActSteer, printed("{@steer}")),
+        (LocKey::ActClutch, printed("{@clutch}")),
+        (LocKey::ActGears, LocKey::KeyPair.with(printed("{@gearup}")).with(printed("{@geardown}"))),
+        (LocKey::ActIgnition, printed("{@ignition}")),
+        (LocKey::ActStarter, held("{@starter}")),
+        (LocKey::ActDriveMode, printed("{@drivemode}")),
+        (LocKey::ActTank, printed("{@tank}")),
+        (LocKey::ActHandbrake, printed("{@handbrake}")),
+        (LocKey::ActChoke, held("{@chokeout}, {@chokein}")),
+        (LocKey::ActLights, printed("{@lights}")),
+        (LocKey::ActCabSwitches, printed("{@cabuse}")),
+        (LocKey::ActGetOut, printed("{@cabexit}")),
     ];
     let screens: [(LocKey, Msg); 4] = [
-        (LocKey::ActTabs, printed("Tab")),
-        (LocKey::MenuSettings, printed("Esc")),
-        (LocKey::ActScroll, LocKey::KeyWheel.into()),
-        (LocKey::ActEditor, printed("F9")),
+        (LocKey::ActTabs, printed("{@menu}")),
+        (LocKey::MenuSettings, printed("{@settings}")),
+        (LocKey::ActScroll, printed("{@scroll}")),
+        (LocKey::ActEditor, printed("{@editor}")),
     ];
     for (title, list) in [
         (LocKey::ManualKeysFoot, &on_foot[..]),

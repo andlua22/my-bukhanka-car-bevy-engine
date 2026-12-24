@@ -17,6 +17,7 @@ use super::flexible_wiring::{
     nearest_end, terminal_name,
 };
 use super::impact_audio::QuietFor;
+use super::input::{Action, Actions};
 use super::i18n::{Arg, LocKey, Msg};
 use super::fluids::{
     CATCH_M, FUNNEL_CATCH_M, FluidAssets, FluidContainer, FluidKind, FluidServicePoint, OilDrainPanMarker, SPILL_SHARE, ServicePointKind,
@@ -1755,8 +1756,7 @@ fn apply_bolt_turn(
 fn handle_mechanic_interactions(
     mut commands: Commands,
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    actions: Actions,
     capture: Res<super::player::LookCaptureState>,
     target: Res<InteractionTarget>,
     mut hands: ResMut<HandsState>,
@@ -1777,9 +1777,10 @@ fn handle_mechanic_interactions(
     }
 
     let dt = time.delta_secs();
-    let interact_tap = mouse.just_pressed(MouseButton::Left)
-        || (!engine.driving_mode && keys.just_pressed(KeyCode::KeyE));
-    let interact_hold = !engine.driving_mode && (keys.pressed(KeyCode::KeyR) || mouse.pressed(MouseButton::Left));
+    // At the wheel only the mouse button and a pad's `A` work the cab; the rest drive.
+    let interact_tap =
+        actions.just_pressed(if engine.driving_mode { Action::CabUse } else { Action::Use });
+    let interact_hold = !engine.driving_mode && actions.pressed(Action::Pour);
 
     // Both hands are on what is dragged: a click is for its socket, or lets it go.
     if hands.dragging.is_some() && (engine.driving_mode || target.kind != InteractKind::AssemblySocket) {
@@ -1818,7 +1819,7 @@ fn handle_mechanic_interactions(
                             &mut engine,
                             &mut fluids,
                             &mut hands,
-                            keys.pressed(KeyCode::ShiftLeft),
+                            actions.pressed(Action::Modifier),
                         );
                     }
                 }
@@ -1962,16 +1963,16 @@ fn handle_mechanic_interactions(
 
     // Pump (`G`) or lower (`Shift+G`) the nearest placed hydraulic jack (2T Bottle, 5T Bottle, or Trolley Floor Jack)!
     // No tool is worked with a load in both hands.
-    if keys.just_pressed(KeyCode::KeyG) && carry(hands.held_kg) != CarryClass::OneHand {
+    if actions.just_pressed(Action::Jack) && carry(hands.held_kg) != CarryClass::OneHand {
         hands.notify(LocKey::InvBothHandsFull);
         hands.push_sfx(MechanicSfx::ErrorBuzz);
         return;
     }
-    if keys.just_pressed(KeyCode::KeyG)
+    if actions.just_pressed(Action::Jack)
         && let Ok(cam_gtf) = cam_q.single()
     {
         let cam_pos = cam_gtf.translation();
-        let lowering = keys.pressed(KeyCode::ShiftLeft);
+        let lowering = actions.pressed(Action::Modifier);
         let van = Quat::from_rotation_y(engine.veh_yaw).inverse();
         // Find the nearest standing jack within 3.2 m (or explicitly aimed at): one in a hand or
         // lying about holds nothing up. One that can lift where it stands goes before one that cannot.
@@ -2043,11 +2044,10 @@ fn handle_mechanic_interactions(
     let held_kind_now = hands
         .main_hand
         .and_then(|e| mq.items_q.get(e).ok().map(|(p, _, _, _)| p.kind));
-    let loosening_now = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let bolt_hold = !engine.driving_mode
-        && (mouse.pressed(MouseButton::Left) || keys.pressed(KeyCode::KeyE) || keys.pressed(KeyCode::KeyR));
+    let loosening_now = actions.pressed(Action::Loosen);
+    let bolt_hold = !engine.driving_mode && (actions.pressed(Action::Use) || actions.pressed(Action::Pour));
     if target.kind == InteractKind::Bolt && let Some(b_ent) = target.entity {
-        let tap_bolt = interact_tap || keys.just_pressed(KeyCode::KeyR);
+        let tap_bolt = interact_tap || actions.just_pressed(Action::Pour);
         if tap_bolt {
             // One click too many while drawing a bolt out does not put one back from the left hand.
             let bolts_in_hand =
@@ -2140,7 +2140,7 @@ fn handle_mechanic_interactions(
             // A wheel lying loose: the pump works on it, and Shift levers its tyre off.
             let wheel = mq.parts_q.get(t_ent).ok().filter(|p| is_wheel(&p.name)).map(|p| p.name.clone());
             if let Some(wheel) = wheel {
-                if chain_wheel(&mut commands, t_ent, keys.pressed(KeyCode::ShiftLeft), &mut hands, &mut mq) {
+                if chain_wheel(&mut commands, t_ent, actions.pressed(Action::Modifier), &mut hands, &mut mq) {
                     return;
                 }
                 if held_kind == Some(WorkshopKind::FootPump) {
@@ -2149,7 +2149,7 @@ fn handle_mechanic_interactions(
                     }
                     return;
                 }
-                if keys.pressed(KeyCode::ShiftLeft) {
+                if actions.pressed(Action::Modifier) {
                     if hands.main_hand.is_some() {
                         hands.notify(LocKey::InvHandsFullDropOrPack);
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
@@ -2422,7 +2422,7 @@ fn handle_mechanic_interactions(
                     &mut engine,
                     &mut fluids,
                     &mut hands,
-                    keys.pressed(KeyCode::ShiftLeft),
+                    actions.pressed(Action::Modifier),
                 );
             }
         }
@@ -2607,7 +2607,7 @@ fn handle_mechanic_interactions(
         }
         InteractKind::DriverSeat => {
             // Shift+E/Click on an unbolted driver seat pulls it out into hands; normal E/Click sits to drive!
-            let shift_held = keys.pressed(KeyCode::ShiftLeft);
+            let shift_held = actions.pressed(Action::Modifier);
             if shift_held
                 && let Ok(p) = mq.parts_q.get(t_ent)
                 && p.installed
@@ -2830,7 +2830,7 @@ fn handle_mechanic_interactions(
                 hands.push_sfx(MechanicSfx::ErrorBuzz);
                 return;
             }
-            if is_wheel(&name) && chain_wheel(&mut commands, t_ent, keys.pressed(KeyCode::ShiftLeft), &mut hands, &mut mq) {
+            if is_wheel(&name) && chain_wheel(&mut commands, t_ent, actions.pressed(Action::Modifier), &mut hands, &mut mq) {
                 return;
             }
             // Repair / patch & pump a wheel tire directly with the physical Foot Pump!
@@ -3003,7 +3003,7 @@ fn handle_mechanic_interactions(
 fn handle_drop_pack_backpack_keys(
     mut commands: Commands,
     spatial_query: SpatialQuery,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     capture: Res<super::player::LookCaptureState>,
     mut engine: ResMut<super::engine_sim::EngineSimState>,
     registry: Res<BukhankaRegistry>,
@@ -3038,14 +3038,14 @@ fn handle_drop_pack_backpack_keys(
     if !capture.captured || engine.driving_mode {
         return;
     }
-    if keys.just_pressed(KeyCode::KeyQ) && held_cable.held.take().is_some() {
+    if actions.just_pressed(Action::Drop) && held_cable.held.take().is_some() {
         hands.notify(LocKey::InvLetGoWire);
         return;
     }
 
     // F: Instant enter cab when standing near the left driver door (+X) or seat (classic My Summer/Winter Car feel!)
     // Guarded by cab_toggle_cooldown so exiting with F NEVER immediately re-enters on the same frame!
-    if keys.just_pressed(KeyCode::KeyF)
+    if actions.just_pressed(Action::Pack)
         && engine.cab_toggle_cooldown <= 0.0
         && target.kind != InteractKind::Item
         && target.entity.and_then(|t| container_of(t, &items_q, &parents_q)).is_none()
@@ -3065,15 +3065,15 @@ fn handle_drop_pack_backpack_keys(
         }
     }
 
-    if hands.dragging.is_some() && (keys.just_pressed(KeyCode::KeyQ) || keys.just_pressed(KeyCode::KeyF)) {
+    if hands.dragging.is_some() && (actions.just_pressed(Action::Drop) || actions.just_pressed(Action::Pack)) {
         let_go_of_drag(&mut commands, &mut hands);
         hands.notify(LocKey::InvLetGo);
         return;
     }
 
     // No room where the ghost stands red: it stays in the hand.
-    if keys.just_pressed(KeyCode::KeyQ)
-        && !keys.pressed(KeyCode::ShiftLeft)
+    if actions.just_pressed(Action::Drop)
+        && !actions.pressed(Action::Modifier)
         && hands.main_hand.is_some()
         && place_preview.active
         && !place_preview.valid
@@ -3085,14 +3085,14 @@ fn handle_drop_pack_backpack_keys(
 
     // Q: Place held item/part ANYWHERE cleanly onto the aimed surface (floor, workbench, cargo bay, ground!)
     // Shift+Q: Toss it gently forward. Always sync BOTH Transform AND Avian3D Position/Rotation!
-    if keys.just_pressed(KeyCode::KeyQ)
+    if actions.just_pressed(Action::Drop)
         && let Some(held_ent) = hands.main_hand.take()
         && let Ok(cam_gtf) = cam_q.single()
     {
         let origin = cam_gtf.translation();
         let fwd = cam_gtf.forward().as_vec3();
         let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
-        let tossing = keys.pressed(KeyCode::ShiftLeft);
+        let tossing = actions.pressed(Action::Modifier);
         let (drop_pos, drop_rot, toss_vel) = if !tossing && place_preview.active {
             (place_preview.world_pos, place_preview.world_rot, Vec3::ZERO)
         } else {
@@ -3178,7 +3178,7 @@ fn handle_drop_pack_backpack_keys(
     }
 
     // B: Wear / remove `Item_Backpack_Canvas`!
-    if keys.just_pressed(KeyCode::KeyB) {
+    if actions.just_pressed(Action::Backpack) {
         if let Some(bp_ent) = hands.worn_backpack.take() {
             // Set backpack down safely ahead of player and open its flap!
             if let Ok(cam_gtf) = cam_q.single() {
@@ -3258,7 +3258,7 @@ fn handle_drop_pack_backpack_keys(
     }
 
     // F: put the held thing into the open box or bag aimed at, or take the last one out.
-    if keys.just_pressed(KeyCode::KeyF) {
+    if actions.just_pressed(Action::Pack) {
         let aimed = target.entity.and_then(|t| container_of(t, &items_q, &parents_q));
         let Some(box_ent) = aimed else {
             if hands.main_hand.is_some() {

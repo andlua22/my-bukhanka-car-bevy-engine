@@ -13,6 +13,7 @@ use super::environment::{MudPatchZones, is_in_mud};
 use super::fluids::{FuelTankSelect, VehicleFluids};
 use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition, gap_above, gear_parts, grinds};
+use super::input::{Action, Actions};
 use super::i18n::{LocKey, Msg};
 use super::surface::Surface;
 use super::wear::{
@@ -321,8 +322,7 @@ fn shift(
 /// The keys of the cab, and the only writer of `starter_cranking`.
 pub(crate) fn handle_driving_inputs(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    actions: Actions,
     mut cab: ResMut<super::cab_controls::CabControlsState>,
     mut sim: ResMut<EngineSimState>,
     mut fluids: ResMut<VehicleFluids>,
@@ -335,13 +335,13 @@ pub(crate) fn handle_driving_inputs(
         sim.cab_toggle_cooldown = (sim.cab_toggle_cooldown - time.delta_secs()).max(0.0);
     }
     // Allow headlight toggle (`L`) anytime, even outside inspecting the front!
-    if keys.just_pressed(KeyCode::KeyL) {
+    if actions.just_pressed(Action::Lights) {
         sim.headlights_on = !sim.headlights_on;
         hands.notify(if sim.headlights_on { LocKey::EngHeadlightsOn } else { LocKey::EngHeadlightsOff });
     }
     // The key springs back from START as soon as the click that holds it there ends, or the engine
     // runs. On foot `E` holds it as the button does.
-    let held = mouse.pressed(MouseButton::Left) || (!sim.driving_mode && keys.pressed(KeyCode::KeyE));
+    let held = actions.pressed(if sim.driving_mode { Action::CabUse } else { Action::Use });
     if cab.key_hold_start && (!held || sim.running) {
         cab.key_hold_start = false;
     }
@@ -352,14 +352,14 @@ pub(crate) fn handle_driving_inputs(
     }
 
     // Exit cab cleanly with F (sets cooldown so inventory.rs NEVER re-enters on the same frame!).
-    if keys.just_pressed(KeyCode::KeyF) && sim.cab_toggle_cooldown <= 0.0 {
+    if actions.just_pressed(Action::CabExit) && sim.cab_toggle_cooldown <= 0.0 {
         sim.driving_mode = false;
         sim.cab_toggle_cooldown = 0.40;
         hands.notify(LocKey::EngExitedCab);
         return;
     }
 
-    if keys.just_pressed(KeyCode::KeyI) {
+    if actions.just_pressed(Action::Ignition) {
         sim.ignition_on = !sim.ignition_on;
         if !sim.ignition_on {
             sim.running = false;
@@ -367,31 +367,31 @@ pub(crate) fn handle_driving_inputs(
         hands.notify(if sim.ignition_on { LocKey::EngIgnitionOn } else { LocKey::EngIgnitionOff });
     }
     sim.starter_cranking =
-        sim.ignition_on && (keys.pressed(KeyCode::KeyX) || cab.key_hold_start) && !sim.seized;
+        sim.ignition_on && (actions.pressed(Action::Starter) || cab.key_hold_start) && !sim.seized;
 
-    if keys.just_pressed(KeyCode::ShiftLeft) && gb.pedal(1.0) < 0.5 {
+    if actions.just_pressed(Action::Clutch) && gb.pedal(1.0) < 0.5 {
         hands.notify(LocKey::EngNoThrowoutBearing);
     }
-    let step = i8::from(keys.just_pressed(KeyCode::KeyE)) - i8::from(keys.just_pressed(KeyCode::KeyQ));
+    let step = i8::from(actions.just_pressed(Action::GearUp)) - i8::from(actions.just_pressed(Action::GearDown));
     if step != 0 {
         // The key itself: `sim.clutch` follows it only later in the frame.
-        let pedal = if keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+        let pedal = actions.value(Action::Clutch);
         let clutch_down = gb.pedal(pedal) > 0.5;
         shift(step, clutch_down, &mut sim, &mut hands, &gb, &drive, &mut gearbox_q);
     }
-    if keys.just_pressed(KeyCode::KeyT) {
+    if actions.just_pressed(Action::DriveMode) {
         sim.drive_mode = sim.drive_mode.next();
         hands.notify(LocKey::EngTransferCase.with(sim.drive_mode.key()));
     }
-    if keys.just_pressed(KeyCode::KeyV) {
+    if actions.just_pressed(Action::TankValve) {
         fluids.fuel_valve = fluids.fuel_valve.next();
         hands.notify(LocKey::EngFuelValve.with(fluids.fuel_valve.key()));
     }
-    if keys.just_pressed(KeyCode::Space) {
+    if actions.just_pressed(Action::Handbrake) {
         sim.handbrake = !sim.handbrake;
         hands.notify(if sim.handbrake { LocKey::EngHandbrakeOn } else { LocKey::EngHandbrakeOff });
     }
-    let pull = i8::from(keys.pressed(KeyCode::KeyC)) - i8::from(keys.pressed(KeyCode::KeyZ));
+    let pull = i8::from(actions.pressed(Action::ChokeOut)) - i8::from(actions.pressed(Action::ChokeIn));
     if pull != 0 {
         let step = CHOKE_PER_S * time.delta_secs().min(0.05) * f32::from(pull);
         sim.choke = (sim.choke + step).clamp(0.0, 1.0);
@@ -433,7 +433,7 @@ pub fn catch_seconds(coolant_c: f32) -> f32 {
 
 fn step_umz417_engine(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     drive: Res<DrivetrainState>,
     gb: Res<GearboxState>,
     ground: Res<super::surface::SurfaceState>,
@@ -562,14 +562,15 @@ fn step_umz417_engine(
         sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25 || missing_sparks > 0 || flooded);
 
     // Starter cranking draws battery volts and catches engine when all checks pass.
-    let want_gas = sim.driving_mode && (keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp));
-    sim.throttle = if want_gas {
-        (sim.throttle + dt * 3.8).min(1.0)
+    // As far as a trigger is pulled; a key is all the way.
+    let gas = if sim.driving_mode { actions.value(Action::Gas) } else { 0.0 };
+    sim.throttle = if gas > 0.0 && sim.throttle <= gas {
+        (sim.throttle + dt * 3.8).min(gas)
     } else {
-        (sim.throttle - dt * 5.0).max(0.0)
+        (sim.throttle - dt * 5.0).max(gas)
     };
     // The foot takes a quarter of a second to put the pedal down, and to let it up.
-    let foot = if sim.driving_mode && keys.pressed(KeyCode::ShiftLeft) { 1.0 } else { 0.0 };
+    let foot = if sim.driving_mode { actions.value(Action::Clutch) } else { 0.0 };
     sim.clutch += (foot - sim.clutch).clamp(-dt / CLUTCH_TRAVEL_S, dt / CLUTCH_TRAVEL_S);
 
     // Frost on everything outside the heated garage.

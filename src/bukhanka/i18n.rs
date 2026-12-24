@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
+use super::input::Hints;
 pub use super::loc_keys::LocKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -119,13 +120,15 @@ impl Table {
 #[derive(Resource)]
 pub struct Loc {
     pub lang: Lang,
+    /// What `{@..}` is filled from: the buttons now bound.
+    pub hints: Hints,
     uk: Table,
     en: Table,
 }
 
 impl Default for Loc {
     fn default() -> Self {
-        Self { lang: Lang::default(), uk: Table::of(Lang::Uk), en: Table::of(Lang::En) }
+        Self { lang: Lang::default(), hints: Hints::default(), uk: Table::of(Lang::Uk), en: Table::of(Lang::En) }
     }
 }
 
@@ -149,6 +152,19 @@ impl Loc {
         let mut out = self.text(msg.key).to_owned();
         for (i, arg) in msg.args.iter().enumerate() {
             out = out.replace(&format!("{{{i}}}"), &self.arg(arg));
+        }
+        // `{@use}` is the button that uses, whatever it is now. A button's name holds no token.
+        let mut from = 0;
+        while let Some(open) = out[from..].find("{@").map(|at| from + at) {
+            let Some(close) = out[open..].find('}').map(|at| open + at) else { break };
+            match self.hints.say(&out[open + 2..close]) {
+                Some(said) => {
+                    let said = self.format(&said);
+                    out.replace_range(open..=close, &said);
+                    from = open + said.len();
+                }
+                None => from = close,
+            }
         }
         out
     }

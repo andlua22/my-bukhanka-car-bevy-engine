@@ -8,6 +8,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::transform::helper::TransformHelper;
 
+use super::input::{Action, Actions};
 use super::assets::{BukhankaRegistry, DetachablePart};
 use super::detach::SOLID_LAYERS;
 use super::engine_sim::EngineSimState;
@@ -308,7 +309,7 @@ struct RigWorld<'w, 's> {
     hands: Res<'w, HandsState>,
     cable: Res<'w, HeldCable>,
     registry: Res<'w, BukhankaRegistry>,
-    keys: Res<'w, ButtonInput<KeyCode>>,
+    actions: Actions<'w, 's>,
     items: Query<'w, 's, (&'static PhysicalItem, Option<&'static ToolAnchors>, Option<&'static Collider>)>,
     parts: Query<'w, 's, &'static DetachablePart>,
     spatial: SpatialQuery<'w, 's>,
@@ -509,8 +510,8 @@ fn animate_fp_body_and_hands(
     }
     mem.gear_s = (mem.gear_s - dt).max(0.0);
     mem.crouch += (f32::from(u8::from(player.crouching)) - mem.crouch) * (dt * 10.0).min(1.0);
-    let braking = driving && (w.keys.pressed(KeyCode::KeyS) || w.keys.pressed(KeyCode::ArrowDown));
-    mem.brake += (f32::from(u8::from(braking)) - mem.brake).clamp(-dt / 0.12, dt / 0.12);
+    let braking = if driving { w.actions.value(Action::Brake) } else { 0.0 };
+    mem.brake += (braking - mem.brake).clamp(-dt / 0.12, dt / 0.12);
 
     // Poses of the torso, legs and boots: thigh ends, knee and ankle per side.
     let mut legs = [(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Quat::IDENTITY); 2];

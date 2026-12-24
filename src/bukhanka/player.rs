@@ -17,6 +17,7 @@ use bevy_tnua_avian3d::prelude::*;
 
 use super::bolts::LooseFastener;
 use super::i18n::{Arg, LocKey, Msg};
+use super::input::{Action, Actions};
 use super::settings::{FOV_RANGE, GameSettings};
 use super::state::InWorld;
 use super::assets::{
@@ -135,6 +136,9 @@ const BODY_RADIUS_M: f32 = 0.30;
 /// How far over the floor the eye is when crouched, and over the middle of the body when standing.
 const CROUCH_EYE_M: f32 = 1.04;
 pub(crate) const STAND_EYE_M: f32 = 0.68;
+/// How fast a stick pushed all the way turns the head, rad/s.
+const STICK_YAW_RAD_S: f32 = 2.6;
+const STICK_PITCH_RAD_S: f32 = 1.8;
 
 pub fn player_walk_config() -> PlayerControlSchemeConfig {
     PlayerControlSchemeConfig {
@@ -268,7 +272,7 @@ fn manage_cursor_capture(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_mouse_look_and_cab_cam(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     mouse: Res<ButtonInput<MouseButton>>,
     capture: Res<LookCaptureState>,
     motion: Res<AccumulatedMouseMotion>,
@@ -353,6 +357,7 @@ pub(crate) fn update_mouse_look_and_cab_cam(
 
     // Look delta: raw AccumulatedMouseMotion first, Wayland CursorMoved delta fallback (while captured OR dragging RMB),
     // plus Arrow keys fallback when on foot!
+    let zoomed = actions.pressed(if sim.driving_mode { Action::CabZoom } else { Action::Zoom });
     if !capture.menu_open && !bevy_atmos::editor::open() {
         let mut look_delta = Vec2::ZERO;
         if capture.captured {
@@ -366,24 +371,33 @@ pub(crate) fn update_mouse_look_and_cab_cam(
         }
         if look_delta != Vec2::ZERO {
             let load = if sim.driving_mode { 1.0 } else { look_factor(hands.held_kg, hands.dragging.is_some()) };
-            let sens = load * settings.mouse_sensitivity * if mouse.pressed(MouseButton::Right) { 0.0014 } else { 0.0024 };
+            let sens = load * settings.mouse_sensitivity * if zoomed { 0.0014 } else { 0.0024 };
             let up = if settings.invert_y { -look_delta.y } else { look_delta.y };
             player.yaw -= look_delta.x * sens;
             player.pitch = (player.pitch - up * sens).clamp(-1.42, 1.42);
         }
+        // A stick turns at a rate, slowly near its middle and slower still looking closely.
+        let stick = actions.right_stick();
+        if stick != Vec2::ZERO {
+            let load = if sim.driving_mode { 1.0 } else { look_factor(hands.held_kg, hands.dragging.is_some()) };
+            let by = stick * stick.length() * load * settings.mouse_sensitivity * if zoomed { 0.45 } else { 1.0 } * dt;
+            let up = if settings.invert_y { -by.y } else { by.y };
+            player.yaw -= by.x * STICK_YAW_RAD_S;
+            player.pitch = (player.pitch + up * STICK_PITCH_RAD_S).clamp(-1.42, 1.42);
+        }
         // Smooth keyboard look fallback when on foot.
         if !sim.driving_mode {
             let ks = 1.9 * dt * look_factor(hands.held_kg, hands.dragging.is_some());
-            if keys.pressed(KeyCode::ArrowLeft) {
+            if actions.pressed(Action::LookLeft) {
                 player.yaw += ks;
             }
-            if keys.pressed(KeyCode::ArrowRight) {
+            if actions.pressed(Action::LookRight) {
                 player.yaw -= ks;
             }
-            if keys.pressed(KeyCode::ArrowUp) {
+            if actions.pressed(Action::LookUp) {
                 player.pitch = (player.pitch + ks * 0.75).clamp(-1.42, 1.42);
             }
-            if keys.pressed(KeyCode::ArrowDown) {
+            if actions.pressed(Action::LookDown) {
                 player.pitch = (player.pitch - ks * 0.75).clamp(-1.42, 1.42);
             }
         }
@@ -391,7 +405,7 @@ pub(crate) fn update_mouse_look_and_cab_cam(
 
     // Smooth Right-Click FOV zoom for inspecting tiny bolts & oil dipstick!
     let base_fov = capture.base_fov_deg.clamp(FOV_RANGE.0, FOV_RANGE.1);
-    let want_fov = if capture.captured && mouse.pressed(MouseButton::Right) {
+    let want_fov = if capture.captured && zoomed {
         38.0_f32.to_radians()
     } else if sim.driving_mode {
         (base_fov + 4.0).min(104.0).to_radians()
@@ -492,7 +506,7 @@ pub(crate) fn update_player_controls(
     spatial: SpatialQuery,
     sensors: Query<(), With<Sensor>>,
     doorways: Query<&DoorwayCollider>,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     capture: Res<LookCaptureState>,
     hands: Res<HandsState>,
     sim: Res<EngineSimState>,
@@ -512,7 +526,7 @@ pub(crate) fn update_player_controls(
     };
     let walking = !(sim.driving_mode || capture.menu_open || bevy_atmos::editor::open());
     if walking {
-        let key = keys.pressed(KeyCode::KeyC) || keys.pressed(KeyCode::ControlLeft);
+        let key = actions.pressed(Action::Crouch);
         // How far below the middle of the body the floor is.
         let filter = SpatialQueryFilter::from_mask(super::detach::SOLID_LAYERS).with_excluded_entities([me]);
         let solid = |e: Entity| super::detach::stops_items(e, &sensors, &doorways);
@@ -569,37 +583,42 @@ pub(crate) fn update_player_controls(
     }
 
     let mut local_move = Vec3::ZERO;
-    if keys.pressed(KeyCode::KeyW) {
+    if actions.pressed(Action::Forward) {
         local_move.z -= 1.0;
     }
-    if keys.pressed(KeyCode::KeyS) {
+    if actions.pressed(Action::Back) {
         local_move.z += 1.0;
     }
-    if keys.pressed(KeyCode::KeyA) {
+    if actions.pressed(Action::Left) {
         local_move.x -= 1.0;
     }
-    if keys.pressed(KeyCode::KeyD) {
+    if actions.pressed(Action::Right) {
         local_move.x += 1.0;
     }
+    let stick = actions.left_stick();
+    local_move += Vec3::new(stick.x, 0.0, -stick.y);
 
     let dragging = hands.dragging.is_some();
     let speed_mul = move_factor(
         hands.held_kg,
         hands.carried_weight_kg,
         dragging,
-        keys.pressed(KeyCode::ShiftLeft),
+        actions.pressed(Action::Run),
         player.crouching,
     );
 
     let rot = Quat::from_rotation_y(player.yaw);
-    let desired_motion = (rot * local_move).normalize_or_zero() * speed_mul;
+    // A stick pushed part of the way walks at part of the speed.
+    let way = rot * local_move;
+    let way = if stick == Vec2::ZERO { way.normalize_or_zero() } else { way.clamp_length_max(1.0) };
+    let desired_motion = way * speed_mul;
 
     controller.basis = TnuaBuiltinWalk {
         desired_motion,
         desired_forward: None,
     };
 
-    if keys.pressed(KeyCode::Space) && !player.crouching && can_jump(hands.held_kg, dragging) {
+    if actions.pressed(Action::Jump) && !player.crouching && can_jump(hands.held_kg, dragging) {
         controller.action(PlayerControlScheme::Jump(Default::default()));
     }
 }

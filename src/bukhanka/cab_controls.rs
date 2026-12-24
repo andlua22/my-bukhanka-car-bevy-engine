@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 
+use super::input::{Action, Actions};
 use super::assets::{
     BukhankaRegistry, BukhankaRoot, DetachablePart, HingeKind, HingePart, VehicleHeadlightSpot,
 };
@@ -616,17 +617,17 @@ pub(crate) fn animate_cab_controls_and_wipers(
 
 fn animate_pedals(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     sim: Res<EngineSimState>,
     // A pedal in the hand or on the floor is not moved by the driver's feet.
     mut pedals_q: Query<(&AnimPedal, &mut Transform), Without<PhysicalItem>>,
 ) {
     let dt = time.delta_secs();
-    let braking = sim.driving_mode && (keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown));
+    let braking = if sim.driving_mode { actions.value(Action::Brake) } else { 0.0 };
     for (p, mut tf) in &mut pedals_q {
         let press = match p.kind {
             PedalKind::Clutch => sim.clutch,
-            PedalKind::Brake => if braking { 1.0 } else { 0.0 },
+            PedalKind::Brake => braking,
             PedalKind::Gas => sim.throttle,
         };
         let target = p.rest_rotation * Quat::from_rotation_x(-press * 0.34);

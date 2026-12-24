@@ -11,6 +11,7 @@ use bevy::window::PrimaryWindow;
 use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
+use my_golf_4_car::bukhanka::input::{Action, Bindings, Input};
 use my_golf_4_car::bukhanka::player::LookCaptureState;
 use my_golf_4_car::bukhanka::settings::{
     FOV_RANGE, GameSettings, SENSITIVITY_RANGE, SettingsFile, SettingsFilePlugin, SettingsPlugin, Volumes, data_dir,
@@ -61,6 +62,12 @@ fn changed() -> GameSettings {
         volume: Volumes { master: 0.5, engine: 0.25, effects: 0.0, ambient: 0.75, interface: 0.1 },
         mouse_sensitivity: 2.5,
         invert_y: true,
+        bindings: {
+            let mut bindings = Bindings::default();
+            bindings.bind(Action::Drop, Input::Key(KeyCode::KeyZ));
+            bindings.bind(Action::Jump, Input::Pad(GamepadButton::North));
+            bindings
+        },
         hour: Some(17.75),
         weather: Some(WeatherPreset::Rain),
         picks: [0; 2],

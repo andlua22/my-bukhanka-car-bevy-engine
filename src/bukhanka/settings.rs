@@ -20,6 +20,7 @@ use super::atmos_weather::{
 };
 use super::environment::ShopLampLight;
 use super::i18n::{Lang, Loc};
+use super::input::Bindings;
 use super::player::{LookCaptureState, PlayerCamera};
 use super::state::{PlayState, SkipMainMenu};
 
@@ -65,6 +66,8 @@ pub struct GameSettings {
     pub volume: Volumes,
     pub mouse_sensitivity: f32,
     pub invert_y: bool,
+    /// The keys, mouse buttons and pad buttons of the actions.
+    pub bindings: Bindings,
     /// The time of day and the weather last chosen. `None` leaves the look's own.
     pub hour: Option<f32>,
     pub weather: Option<WeatherPreset>,
@@ -85,6 +88,7 @@ impl Default for GameSettings {
             volume: Volumes::default(),
             mouse_sensitivity: 1.0,
             invert_y: false,
+            bindings: Bindings::default(),
             hour: None,
             weather: None,
             picks: [0; 2],

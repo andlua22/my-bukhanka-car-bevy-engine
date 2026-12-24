@@ -11,7 +11,8 @@ const FONTS: [&str; 3] = ["NotoSans-Regular.ttf", "NotoSans-Bold.ttf", "NotoSans
 
 /// Latin words that are the same in Ukrainian text: what is printed on a key or on the van, and
 /// the names graphics settings go by.
-const LATIN_IN_UKRAINIAN: [&str; 9] = ["Shift", "Ctrl", "Esc", "Tab", "Enter", "WASD", "SSAO", "TAA", "English"];
+const LATIN_IN_UKRAINIAN: [&str; 11] =
+    ["Shift", "Ctrl", "Esc", "Tab", "Enter", "WASD", "SSAO", "TAA", "English", "Start", "Select"];
 
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -104,10 +105,27 @@ fn neither_language_speaks_the_other() {
         // The language's own name is what the button that turns to it says.
         assert!(!cyrillic || key == "LanguageUkrainian", "English {key}: {text}");
     }
-    for (key, text) in all(&uk) {
+    for (key, mut text) in all(&uk) {
+        // `{@use}` is no word: the button's name takes its place.
+        for token in holes(&text) {
+            text = text.replace(&token, " ");
+        }
         let words = text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() > 1);
         for word in words {
             assert!(LATIN_IN_UKRAINIAN.contains(&word) || ["WD"].contains(&word), "Ukrainian {key}: {word:?} in {text:?}");
+        }
+    }
+}
+
+#[test]
+fn every_button_a_text_names_is_known() {
+    for lang in Lang::ALL {
+        let table = Table::of(lang);
+        let loc = Loc::new(lang);
+        for (key, text) in &table.texts {
+            for token in holes(text).iter().filter_map(|h| h.strip_prefix("{@")) {
+                assert!(loc.hints.say(token.trim_end_matches('}')).is_some(), "{lang:?} {key}: {{@{token}");
+            }
         }
     }
 }

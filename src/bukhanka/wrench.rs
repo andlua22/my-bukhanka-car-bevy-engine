@@ -6,6 +6,7 @@ use std::f32::consts::PI;
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
+use super::input::{Action, Actions};
 use super::assets::BoltSocket;
 use super::body_layout::DoorwayCollider;
 use super::detach::{ClearOfVehicle, Released, SOLID_LAYERS, loose_layers, pulled_back, stops_items};
@@ -168,10 +169,10 @@ pub fn drop_socket(
     commands.entity(ratchet).remove::<FittedSocket>().insert(Mass(tool.weight_kg));
 }
 
-/// `H`: the socket off the ratchet in the hand, to lie ahead of the player.
+/// `H` (or a pad's d-pad left on foot): the socket off the ratchet in the hand, to lie ahead of the player.
 pub fn take_socket_off(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
+    actions: Actions,
     hands: Res<HandsState>,
     cam_q: Query<&GlobalTransform, With<PlayerCamera>>,
     mut items: Query<&mut PhysicalItem>,
@@ -181,7 +182,7 @@ pub fn take_socket_off(
     sensors_q: Query<(), With<Sensor>>,
     doorways_q: Query<&DoorwayCollider>,
 ) {
-    if !keys.just_pressed(KeyCode::KeyH) {
+    if !actions.just_pressed(Action::SocketOff) {
         return;
     }
     let Some(ratchet) = hands.main_hand else { return };
