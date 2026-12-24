@@ -635,6 +635,7 @@ struct RaycastWorldQueries<'w, 's> {
     registry: Res<'w, BukhankaRegistry>,
     lids_q: Query<'w, 's, &'static LidPick>,
     loose_q: Query<'w, 's, &'static LooseFastener>,
+    bodies_q: Query<'w, 's, &'static RigidBody>,
 }
 
 /// Opaque installed body/mechanical panels that hide everything mounted BEHIND them from the crosshair ray.
@@ -1526,7 +1527,8 @@ fn update_interaction_raycast(
                 actions = vec![LocKey::HoverActionOnRatchet.into()];
                 condition = None;
             }
-            if item.kind.is_jack() {
+            // Only a jack that stands is worked.
+            if item.kind.is_jack() && rq.bodies_q.get(cur).ok() == Some(&RigidBody::Static) {
                 actions.push(LocKey::HoverActionJack.into());
             }
             if rq.parts_q.get(cur).is_ok_and(|(p, _)| super::wheels::is_wheel(&p.name)) {
@@ -4359,6 +4361,33 @@ mod tests {
         assert!((locked.mass_kg - 3.48).abs() < 1e-3, "{}", locked.mass_kg);
         assert!(r.app.world().get::<Mass>(can).is_none());
         assert_eq!(r.app.world().get::<ItemMass>(can).unwrap().empty_kg, 0.3);
+    }
+
+    #[test]
+    fn g_works_only_a_jack_that_is_standing() {
+        let mut r = Rig::new();
+        let origin = add_workshop(&mut r);
+        let (two, five) = (named(&mut r, "Tool_BottleJack"), named(&mut r, "Tool_BottleJack_5T"));
+        // By the front left wheel of a van at the origin, the eye over the 2T one.
+        let corner = crate::bukhanka::wheels::WHEEL_SPECS[0].mount_local.with_y(0.1);
+        let beyond = corner + Vec3::new(0.0, 0.0, 0.4);
+        for (jack, at) in [(two, corner), (five, beyond)] {
+            *r.app.world_mut().get_mut::<Transform>(jack).unwrap() = Transform::from_translation(at);
+        }
+        r.aim(origin, corner + Vec3::new(-0.3, 0.9, -0.3), corner);
+        let targets = |r: &Rig| {
+            let jacks = &r.app.world().resource::<JackState>().jacks;
+            [two, five].map(|e| jacks.iter().find(|j| j.entity == e).unwrap().lift_target > 0.0)
+        };
+        press(&mut r, KeyCode::KeyG);
+        assert_eq!(targets(&r), [false, false], "both only lie there");
+
+        r.app.world_mut().entity_mut(five).insert(crate::bukhanka::inventory::stood_body(beyond, Quat::IDENTITY));
+        r.app.world_mut().entity_mut(two).insert((RigidBody::Kinematic, Sensor));
+        r.app.world_mut().resource_mut::<HandsState>().main_hand = Some(two);
+        r.run(3);
+        press(&mut r, KeyCode::KeyG);
+        assert_eq!(targets(&r), [false, true], "the one in the hand holds nothing up");
     }
 
     #[test]

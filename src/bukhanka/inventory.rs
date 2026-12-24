@@ -1380,6 +1380,7 @@ struct MechQueries<'w, 's> {
     installed: MessageWriter<'w, PartInstalled>,
     hulls: HullSources<'w, 's>,
     cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
+    bodies_q: Query<'w, 's, &'static RigidBody>,
     drums_q: Query<'w, 's, &'static mut FluidContainer, Without<PhysicalItem>>,
     points_q: Query<'w, 's, (Entity, &'static FluidServicePoint, &'static GlobalTransform, Has<ColliderDisabled>)>,
     fasteners_q: Query<'w, 's, &'static mut LooseFastener>,
@@ -1971,23 +1972,26 @@ fn handle_mechanic_interactions(
     {
         let cam_pos = cam_gtf.translation();
         let lowering = keys.pressed(KeyCode::ShiftLeft);
-        // Find nearest placed jack within 3.2 m (or explicitly aimed at).
+        let van = Quat::from_rotation_y(engine.veh_yaw).inverse();
+        // Find the nearest standing jack within 3.2 m (or explicitly aimed at): one in a hand or
+        // lying about holds nothing up. One that can lift where it stands goes before one that cannot.
         let nearest_idx = jack
             .jacks
             .iter()
             .enumerate()
             .filter_map(|(idx, aj)| {
+                if mq.bodies_q.get(aj.entity).ok() != Some(&RigidBody::Static) {
+                    return None;
+                }
                 let (_, _, _, Some(jtf)) = mq.items_q.get(aj.entity).ok()? else {
                     return None;
                 };
                 let d = cam_pos.distance(jtf.translation);
-                if target.entity == Some(aj.entity) || d < 3.2 {
-                    Some((idx, d, jtf.translation))
-                } else {
-                    None
-                }
+                let idle = aj.lift_target <= 0.0
+                    && super::jacks::under(van * (jtf.translation - engine.veh_pos), aj.kind).is_none();
+                (target.entity == Some(aj.entity) || d < 3.2).then_some((idx, (idle, d), jtf.translation))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
+            .min_by(|(_, a, _), (_, b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
 
         if let Some((idx, _, p_world)) = nearest_idx {
             let aj = &mut jack.jacks[idx];
