@@ -247,7 +247,7 @@ fn saved(slot: &Path, money: i32) {
     let mut save = born();
     save.orders.as_mut().unwrap().money_uah = money;
     let mut writer = SaveWriter::default();
-    writer.arm();
+    writer.arm(None);
     writer.write_now(slot, save).unwrap();
 }
 
@@ -677,7 +677,7 @@ fn an_unarmed_game_writes_nothing() {
     assert!(!writer.armed());
     assert_eq!(writer.start(slot.clone(), born()), Err(WriteError::Unarmed));
     assert_eq!(writer.write_now(&slot, born()), Err(WriteError::Unarmed));
-    writer.arm();
+    writer.arm(None);
     writer.disarm();
     assert_eq!(writer.start(slot.clone(), born()), Err(WriteError::Unarmed));
     assert_eq!(writer.write_now(&slot, born()), Err(WriteError::Unarmed));
@@ -690,7 +690,7 @@ fn a_save_with_a_bad_number_is_not_written() {
     let slot = slot("nan");
     saved(&slot, 1);
     let mut writer = SaveWriter::default();
-    writer.arm();
+    writer.arm(None);
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut save = born();
         save.van.as_mut().unwrap().pos[1] = bad;
@@ -720,7 +720,7 @@ fn the_writer_on_the_pool_and_the_one_at_exit_take_turns() {
         save
     };
     let mut writer = SaveWriter::default();
-    writer.arm();
+    writer.arm(None);
     for round in 0..5 {
         writer.start(slot.clone(), big(round * 2)).unwrap();
         assert!(writer.busy());
@@ -775,4 +775,21 @@ fn a_misspelled_name_is_not_passed_over() {
     ] {
         assert!(matches!(parse(text), Err(Unreadable::Broken(_))), "{text}");
     }
+}
+
+#[test]
+fn only_one_run_of_the_game_writes_a_slot() {
+    let slot = slot("two-runs");
+    let (mut first, mut second) = (SaveWriter::default(), SaveWriter::default());
+    assert!(first.arm(Some(&slot)));
+    assert!(!second.arm(Some(&slot)), "the first has it");
+    assert_eq!(second.start(slot.clone(), born()), Err(WriteError::Unarmed));
+    assert_eq!(second.write_now(&slot, born()), Err(WriteError::Unarmed));
+    assert!(!slot.exists());
+    // A load disarms and arms again: the slot stays the first's all along.
+    first.disarm();
+    assert!(!second.arm(Some(&slot)));
+    assert!(first.arm(Some(&slot)));
+    drop(first);
+    assert!(second.arm(Some(&slot)), "free once that run has ended");
 }

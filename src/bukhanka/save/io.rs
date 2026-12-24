@@ -1,6 +1,7 @@
 //! The save file and what keeps a good one from being lost. It is written under another name and
-//! moved into place, the one before it is kept as `.bak`, and a file this game cannot read is moved
-//! aside under a name that says why, never deleted or written over.
+//! moved into place, the one before it is kept as `.bak`, a file this game cannot read is moved
+//! aside under a name that says why, never deleted or written over, and only one run of the game
+//! writes a slot.
 
 use std::fs;
 use std::io::{self, Write};
@@ -245,18 +246,50 @@ fn write_save(slot: &Path, mut save: SaveV1) -> Result<(), WriteError> {
     write(slot, &text).map_err(|error| WriteError::Io(error.to_string()))
 }
 
+/// The slot is another run's.
+struct Taken;
+
+/// Locks the file beside the slot, for as long as it is open. `None`: this folder takes no lock,
+/// and what else is wrong with it the write will say.
+fn lock(slot: &Path) -> Result<Option<fs::File>, Taken> {
+    let path = beside(slot, ".lock");
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let Ok(file) = fs::File::options().create(true).append(true).open(&path) else { return Ok(None) };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(Taken),
+        Err(fs::TryLockError::Error(error)) => {
+            warn!("save: {} cannot be locked: {error}", path.display());
+            Ok(None)
+        }
+    }
+}
+
 /// The only way to the slot's writer, so that there are never two. Writes nothing until armed: at
 /// start, in the menu and during a load the world is not the player's game.
 #[derive(Resource, Default)]
 pub struct SaveWriter {
     armed: bool,
     task: Option<Task<Result<(), WriteError>>>,
+    /// The lock of the slot taken, kept until the program ends.
+    held: Option<(PathBuf, fs::File)>,
 }
 
 impl SaveWriter {
-    /// A new game has started, or a load has finished.
-    pub fn arm(&mut self) {
+    /// A new game has started, or a load has finished. The slot is this run's from here until it
+    /// ends, so that two copies of the game do not write over one another's progress. `false`:
+    /// another copy has it, and this one stays unarmed.
+    pub fn arm(&mut self, slot: Option<&Path>) -> bool {
+        if let Some(slot) = slot
+            && self.held.as_ref().is_none_or(|(held, _)| held != slot)
+        {
+            let Ok(file) = lock(slot) else { return false };
+            self.held = file.map(|file| (slot.to_owned(), file));
+        }
         self.armed = true;
+        true
     }
 
     /// A load is starting. A write already begun goes on.

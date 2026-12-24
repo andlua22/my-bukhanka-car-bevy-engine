@@ -58,10 +58,15 @@ fn go(app: &mut App, state: AppState) {
     app.update();
 }
 
+fn arm(app: &mut App) {
+    let slot = app.world().resource::<SaveSlot>().0.clone();
+    assert!(app.world_mut().resource_mut::<SaveWriter>().arm(slot.as_deref()));
+}
+
 fn playing(slot: &Path) -> App {
     let mut app = game(slot);
     go(&mut app, AppState::InGame);
-    app.world_mut().resource_mut::<SaveWriter>().arm();
+    arm(&mut app);
     app
 }
 
@@ -103,7 +108,7 @@ fn toast(app: &App) -> Option<String> {
 fn a_game_that_is_not_in_progress_is_never_written() {
     let dir = folder("unarmed");
     // In the menu and playing but never armed: the timer, the cab, the button and quitting.
-    for (name, state, arm) in [
+    for (name, state, armed_too) in [
         ("boot", AppState::Boot, true),
         ("menu", AppState::MainMenu, true),
         ("unarmed", AppState::InGame, false),
@@ -111,8 +116,8 @@ fn a_game_that_is_not_in_progress_is_never_written() {
         let slot = dir.join(name);
         let mut app = game(&slot);
         go(&mut app, state);
-        if arm {
-            app.world_mut().resource_mut::<SaveWriter>().arm();
+        if armed_too {
+            arm(&mut app);
         }
         every(&mut app, 0.5);
         app.world_mut().resource_mut::<EngineSimState>().driving_mode = true;
@@ -431,7 +436,7 @@ fn a_load_that_is_refused_leaves_the_game_in_play_as_it_was() {
     let dir = folder("refused");
     let (slot, mut app) = saved_game(&dir, 100);
     go(&mut app, AppState::InGame);
-    app.world_mut().resource_mut::<SaveWriter>().arm();
+    arm(&mut app);
     // A newer game's file is never fallen back from, even with a good one beside it.
     fs::write(dir.join("slot.ron.bak"), fs::read(&slot).unwrap()).unwrap();
     fs::write(&slot, "(version: 99)").unwrap();
@@ -457,7 +462,7 @@ fn nothing_is_written_while_a_save_is_loading() {
         let (slot, mut app) = saved_game(&dir, 100);
         // Over a game in play, which is armed and due to be written every frame.
         go(&mut app, AppState::InGame);
-        app.world_mut().resource_mut::<SaveWriter>().arm();
+        arm(&mut app);
         set_money(&mut app, 5);
         let before = files(&dir);
         load::begin(app.world_mut()).unwrap();
@@ -530,10 +535,26 @@ fn a_game_that_will_not_be_saved_is_known_for_one() {
     // As a load leaves it that dropped something and could keep no copy.
     app.world_mut().resource_mut::<SaveWriter>().disarm();
     assert!(unsaved(&app));
-    app.world_mut().resource_mut::<SaveWriter>().arm();
+    arm(&mut app);
     app.world_mut().resource_mut::<BukhankaRegistry>().failed_files.push("08_Jack_Bottle5T.glb");
     assert!(unsaved(&app), "New Game with a model that did not load");
     // A probe has no slot, and nothing to say.
     app.world_mut().resource_mut::<SaveSlot>().0 = None;
     assert!(!unsaved(&app));
+}
+
+#[test]
+fn a_game_whose_slot_another_run_has_is_loaded_and_not_written() {
+    let dir = folder("elsewhere");
+    let (slot, mut app) = saved_game(&dir, 100);
+    let mut other = SaveWriter::default();
+    assert!(other.arm(Some(&slot)));
+    go(&mut app, AppState::MainMenu);
+    load::begin(app.world_mut()).unwrap();
+    until_loaded(&mut app, |_| {});
+    assert!(!armed(&app));
+    assert!(toast(&app).unwrap().contains(LocKey::SaveElsewhere.id()), "{:?}", toast(&app));
+    set_money(&mut app, 5);
+    quit(&mut app);
+    assert_eq!(money(&slot), Some(100), "the other's game");
 }

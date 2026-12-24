@@ -165,7 +165,7 @@ pub(super) fn say(world: &mut World, what: LocKey) {
     if let Some(mut hands) = world.get_resource_mut::<HandsState>() {
         hands.notify(what);
     }
-    let wrong = matches!(what, LocKey::SaveFailed | LocKey::LoadNotKept);
+    let wrong = matches!(what, LocKey::SaveFailed | LocKey::LoadNotKept | LocKey::SaveElsewhere);
     if let Some(mut notice) = world.get_resource_mut::<SaveNotice>() {
         notice.0 = Some((what.into(), wrong));
     }

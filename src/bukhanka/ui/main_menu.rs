@@ -230,11 +230,15 @@ fn new_game(
             }
         }
     }
-    writer.arm();
-    // The game may be played, but it is not written: said now, and by the HUD from here on.
+    let elsewhere = !writer.arm(slot.0.as_deref());
+    // The game may be played, but it is not written: why is said now, that it is not, by the HUD
+    // from here on.
     let failed = registry.map(|r| r.failed_files.join(", ")).filter(|files| !files.is_empty());
-    if let (Some(files), Some(mut hands)) = (failed, hands) {
-        hands.notify(LocKey::SaveModules.with(files));
+    let why = failed
+        .map(|files| LocKey::SaveModules.with(files))
+        .or_else(|| elsewhere.then(|| LocKey::SaveElsewhere.into()));
+    if let (Some(why), Some(mut hands)) = (why, hands) {
+        hands.notify(why);
     }
     next.set(AppState::InGame);
 }

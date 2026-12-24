@@ -494,6 +494,7 @@
         "LoadPartial": "Not everything could be restored. A copy of the save was kept.",
         "LoadNotKept": "Not everything could be restored and no copy could be made, so this game is not saved.",
         "SaveModules": "Game files failed to load, so this game will not be saved: {0}",
+        "SaveElsewhere": "Another copy of the game is running: this one will not be saved.",
         "HudNotSaved": "This game is not being saved.",
         "SettingsLanguage": "Language",
         "LanguageUkrainian": "Українська",

@@ -221,8 +221,9 @@ fn finish(world: &mut World, job: LoadJob) {
         hands.pending_sfx.clear();
         hands.toast_timer = 0.0;
     }
-    if keep {
-        world.resource_mut::<SaveWriter>().arm();
+    if keep && !world.resource_mut::<SaveWriter>().arm(Some(&job.slot)) {
+        warn!("load: another copy of the game has the slot: this one is not saved");
+        told = Some(LocKey::SaveElsewhere);
     }
     if let Some(told) = told {
         say(world, told);
