@@ -16,5 +16,5 @@ mod walk;
 pub use capture::capture;
 pub use diff::diff;
 pub use dto::*;
-pub use game::{Autosave, Baseline, SaveNotice, SavePlugin};
+pub use game::{Autosave, Baseline, SaveNotice, SavePlugin, goes_unsaved};
 pub use merge::merge;

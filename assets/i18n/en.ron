@@ -493,6 +493,8 @@
         "LoadFromBackup": "The last save could not be read. The one before it was loaded.",
         "LoadPartial": "Not everything could be restored. A copy of the save was kept.",
         "LoadNotKept": "Not everything could be restored and no copy could be made, so this game is not saved.",
+        "SaveModules": "Game files failed to load, so this game will not be saved: {0}",
+        "HudNotSaved": "This game is not being saved.",
         "SettingsLanguage": "Language",
         "LanguageUkrainian": "Українська",
         "LanguageEnglish": "English",

@@ -23,7 +23,7 @@ use my_golf_4_car::bukhanka::save::io::{SaveWriter, read, to_ron};
 use my_golf_4_car::bukhanka::save::apply;
 use my_golf_4_car::bukhanka::save::load::{self, LoadError, LoadJob};
 use my_golf_4_car::bukhanka::save::{
-    Autosave, Baseline, Place, PlayerDto, SaveNotice, SavePlugin, SaveV1, capture, diff, merge,
+    Autosave, Baseline, Place, PlayerDto, SaveNotice, SavePlugin, SaveV1, capture, diff, goes_unsaved, merge,
 };
 use my_golf_4_car::bukhanka::shelf_items::SpawnedId;
 use my_golf_4_car::bukhanka::state::{AppState, AppStatePlugin, PlayState, SkipMainMenu};
@@ -516,4 +516,24 @@ fn a_dipstick_s_film_made_while_a_load_waits_does_not_outlive_it() {
     let film = world.spawn(DipstickFilm).id();
     apply::apply(&mut world, &SaveV1::default(), &apply::Made::default());
     assert!(world.get_entity(film).is_err(), "left showing what the sump held before");
+}
+
+#[test]
+fn a_game_that_will_not_be_saved_is_known_for_one() {
+    let slot = folder("unsaved").join("slot.ron");
+    let mut app = playing(&slot);
+    let unsaved = |app: &App| {
+        let w = app.world();
+        goes_unsaved(w.resource::<SaveSlot>(), w.resource::<SaveWriter>(), w.get_resource::<BukhankaRegistry>())
+    };
+    assert!(!unsaved(&app));
+    // As a load leaves it that dropped something and could keep no copy.
+    app.world_mut().resource_mut::<SaveWriter>().disarm();
+    assert!(unsaved(&app));
+    app.world_mut().resource_mut::<SaveWriter>().arm();
+    app.world_mut().resource_mut::<BukhankaRegistry>().failed_files.push("08_Jack_Bottle5T.glb");
+    assert!(unsaved(&app), "New Game with a model that did not load");
+    // A probe has no slot, and nothing to say.
+    app.world_mut().resource_mut::<SaveSlot>().0 = None;
+    assert!(!unsaved(&app));
 }

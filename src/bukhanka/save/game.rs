@@ -131,6 +131,17 @@ fn take_the_baseline(world: &mut World, mut settled: Local<u32>) {
     }
 }
 
+/// A world that lacks a model would be written over one that had it.
+fn whole(registry: Option<&BukhankaRegistry>) -> bool {
+    registry.is_none_or(|r| r.failed_files.is_empty())
+}
+
+/// Whether the game being played is one that no save will be made of, though there is a slot: what
+/// the HUD keeps saying while it is so.
+pub fn goes_unsaved(slot: &SaveSlot, writer: &SaveWriter, registry: Option<&BukhankaRegistry>) -> bool {
+    slot.0.is_some() && !(writer.armed() && whole(registry))
+}
+
 /// The slot to write to, if what is in the world is the player's game.
 fn slot_of_the_game(world: &World) -> Option<PathBuf> {
     let armed = world.resource::<SaveWriter>().armed();
@@ -139,9 +150,7 @@ fn slot_of_the_game(world: &World) -> Option<PathBuf> {
     let playing = world
         .get_resource::<State<PlayState>>()
         .is_some_and(|s| matches!(s.get(), PlayState::Running | PlayState::Overlay));
-    // A world that lacks a model would be written over one that had it.
-    let whole = world.get_resource::<BukhankaRegistry>().is_none_or(|r| r.failed_files.is_empty());
-    (armed && in_game && playing && whole).then(|| world.resource::<SaveSlot>().0.clone()).flatten()
+    (armed && in_game && playing && whole(world.get_resource::<BukhankaRegistry>())).then(|| world.resource::<SaveSlot>().0.clone()).flatten()
 }
 
 /// Whether the hands are part way through something that a save would cut in two.

@@ -8,9 +8,11 @@ use bevy::ui::{UiScale, UiSystems};
 use bevy::window::PrimaryWindow;
 
 use super::icons::ToolIcons;
+use super::main_menu::SaveSlot;
 use super::theme::{
     ALERT, AMBER, BORDER, DrawTexts, Fonts, GAP, MUTED, RADIUS, SAGE, TEXT, Tr, bold, panel, text, text_in,
 };
+use crate::bukhanka::assets::BukhankaRegistry;
 use crate::bukhanka::cab_controls::{CabControlsState, WiperMode};
 use crate::bukhanka::climate::FROST_WARNING;
 use crate::bukhanka::drivetrain::{DrivetrainState, REDLINE_RPM};
@@ -24,6 +26,8 @@ use crate::bukhanka::inventory::{
 };
 use crate::bukhanka::orders::{OrdersState, order_status_line};
 use crate::bukhanka::player::FirstPersonPlayer;
+use crate::bukhanka::save::goes_unsaved;
+use crate::bukhanka::save::io::SaveWriter;
 use crate::bukhanka::state::PlayState;
 use crate::bukhanka::tire_physics::VehicleTiresState;
 
@@ -50,6 +54,8 @@ pub struct HudModel {
     pub load: Load,
     /// Ice on the windscreen as seen from the seat, per cent.
     pub frost: u8,
+    /// No save will be made of this game.
+    pub unsaved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,6 +224,9 @@ struct Game<'w, 's> {
     player: Query<'w, 's, (&'static FirstPersonPlayer, &'static GlobalTransform)>,
     items: Query<'w, 's, &'static PhysicalItem>,
     stores: Query<'w, 's, &'static StorageContainer>,
+    slot: Option<Res<'w, SaveSlot>>,
+    writer: Option<Res<'w, SaveWriter>>,
+    registry: Option<Res<'w, BukhankaRegistry>>,
 }
 
 impl Game<'_, '_> {
@@ -245,6 +254,11 @@ impl Game<'_, '_> {
                 cluster(sim, &self.drive, &self.fluids, wipers, self.tires.any_punctured())
             }),
             load: self.load(),
+            unsaved: self
+                .slot
+                .as_deref()
+                .zip(self.writer.as_deref())
+                .is_some_and(|(slot, writer)| goes_unsaved(slot, writer, self.registry.as_deref())),
             frost: if sim.driving_mode { (sim.windshield_frost.clamp(0.0, 1.0) * 100.0).round() as u8 } else { 0 },
         }
     }
@@ -324,6 +338,7 @@ fn fill_model(game: Game, mut model: ResMut<HudModel>) {
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 enum Word {
     Toast,
+    Unsaved,
     Heading,
     Order,
     Money,
@@ -350,6 +365,7 @@ impl HudModel {
         let drive = || self.cluster.as_ref();
         Some(match word {
             Word::Toast => (self.toast.clone()?, AMBER),
+            Word::Unsaved => (self.unsaved.then(|| LocKey::HudNotSaved.into())?, ALERT),
             Word::Heading => {
                 const SECTORS: [LocKey; 8] = [
                     LocKey::HudNorth,
@@ -433,6 +449,7 @@ fn show(node: &mut Mut<Node>, on: bool) {
 #[derive(Component, Debug, Clone, Copy)]
 enum Boxed {
     Toast,
+    Unsaved,
     Cluster,
     Pack,
     /// A mark's line in the legend under the compass.
@@ -443,6 +460,7 @@ fn show_boxes(model: Res<HudModel>, mut boxes: Query<(&Boxed, &mut Node)>) {
     for (which, mut node) in &mut boxes {
         let on = match *which {
             Boxed::Toast => model.toast.is_some(),
+            Boxed::Unsaved => model.unsaved,
             Boxed::Cluster => model.cluster.is_some(),
             Boxed::Pack => model.load.pack.is_some(),
             Boxed::Legend(i) => model.compass.marks[i].is_some(),
@@ -833,7 +851,7 @@ fn spawn_reticle(commands: &mut Commands) {
     ));
 }
 
-/// The compass, and the toast under it.
+/// The compass, what stays said under it, and the toast.
 fn spawn_top(commands: &mut Commands, fonts: &Fonts) {
     commands
         .spawn(root("Hud_Top", Node {
@@ -868,6 +886,12 @@ fn spawn_top(commands: &mut Commands, fonts: &Fonts) {
                 compass.spawn((Word::Order, text(fonts, LocKey::Empty, 11.0, TEXT)));
                 compass.spawn((Word::Money, text(fonts, LocKey::Empty, 11.0, MUTED)));
             });
+            let unsaved = panel(Node { padding: UiRect::axes(px(12), px(4)), ..default() });
+            top.spawn((Boxed::Unsaved, unsaved))
+                .insert(BorderColor::all(ALERT))
+                .with_children(|line| {
+                    line.spawn((Word::Unsaved, text_in(&fonts.mono, LocKey::Empty, 12.0, ALERT)));
+                });
             let toast = panel(Node { max_width: px(620), padding: UiRect::axes(px(14), px(6)), ..default() });
             top.spawn((Boxed::Toast, toast))
                 .insert(BorderColor::all(AMBER))

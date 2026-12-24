@@ -515,6 +515,8 @@ loc_keys!(
     LoadFromBackup,
     LoadPartial,
     LoadNotKept,
+    SaveModules,
+    HudNotSaved,
     SettingsLanguage,
     LanguageUkrainian,
     LanguageEnglish,

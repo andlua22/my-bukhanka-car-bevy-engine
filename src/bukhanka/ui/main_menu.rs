@@ -13,8 +13,9 @@ use bevy::ui_widgets::Activate;
 
 use super::settings_panel;
 use super::theme::{Fonts, GAP, TEXT, button, disabled_button, editor_has_the_pad, header, panel, text};
+use crate::bukhanka::assets::BukhankaRegistry;
 use crate::bukhanka::i18n::LocKey;
-use crate::bukhanka::inventory::InteractionTarget;
+use crate::bukhanka::inventory::{HandsState, InteractionTarget};
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
 use crate::bukhanka::player_character::FpSegment;
 use crate::bukhanka::save::io::{self, SaveWriter};
@@ -216,6 +217,8 @@ fn new_game(
     mut writer: ResMut<SaveWriter>,
     mut screen: ResMut<Screen>,
     mut next: ResMut<NextState<AppState>>,
+    registry: Option<Res<BukhankaRegistry>>,
+    hands: Option<ResMut<HandsState>>,
 ) {
     if let Some(slot) = &slot.0 {
         match io::keep_old(slot) {
@@ -228,6 +231,11 @@ fn new_game(
         }
     }
     writer.arm();
+    // The game may be played, but it is not written: said now, and by the HUD from here on.
+    let failed = registry.map(|r| r.failed_files.join(", ")).filter(|files| !files.is_empty());
+    if let (Some(files), Some(mut hands)) = (failed, hands) {
+        hands.notify(LocKey::SaveModules.with(files));
+    }
     next.set(AppState::InGame);
 }
 
