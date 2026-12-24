@@ -1,6 +1,8 @@
 //! The controls page of the settings: what is on every action, by keys and by pad, and the putting of
 //! something else there.
 
+use std::time::Duration;
+
 use bevy::ecs::message::MessageCursor;
 use bevy::input::InputSystems;
 use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
@@ -29,6 +31,10 @@ pub enum ControlsPage {
     Cab,
 }
 
+/// How long a pad button that ended the prompt is waited for. A hand lets go well within it; a
+/// switch that stays on never does.
+const LET_GO_WITHIN: Duration = Duration::from_secs(2);
+
 /// The putting of a new button on an action, from the press on its row until that button is let go.
 #[derive(Resource, Default)]
 pub struct Rebind {
@@ -37,6 +43,11 @@ pub struct Rebind {
     waiting: bool,
     /// The new button is taken, and nobody else is to hear it.
     swallowing: bool,
+    /// Since when.
+    since: Duration,
+    /// Pad buttons that were down before the prompt was asked for, and have stayed so: a switch
+    /// left on, a lever in gear. Nothing waits for them.
+    stuck: Vec<(Entity, GamepadButton)>,
     /// The row button, which has the focus again afterwards.
     from: Option<Entity>,
     /// What there is to say of the last change.
@@ -108,7 +119,8 @@ fn capture(
     mut clicks: MessageReader<MouseButtonInput>,
     mut lost: MessageReader<KeyboardFocusLost>,
     mut held: Local<Held>,
-    mut pads: Query<&mut Gamepad>,
+    mut pads: Query<(Entity, &mut Gamepad)>,
+    time: Res<Time<Real>>,
     settings: Option<ResMut<GameSettings>>,
     panels: Query<(), With<SettingsPanel>>,
     veils: Query<Entity, With<Veil>>,
@@ -140,8 +152,7 @@ fn capture(
         held.keys.clear();
         held.mouse.clear();
     }
-    let pad_pressed: Vec<GamepadButton> = pads.iter().flat_map(|p| p.get_just_pressed().copied().collect::<Vec<_>>()).collect();
-    let pad_held = pads.iter().any(|p| p.get_pressed().next().is_some());
+    let pad_pressed: Vec<GamepadButton> = pads.iter().flat_map(|(_, p)| p.get_just_pressed().copied().collect::<Vec<_>>()).collect();
 
     let close_veil = |commands: &mut Commands| {
         for veil in &veils {
@@ -161,9 +172,9 @@ fn capture(
     // The F9 editor over the menu has the keys and the pad.
     let was = std::mem::replace(&mut *editor, bevy_atmos::editor::open());
     let out = pressed.contains(&KeyCode::Escape) || pad_pressed.contains(&GamepadButton::East);
-    let swallow = |keyboard: &mut Messages<KeyboardInput>, pads: &mut Query<&mut Gamepad>| {
+    let swallow = |keyboard: &mut Messages<KeyboardInput>, pads: &mut Query<(Entity, &mut Gamepad)>| {
         keyboard.clear();
-        for mut pad in pads.iter_mut() {
+        for (_, mut pad) in pads.iter_mut() {
             pad.bypass_change_detection().digital_mut().clear();
         }
     };
@@ -178,9 +189,12 @@ fn capture(
         return;
     }
     swallow(&mut keyboard, &mut pads);
-    let free = held.keys.is_empty() && held.mouse.is_empty() && !pad_held;
+    rebind.stuck.retain(|&(pad, button)| pads.get(pad).is_ok_and(|(_, p)| p.pressed(button)));
+    let pad_held = pads.iter().any(|(pad, p)| p.get_pressed().any(|&b| !rebind.stuck.contains(&(pad, b))));
+    let typed_free = held.keys.is_empty() && held.mouse.is_empty();
     if rebind.swallowing {
-        if free {
+        // What ended the prompt may itself be a switch that stays on.
+        if typed_free && (!pad_held || time.elapsed() >= rebind.since + LET_GO_WITHIN) {
             rebind.swallowing = false;
             close_veil(&mut commands);
             if let (Some(mut focus), Some(from)) = (focus, rebind.from.take()) {
@@ -189,14 +203,16 @@ fn capture(
         }
         return;
     }
-    if rebind.waiting {
-        rebind.waiting = !free;
-        return;
-    }
     let Some((action, device)) = rebind.target else { return };
     let over_cancel = cancel.iter().any(|(b, hovered)| *b == PageButton::Cancel && hovered.get());
     let start = pad_pressed.contains(&GamepadButton::Start);
     let mut done = pressed.contains(&KeyCode::Escape) || start || (over_cancel && clicked.contains(&MouseButton::Left));
+    // Nothing is taken until what opened the prompt is let go. The way out is open all along.
+    if rebind.waiting && !done {
+        rebind.waiting = !(typed_free && !pad_held);
+        return;
+    }
+    rebind.waiting = false;
     let chosen = if done {
         // Giving up leaves no "press another" behind.
         rebind.said.clear();
@@ -230,6 +246,7 @@ fn capture(
     if done {
         rebind.target = None;
         rebind.swallowing = true;
+        rebind.since = time.elapsed();
     }
 }
 
@@ -238,6 +255,7 @@ fn ask_for_a_button(
     press: On<Activate>,
     mut commands: Commands,
     buttons: Query<&Binding>,
+    pads: Query<(Entity, &Gamepad)>,
     mut rebind: ResMut<Rebind>,
     focus: Option<ResMut<InputFocus>>,
     fonts: Res<Fonts>,
@@ -248,6 +266,12 @@ fn ask_for_a_button(
     }
     rebind.target = Some((action, device));
     rebind.waiting = true;
+    // The button that pressed the row has only just gone down, and will be let go. The others that
+    // are down were so before.
+    rebind.stuck = pads
+        .iter()
+        .flat_map(|(pad, p)| p.get_pressed().filter(|&&b| !p.just_pressed(b)).map(move |&b| (pad, b)))
+        .collect();
     rebind.from = Some(press.entity);
     rebind.said.clear();
     // Or Enter and Space would press the row again.
@@ -431,5 +455,149 @@ fn show_bindings(
         if node.display != display {
             node.display = display;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::input::InputPlugin;
+    use bevy::input::gamepad::{
+        GamepadConnection, GamepadConnectionEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
+    };
+    use bevy::input::keyboard::Key;
+    use bevy::time::TimeUpdateStrategy;
+
+    use super::*;
+
+    /// The capture with a pad, the settings shown and one row for each device.
+    struct Page {
+        app: App,
+        pad: Entity,
+        rows: [Entity; 2],
+    }
+
+    impl Page {
+        fn new() -> Self {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, InputPlugin, ControlsPlugin))
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(100)))
+                .insert_resource(Fonts { regular: default(), bold: default(), mono: default() })
+                .init_resource::<GameSettings>();
+            app.world_mut().spawn(SettingsPanel);
+            let rows = [Device::Keys, Device::Pad]
+                .map(|device| app.world_mut().spawn(Binding(Action::Jump, device)).observe(ask_for_a_button).id());
+            let pad = app.world_mut().spawn_empty().id();
+            let connection = GamepadConnection::Connected { name: "test".into(), vendor_id: None, product_id: None };
+            let event = GamepadConnectionEvent::new(pad, connection);
+            app.world_mut().write_message(event.clone());
+            app.world_mut().write_message(RawGamepadEvent::Connection(event));
+            app.update();
+            Self { app, pad, rows }
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.app.update();
+            }
+        }
+
+        fn button(&mut self, button: GamepadButton, down: bool) {
+            let value = f32::from(u8::from(down));
+            let event = RawGamepadButtonChangedEvent::new(self.pad, button, value);
+            self.app.world_mut().write_message(RawGamepadEvent::Button(event));
+            self.app.update();
+        }
+
+        fn key(&mut self, code: KeyCode, down: bool) {
+            let state = if down { bevy::input::ButtonState::Pressed } else { bevy::input::ButtonState::Released };
+            let window = self.pad;
+            let logical_key = Key::Dead(None);
+            let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window };
+            self.app.world_mut().write_message(key);
+            self.app.update();
+        }
+
+        fn ask(&mut self, device: Device) {
+            let entity = self.rows[usize::from(device == Device::Pad)];
+            self.app.world_mut().trigger(Activate { entity });
+            self.frames(3);
+        }
+
+        /// Whether the veil is up, with the menus deaf under it.
+        fn asking(&mut self) -> bool {
+            let world = self.app.world_mut();
+            let veils = world.query::<&Veil>().iter(world).count();
+            assert_eq!(world.resource::<Rebind>().busy(), veils == 1);
+            veils == 1
+        }
+
+        fn on_jump(&self, device: Device) -> Vec<Input> {
+            self.app.world().resource::<GameSettings>().bindings.of(Action::Jump, device).to_vec()
+        }
+    }
+
+    #[test]
+    fn a_pad_button_left_on_does_not_keep_the_veil_up() {
+        let mut page = Page::new();
+        let stuck = GamepadButton::Other(3);
+        page.button(stuck, true);
+        page.frames(2);
+
+        page.ask(Device::Keys);
+        page.key(KeyCode::KeyJ, true);
+        page.key(KeyCode::KeyJ, false);
+        page.frames(2);
+        assert!(!page.asking(), "a key is taken with a pad button left on");
+        assert_eq!(page.on_jump(Device::Keys), [Input::Key(KeyCode::KeyJ)]);
+
+        page.ask(Device::Keys);
+        page.key(KeyCode::Escape, true);
+        page.key(KeyCode::Escape, false);
+        page.frames(2);
+        assert!(!page.asking(), "Esc");
+
+        page.ask(Device::Pad);
+        page.frames(30);
+        assert!(page.asking(), "the button left on is not the one chosen");
+        page.button(GamepadButton::West, true);
+        page.button(GamepadButton::West, false);
+        page.frames(2);
+        assert!(!page.asking());
+        assert_eq!(page.on_jump(Device::Pad), [Input::Pad(GamepadButton::West)]);
+    }
+
+    #[test]
+    fn the_way_out_is_open_while_something_is_held() {
+        let mut page = Page::new();
+        // Gone down after the prompt opened and before anything was let go.
+        for out in [None, Some(GamepadButton::Start)] {
+            page.key(KeyCode::Enter, true);
+            page.ask(Device::Pad);
+            page.button(GamepadButton::Other(1), true);
+            match out {
+                Some(button) => page.button(button, true),
+                None => page.key(KeyCode::Escape, true),
+            }
+            match out {
+                Some(button) => page.button(button, false),
+                None => page.key(KeyCode::Escape, false),
+            }
+            page.key(KeyCode::Enter, false);
+            page.frames(30);
+            assert!(!page.asking(), "{out:?}");
+            page.button(GamepadButton::Other(1), false);
+        }
+    }
+
+    #[test]
+    fn a_chosen_button_that_stays_on_is_not_waited_for_for_good() {
+        let mut page = Page::new();
+        page.ask(Device::Pad);
+        page.button(GamepadButton::North, true);
+        page.frames(5);
+        assert!(page.asking(), "a hand has not let go yet");
+        page.frames(30);
+        assert!(!page.asking());
+        assert_eq!(page.on_jump(Device::Pad), [Input::Pad(GamepadButton::North)]);
     }
 }
