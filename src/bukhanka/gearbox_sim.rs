@@ -164,6 +164,33 @@ fn counted(kind: &str, first: &str, n: usize) -> Arg {
     msg.into()
 }
 
+/// What is still on the frame: the running gear, the drivetrain, and the engine as its block and
+/// radiator. What sits inside or on one of these goes unsaid. `shown` names are spelt out.
+pub(crate) fn frame_carries<'a>(parts: impl IntoIterator<Item = &'a DetachablePart>, shown: usize) -> Msg {
+    let mut left: Vec<&str> = parts
+        .into_iter()
+        .filter(|p| p.installed)
+        .map(|p| p.name.as_str())
+        .filter(|&n| {
+            let running_gear = ["Part_Axle_", "Part_Frame_", "Part_Fuel_Tank_", "Part_Susp_", "Part_Wheel_", "Part_Drive_"];
+            (running_gear.iter().any(|p| n.starts_with(p)) || n == ENGINE_BLOCK || n == "Part_UMZ417_Radiator")
+                && n != "Part_Frame_Ladder"
+                && !super::wheels::is_tyre(n)
+                && !GEARBOX_INTERNAL_PARTS.contains(&n)
+        })
+        .collect();
+    if left.is_empty() {
+        return LocKey::FrameBare.into();
+    }
+    left.sort_unstable();
+    let named = listed(&left[..left.len().min(shown)]);
+    let list: Arg = match left.len().saturating_sub(shown) {
+        0 => named,
+        more => LocKey::GearAndMore.with(named).with(more).into(),
+    };
+    LocKey::FrameStillOn.with(left.len()).with(list)
+}
+
 /// Why a removed part cannot go back yet.
 pub fn install_blocker(part: &str, state: impl Fn(&str) -> Option<bool>) -> Option<Msg> {
     let on = |n: &str| state(n) == Some(true);

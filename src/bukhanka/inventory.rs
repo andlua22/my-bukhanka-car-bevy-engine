@@ -2,6 +2,7 @@ use avian3d::prelude::*;
 use bevy::camera::primitives::Aabb;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::transform::helper::TransformHelper;
 use std::collections::VecDeque;
 
 use super::assets::{
@@ -522,6 +523,7 @@ impl Plugin for PhysicalInventoryPlugin {
                 PostUpdate,
                 (sync_held_item_transform, work_the_tool)
                     .chain()
+                    .after(super::player::update_mouse_look_and_cab_cam)
                     .after(PhysicsSystems::Writeback)
                     .before(bevy::transform::TransformSystems::Propagate),
             );
@@ -1157,7 +1159,7 @@ fn place_workshop_props(
 fn sync_held_item_transform(
     time: Res<Time>,
     mut hands: ResMut<HandsState>,
-    cam_q: Query<&GlobalTransform, With<super::player::PlayerCamera>>,
+    cam_q: Query<Entity, With<super::player::PlayerCamera>>,
     items_q: Query<(&PhysicalItem, Option<&RestPose>)>,
     colliders_q: Query<&Collider>,
     sensors_q: Query<(), With<Sensor>>,
@@ -1173,6 +1175,7 @@ fn sync_held_item_transform(
             Option<&mut LinearVelocity>,
             Option<&mut AngularVelocity>,
         )>,
+        TransformHelper,
     )>,
 ) {
     let dt = time.delta_secs();
@@ -1189,7 +1192,12 @@ fn sync_held_item_transform(
     let Some(held_ent) = hands.main_hand else {
         return;
     };
-    let Ok(cam_gtf) = cam_q.single() else {
+    let Ok(cam) = cam_q.single() else {
+        return;
+    };
+    // This frame's eye: `GlobalTransform` is not propagated yet and is a frame or a physics step
+    // behind, which made whatever was carried jerk.
+    let Ok(cam_gtf) = space.p2().compute_global_transform(cam) else {
         return;
     };
     let Ok((item, rest)) = items_q.get(held_ent) else {
@@ -1604,12 +1612,32 @@ enum BoltTurn {
 fn pull_bolt(commands: &mut Commands, socket: Entity, hands: &mut HandsState, mq: &mut MechQueries) {
     let Ok((mut bolt, _)) = mq.bolts_q.get_mut(socket) else { return };
     let Some(mesh) = bolt.bolt_entity else { return };
-    let Ok(at) = mq.globals_q.get(mesh) else { return };
-    bolt.occupied = false;
     let size = bolt.size();
-    commands.entity(mesh).insert(Visibility::Hidden);
-    let at = at.compute_transform().with_scale(Vec3::ONE);
-    spawn_fastener(commands, &mq.library, &mq.meshes, size, at, at.rotation * Vec3::Y * 0.3);
+    // The drain plug is its own bolt, so it comes off whole. A bolt drawn out alone would leave a
+    // washer on the pan, too thin to see, that still counts as fitted.
+    let plug = bolt
+        .parent_part
+        .filter(|&e| mq.parts_q.get(e).is_ok_and(|p| p.installed && p.name == "Part_UMZ417_DrainPlug"));
+    if let Some(part) = plug {
+        let Ok(p) = mq.parts_q.get(part) else { return };
+        let (name, parent, mount) = (p.name.clone(), p.mount_parent, p.mount_local_tf);
+        let Ok(at) = mq.globals_q.get(part) else { return };
+        let at = at.compute_transform().with_scale(Vec3::ONE);
+        let world = DetachWorld { parts: &mut mq.parts_q, detached: &mut mq.detached };
+        // Its bolt stays on it and is seen, but is not turned while it lies loose.
+        if detach_part(commands, world, &mq.hulls, part, at, false).is_none() {
+            return;
+        }
+        commands.entity(socket).insert(ColliderDisabled);
+        spawn_assembly_socket(commands, part, name, parent, mount);
+        let_go(commands, part, at);
+    } else {
+        let Ok(at) = mq.globals_q.get(mesh) else { return };
+        bolt.occupied = false;
+        commands.entity(mesh).insert(Visibility::Hidden);
+        let at = at.compute_transform().with_scale(Vec3::ONE);
+        spawn_fastener(commands, &mq.library, &mq.meshes, size, at, at.rotation * Vec3::Y * 0.3);
+    }
     settle_stroke(hands, mq);
     hands.stroke = None;
     hands.use_anim_timer = 0.26;
@@ -2917,6 +2945,14 @@ fn handle_mechanic_interactions(
                         hands.push_sfx(MechanicSfx::ErrorBuzz);
                         return;
                     }
+                }
+                if name == "Part_Frame_Ladder" {
+                    let left = super::gearbox_sim::frame_carries(mq.parts_q.iter(), 12);
+                    hands.notify(left);
+                    // A list of parts takes longer to read.
+                    hands.toast_timer = 9.0;
+                    hands.push_sfx(MechanicSfx::ErrorBuzz);
+                    return;
                 }
                 if let Some((_, click_hint)) = structural_part_hint(&name) {
                     hands.notify(click_hint);

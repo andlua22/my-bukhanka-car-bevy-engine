@@ -14,7 +14,7 @@ use super::fluids::{FuelTankSelect, VehicleFluids};
 use super::flexible_wiring::{GROUND, Harness};
 use super::gearbox_sim::{GearboxState, PartCondition, gap_above, gear_parts, grinds};
 use super::input::{Action, Actions};
-use super::i18n::{LocKey, Msg};
+use super::i18n::{Arg, LocKey, Msg};
 use super::surface::Surface;
 use super::wear::{
     BELT_BROKEN, FUEL_FILTER_BLOCKED, PLUG_DEAD, ROTOR_DEAD, kind_of, worn,
@@ -205,6 +205,9 @@ impl Plugin for EngineSimPlugin {
     }
 }
 
+/// Nothing steers the van without it.
+pub(crate) const STEERING_WHEEL: &str = "Part_Body_SteeringWheel";
+
 /// Half of the needle sweep: minimum at -135 deg, maximum at +135 deg from straight up.
 const GAUGE_HALF_SWEEP: f32 = 135.0 * std::f32::consts::PI / 180.0;
 /// How fast a needle follows its value.
@@ -372,22 +375,43 @@ pub(crate) fn handle_driving_inputs(
     if actions.just_pressed(Action::Clutch) && gb.pedal(1.0) < 0.5 {
         hands.notify(LocKey::EngNoThrowoutBearing);
     }
+    // A control that is off the van does nothing; the van says which.
+    let off = |part: &str| LocKey::EngPartOff.with(Arg::name(part));
+    if (actions.just_pressed(Action::SteerLeft) || actions.just_pressed(Action::SteerRight)) && gb.missing(STEERING_WHEEL) {
+        hands.notify(off(STEERING_WHEEL));
+    }
     let step = i8::from(actions.just_pressed(Action::GearUp)) - i8::from(actions.just_pressed(Action::GearDown));
-    if step != 0 {
+    if step != 0 && gb.missing("Part_Drive_GearLever") {
+        hands.notify(off("Part_Drive_GearLever"));
+    } else if step != 0 {
         // The key itself: `sim.clutch` follows it only later in the frame.
         let pedal = actions.value(Action::Clutch);
         let clutch_down = gb.pedal(pedal) > 0.5;
         shift(step, clutch_down, &mut sim, &mut hands, &gb, &drive, &mut gearbox_q);
     }
     if actions.just_pressed(Action::DriveMode) {
-        sim.drive_mode = sim.drive_mode.next();
-        hands.notify(LocKey::EngTransferCase.with(sim.drive_mode.key()));
+        let low_lever = "Part_Drive_TransferLever_LowRange";
+        let mut next = sim.drive_mode.next();
+        // Without its lever the low range is passed by.
+        if next == DriveMode::FourWdLow && gb.missing(low_lever) {
+            next = next.next();
+        }
+        if gb.missing("Part_Drive_TransferLever_4WD") {
+            hands.notify(off("Part_Drive_TransferLever_4WD"));
+        } else if sim.drive_mode == DriveMode::FourWdLow && gb.missing(low_lever) {
+            hands.notify(off(low_lever));
+        } else {
+            sim.drive_mode = next;
+            hands.notify(LocKey::EngTransferCase.with(sim.drive_mode.key()));
+        }
     }
     if actions.just_pressed(Action::TankValve) {
         fluids.fuel_valve = fluids.fuel_valve.next();
         hands.notify(LocKey::EngFuelValve.with(fluids.fuel_valve.key()));
     }
-    if actions.just_pressed(Action::Handbrake) {
+    if actions.just_pressed(Action::Handbrake) && gb.missing("Part_Lever_Handbrake") {
+        hands.notify(off("Part_Lever_Handbrake"));
+    } else if actions.just_pressed(Action::Handbrake) {
         sim.handbrake = !sim.handbrake;
         hands.notify(if sim.handbrake { LocKey::EngHandbrakeOn } else { LocKey::EngHandbrakeOff });
     }
@@ -748,10 +772,11 @@ fn animate_vehicle_mechanisms(
     time: Res<Time>,
     mut sim: ResMut<EngineSimState>,
     fluids: Res<VehicleFluids>,
-    mut fan_q: Query<(&AnimCoolingFan, &mut Transform)>,
-    mut steer_q: Query<(&AnimSteeringWheel, &mut Transform), Without<AnimCoolingFan>>,
-    mut levers_q: Query<(&AnimLever, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
-    mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<super::inventory::PhysicalItem>)>,
+    // A part taken off the van is not moved by the van: it lies as it was put down.
+    mut fan_q: Query<(&AnimCoolingFan, &mut Transform, Option<&super::assets::DetachablePart>)>,
+    mut steer_q: Query<(&AnimSteeringWheel, &mut Transform, Option<&super::assets::DetachablePart>), Without<AnimCoolingFan>>,
+    mut levers_q: Query<(&AnimLever, &mut Transform, Option<&super::assets::DetachablePart>), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>)>,
+    mut needles_q: Query<(&mut AnimGaugeNeedle, &mut Transform, Option<&super::assets::DetachablePart>), (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>)>,
     registry: Res<BukhankaRegistry>,
     harness: Res<Harness>,
     mut vib_q: Query<&mut Transform, (Without<AnimCoolingFan>, Without<AnimSteeringWheel>, Without<AnimLever>, Without<AnimGaugeNeedle>)>,
@@ -764,14 +789,23 @@ fn animate_vehicle_mechanisms(
     if sim.has_v_belt {
         sim.fan_angle += (sim.rpm / 60.0) * std::f32::consts::TAU * 0.45 * dt;
     }
-    for (fan, mut tf) in &mut fan_q {
+    for (fan, mut tf, part) in &mut fan_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         tf.rotation = fan.rest_rotation * Quat::from_rotation_z(sim.fan_angle);
     }
-    for (sw, mut tf) in &mut steer_q {
+    for (sw, mut tf, part) in &mut steer_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         // Blender local +Z shaft axis maps to Bevy local -Y under glTF export_yup=True!
         tf.rotation = sw.rest_rotation * Quat::from_rotation_y(sim.steer_angle * 4.2);
     }
-    for (lv, mut tf) in &mut levers_q {
+    for (lv, mut tf, part) in &mut levers_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         let delta = match lv.kind {
             LeverKind::MainGear => match sim.gear {
                 // Checked against the cab geometry by scripts/blender/phase0b/check_b4.py.
@@ -810,7 +844,10 @@ fn animate_vehicle_mechanisms(
     };
     let wired = sender.is_some_and(|s| harness.made("Conn_FuseBox", s));
     let fuel = if wired { fluids.active_fuel_liters() / fluids.fuel_tank_max } else { 0.0 };
-    for (mut n, mut tf) in &mut needles_q {
+    for (mut n, mut tf, part) in &mut needles_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         let target = gauge_value(n.kind, &sim, fuel);
         n.shown += (target - n.shown) * (dt * GAUGE_SMOOTHING_PER_S).min(1.0);
         tf.rotation = needle_rotation(n.rest_rotation, n.shown);

@@ -8,7 +8,7 @@ use super::engine_sim::EngineSimState;
 use super::flexible_wiring::Harness;
 use super::fluids::VehicleFluids;
 use super::i18n::LocKey;
-use super::inventory::{HandsState, MechanicSfx, PhysicalItem};
+use super::inventory::{HandsState, MechanicSfx};
 
 /// 3-position ignition cylinder state turned via `Part_Switch_IgnitionKey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -522,18 +522,18 @@ pub(crate) fn animate_cab_controls_and_wipers(
     mut cab: ResMut<CabControlsState>,
     sim: Res<EngineSimState>,
     fluids: Res<VehicleFluids>,
-    mut ctrl_q: Query<(&CabControl, &mut Transform)>,
-    mut wiper_q: Query<(&AnimWiper, &mut Transform), (Without<CabControl>, Without<PhysicalItem>)>,
+    mut ctrl_q: Query<(&CabControl, &mut Transform, Option<&DetachablePart>)>,
+    mut wiper_q: Query<(&AnimWiper, &mut Transform, Option<&DetachablePart>), Without<CabControl>>,
     // A cover lying loose is not held down by the latches left on the van.
-    mut hinge_q: Query<(&mut HingePart, &Transform), (Without<CabControl>, Without<AnimWiper>, Without<PhysicalItem>)>,
+    mut hinge_q: Query<(&mut HingePart, &Transform, Option<&DetachablePart>), (Without<CabControl>, Without<AnimWiper>)>,
 ) {
     let dt = time.delta_secs();
     let powered = sim.battery_volts > 9.0 && cab.ignition_pos != IgnitionPos::Off;
 
     // Enforce doghouse latch interlock cleanly: if any latch is still closed, keep cover latched down!
     if !cab.all_doghouse_unlatched() {
-        for (mut h, _) in &mut hinge_q {
-            if h.kind == HingeKind::EngineDoghouse && h.is_open {
+        for (mut h, _, part) in &mut hinge_q {
+            if h.kind == HingeKind::EngineDoghouse && h.is_open && part.is_none_or(|p| p.installed) {
                 h.is_open = false;
             }
         }
@@ -545,13 +545,19 @@ pub(crate) fn animate_cab_controls_and_wipers(
     }
 
     // The spindle axes are in vehicle space, so they go on the left of the rest rotation.
-    for (w, mut tf) in &mut wiper_q {
+    for (w, mut tf, part) in &mut wiper_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         let (axis, sign) = (super::body_layout::wiper_axis(w.is_left), super::body_layout::wiper_sign(w.is_left));
         tf.rotation = Quat::from_axis_angle(axis, sign * cab.wiper_angle) * w.rest_rotation;
     }
 
     // Animate every interactive cab switch, key, choke, valve lever, window crank & latch clip!
-    for (ctrl, mut tf) in &mut ctrl_q {
+    for (ctrl, mut tf, part) in &mut ctrl_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         let (target_pos, target_rot) = match ctrl.kind {
             CabControlKind::IgnitionKey => {
                 let ang = match cab.ignition_pos {
@@ -620,11 +626,14 @@ fn animate_pedals(
     actions: Actions,
     sim: Res<EngineSimState>,
     // A pedal in the hand or on the floor is not moved by the driver's feet.
-    mut pedals_q: Query<(&AnimPedal, &mut Transform), Without<PhysicalItem>>,
+    mut pedals_q: Query<(&AnimPedal, &mut Transform, Option<&DetachablePart>)>,
 ) {
     let dt = time.delta_secs();
     let braking = if sim.driving_mode { actions.value(Action::Brake) } else { 0.0 };
-    for (p, mut tf) in &mut pedals_q {
+    for (p, mut tf, part) in &mut pedals_q {
+        if part.is_some_and(|p| !p.installed) {
+            continue;
+        }
         let press = match p.kind {
             PedalKind::Clutch => sim.clutch,
             PedalKind::Brake => braking,
@@ -639,7 +648,8 @@ fn sync_cab_and_tail_lights(
     cab: Res<CabControlsState>,
     sim: Res<EngineSimState>,
     harness: Res<Harness>,
-    mut cabin_q: Query<&mut PointLight, (With<CabinCeilingLight>, Without<DashBacklightLight>, Without<VehicleTaillightPoint>)>,
+    fitted: Option<Res<super::gearbox_sim::GearboxState>>,
+    mut cabin_q: Query<(&mut PointLight, &Transform), (With<CabinCeilingLight>, Without<DashBacklightLight>, Without<VehicleTaillightPoint>)>,
     mut dash_q: Query<&mut PointLight, (With<DashBacklightLight>, Without<CabinCeilingLight>, Without<VehicleTaillightPoint>)>,
     mut tail_q: Query<(&mut PointLight, &Transform), (With<VehicleTaillightPoint>, Without<CabinCeilingLight>, Without<DashBacklightLight>)>,
     mut spots_q: Query<(&mut SpotLight, &Transform), With<VehicleHeadlightSpot>>,
@@ -648,8 +658,11 @@ fn sync_cab_and_tail_lights(
     let cabin_on = has_12v && cab.cabin_light_on && (cab.ignition_pos != IgnitionPos::Off || true);
     let lights_on = has_12v && sim.headlights_on;
 
-    for mut l in &mut cabin_q {
-        l.intensity = if cabin_on { 180_000.0 } else { 0.0 };
+    // A lamp taken off the van gives no light.
+    let off = |part: &str| fitted.as_ref().is_some_and(|f| f.missing(part));
+    for (mut l, at) in &mut cabin_q {
+        let lamp = if at.translation.z > -0.5 { "Part_Elec_CabinLamp" } else { "Part_Elec_CabinLamp_Rear" };
+        l.intensity = if cabin_on && !off(lamp) { 180_000.0 } else { 0.0 };
     }
     // Gauge cluster glows as soon as the key is turned to ACC/ON (dim) and goes full with headlights.
     let ignition_live = has_12v && cab.ignition_pos != IgnitionPos::Off;
@@ -666,13 +679,18 @@ fn sync_cab_and_tail_lights(
     // the tail lamp wire "L" to -X.
     let wired = |plug: &str| harness.made("Conn_FuseBox", plug);
     for (mut l, at) in &mut tail_q {
-        let plug = if at.translation.x < 0.0 { "Conn_Taillight_L" } else { "Conn_Taillight_R" };
-        l.intensity = if lights_on && wired(plug) { 55_000.0 } else { 0.0 };
+        let (plug, lamp) = if at.translation.x < 0.0 {
+            ("Conn_Taillight_L", "Part_Body_Taillight_L")
+        } else {
+            ("Conn_Taillight_R", "Part_Body_Taillight_R")
+        };
+        l.intensity = if lights_on && wired(plug) && !off(lamp) { 55_000.0 } else { 0.0 };
     }
     // Keep SpotLight synced cleanly when battery voltage sags or ignition cuts out.
     for (mut s, at) in &mut spots_q {
-        let plug = if at.translation.x > 0.0 { "Conn_Headlight_L" } else { "Conn_Headlight_R" };
-        s.intensity = if lights_on && wired(plug) { 420_000.0 } else { 0.0 };
+        let (plug, side) = if at.translation.x > 0.0 { ("Conn_Headlight_L", "L") } else { ("Conn_Headlight_R", "R") };
+        let dark = off(&format!("Part_Body_Headlight_{side}")) || off(&format!("Part_UMZ417_HeadlightBulb_{side}"));
+        s.intensity = if lights_on && wired(plug) && !dark { 420_000.0 } else { 0.0 };
     }
 }
 

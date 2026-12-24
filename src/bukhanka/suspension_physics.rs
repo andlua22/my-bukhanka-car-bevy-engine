@@ -203,10 +203,12 @@ fn step_dynamic_suspension_and_tires(
     // Speed-sensitive steering (32° low speed -> 16° at highway speed) + flat-tire pull & shake!
     let speed_abs = lin_vel.dot(fwd).abs();
     let max_steer = (0.56 - (speed_abs / 22.0) * 0.28).clamp(0.26, 0.56);
+    let wheel_on = gearbox.as_ref().is_none_or(|g| !g.missing(super::engine_sim::STEERING_WHEEL));
     let steer_target = if sim.driving_mode {
         let held = |action| f32::from(u8::from(actions.pressed(action)));
         // Left is positive; the stick's right is +x.
         let turn = held(Action::SteerLeft) - held(Action::SteerRight) - actions.left_stick().x;
+        let turn = if wheel_on { turn } else { 0.0 };
         let s = max_steer * turn.clamp(-1.0, 1.0);
         (s + tires.steering_pull + tires.steering_shake).clamp(-0.60, 0.60)
     } else {

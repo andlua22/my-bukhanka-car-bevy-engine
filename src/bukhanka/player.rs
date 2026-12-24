@@ -1115,16 +1115,40 @@ fn update_interaction_raycast(
             .and_then(|part| rq.parts_q.get(part).ok())
             .is_some_and(|(p, _)| p.installed && super::inventory::is_sealed_glass(&p.name))
     };
+    // The lamps sit inside the body's boxes too: whoever stands beyond that end of the van means
+    // the lamp, or the empty place for it.
+    let ahead = cam_local.z > layout::OUTSIDE_FRONT_Z;
+    let astern = cam_local.z < layout::OUTSIDE_REAR_Z;
+    let lamp_seen = |name: &str| {
+        let front = ["Part_Body_Headlight_", "Part_UMZ417_HeadlightBulb_", "Part_Body_TurnSignal_"];
+        (ahead && front.iter().any(|p| name.starts_with(p))) || (astern && name.starts_with("Part_Body_Taillight_"))
+    };
+    let is_lamp = |e: Entity| {
+        rq.asm_q.get(e).is_ok_and(|a| lamp_seen(&a.part_name))
+            || part_of(e)
+                .and_then(|part| rq.parts_q.get(part).ok())
+                .is_some_and(|(p, _)| p.installed && lamp_seen(&p.name))
+    };
+    // Its floor is one slab, laid over what hangs under it: from below or from the pit the running
+    // gear, the drivetrain and the engine are meant.
+    let from_below = !sim.driving_mode && in_pit_or_under;
+    let hangs_under = |e: Entity| {
+        use super::assets::VehicleModule::{EngineUmz417, FrameSuspension, TransmissionDrivetrain};
+        from_below
+            && part_of(e).and_then(|part| rq.parts_q.get(part).ok()).is_some_and(|(p, _)| {
+                p.installed && matches!(p.module, FrameSuspension | EngineUmz417 | TransmissionDrivetrain)
+            })
+    };
     let first_hit = all_hits.first().map(|first| {
         all_hits
             .iter()
             .map(|h| h.entity)
             .find(|&e| !is_chassis(e))
-            .filter(|&e| is_pane(e))
+            .filter(|&e| is_pane(e) || is_lamp(e) || hangs_under(e))
             .unwrap_or(first.entity)
     });
 
-    // The frame's proxy is one box round the whole engine, and the block's one round all that is
+    // The frame runs across the engine, and the block's proxy is one box round all that is
     // bolted to it: with the engine bay open or from below, what is behind them is meant.
     let mounted_name = |e: Entity| {
         part_of(e)
@@ -1132,6 +1156,23 @@ fn update_interaction_raycast(
             .filter(|(p, _)| p.installed)
             .map(|(p, _)| p.name.as_str())
     };
+    // From under the van the boxes of the axles, the leaf springs and the tail pipe, and the
+    // frame itself, cover the shocks: a shock further along the ray is meant.
+    let first_hit = first_hit.map(|first| {
+        let covers = mounted_name(first).is_some_and(|n| {
+            matches!(n, "Part_Frame_Ladder" | "Part_Drive_Tailpipe" | "Part_Drive_Muffler")
+                || n.starts_with("Part_Axle_")
+                || n.starts_with("Part_Susp_LeafSpring_")
+        });
+        if sim.driving_mode || !in_pit_or_under || !covers {
+            return first;
+        }
+        all_hits
+            .iter()
+            .map(|h| h.entity)
+            .find(|&e| mounted_name(e).is_some_and(|n| n.starts_with("Part_Susp_Shock_")))
+            .unwrap_or(first)
+    });
     let engine_in_reach = !sim.driving_mode && (in_pit_or_under || (doghouse_accessible && !outside_closed_sides));
     let first_hit = first_hit.map(|first| {
         if !engine_in_reach || !matches!(mounted_name(first), Some("Part_Frame_Ladder" | ENGINE_BLOCK)) {
@@ -1711,7 +1752,11 @@ fn update_interaction_raycast(
                 return;
             }
             if let Some((hover_hint, _)) = super::inventory::structural_part_hint(&part.name) {
-                *target = InteractionTarget { info: vec![hover_hint], ..base };
+                let mut info = vec![hover_hint];
+                if part.name == "Part_Frame_Ladder" {
+                    info.push(super::gearbox_sim::frame_carries(rq.parts_q.iter().map(|(p, _)| p), 5));
+                }
+                *target = InteractionTarget { info, ..base };
                 return;
             }
             if part.installed && super::inventory::is_sealed_glass(&part.name) {

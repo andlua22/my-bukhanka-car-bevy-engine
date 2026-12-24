@@ -840,7 +840,9 @@ pub(crate) fn on_module_scene_ready(
             let is_hollow_blocker = n == "Col_Body_MainShell";
             // The windscreen is picked by its triangles: its bowed glass leaves the space behind it
             // free, a hull would not.
-            if !is_hollow_blocker && n != "Col_Body_Windshield" {
+            // The frame's proxy is one box round the whole ladder and everything inside it, so the
+            // frame is picked by its triangles too: what shows between its rails can be reached.
+            if !is_hollow_blocker && n != "Col_Body_Windshield" && n != "Col_Frame_Ladder" {
                 if let Some(collider) = build_convex_collider(ent, &children_q, &mesh_q, &meshes) {
                     // Sensor without nested RigidBody so child Col_* move rigidly with dynamic BukhankaRoot
                     // for raycast picking WITHOUT dragging on the floor or fighting parent physics!
@@ -917,6 +919,7 @@ pub(crate) fn on_module_scene_ready(
                 chs.iter().any(|c| names_q.get(c).is_ok_and(|cn| cn.as_str().starts_with("Col_")))
             });
             if (n == "Part_Body_Windshield"
+                || PICKED_BY_SHAPE.contains(&n)
                 || (!has_proxy && (n == "Part_Body_FoldingTable" || n.starts_with("Part_Door_Glass_"))))
                 && let Some(collider) = build_mesh_collider(ent, n, &children_q, &names_q, &mesh_q, &meshes)
             {
@@ -1101,6 +1104,19 @@ fn part_bounds_center(
     }
     (lo.x <= hi.x).then(|| (lo + hi) * 0.5)
 }
+
+/// Parts whose `Col_*` box leaves much of them out, or, for the frame, covers far more than it:
+/// the crosshair also takes them by their triangles.
+const PICKED_BY_SHAPE: &[&str] = &[
+    "Part_Frame_Ladder",
+    "Part_Drive_ShiftLinkage",
+    "Part_Drive_GearLever",
+    "Part_Drive_TransferLever_4WD",
+    "Part_Drive_TransferLever_LowRange",
+    "Part_Body_SteeringColumn",
+    "Part_Body_RadiatorShroud",
+    "Part_Body_Bumper_Front",
+];
 
 /// Triangle collider from all primitives of a part, which the glTF loader names `<part>.<material>`.
 fn build_mesh_collider(
