@@ -42,6 +42,14 @@ TAKES_IN_FILES = {
 # The crates of the standard library that are not of its own tree, as far as a program links them.
 # `getopts` serves the test harness and `rustc-literal-escaper` the compiler's macros.
 STD_NOT_LINKED = {"getopts", "rustc-literal-escaper"}
+# Words that a licence's text holds, for the packages that need several licences at once: each part
+# of such a list must be among the texts given.
+WORDS_OF = {
+    "Apache-2.0": "Apache License",
+    "MIT": "Permission is hereby granted, free of charge",
+    "Unicode-3.0": "UNICODE LICENSE V3",
+    "Zlib": "This software is provided 'as-is'",
+}
 
 
 def stop(why):
@@ -60,6 +68,16 @@ def read(path):
         stop(f"there is no {path}")
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip("\n")
+
+
+def section(source, heading):
+    """One part of a crate's `//!` documentation, from its heading to the next."""
+    lines = [line.removeprefix("//!").removeprefix(" ") for line in source.split("\n") if line.startswith("//!")]
+    if heading not in lines:
+        stop(f"there is no {heading!r} in the documentation")
+    start = lines.index(heading)
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("# ")), len(lines))
+    return "\n".join(lines[start:end]).strip("\n")
 
 
 def linked(target):
@@ -81,6 +99,20 @@ def either(expression):
     if " AND " in expression or " WITH " in expression or "(" in expression:
         return expression
     return " OR ".join(sorted(re.split(r" OR |\s*/\s*", expression)))
+
+
+def required(expression):
+    """The parts of an `AND` list, each as the licences that serve for it."""
+    parts, depth, part = [], 0, []
+    for word in expression.split():
+        depth += word.count("(") - word.count(")")
+        if word == "AND" and not depth:
+            parts.append(part)
+            part = []
+        else:
+            part.append(word.strip("()"))
+    parts.append(part)
+    return [[word for word in part if word != "OR"] for part in parts] if len(parts) > 1 else []
 
 
 def licence_files(folder, named):
@@ -175,8 +207,10 @@ def main():
         licence = either(package["license"])
         if not licence and not package["license_file"]:
             stop(f"{name} {version} states no licence")
-        numbers = [texts.add(f"{name} {version}", path.name, read(path))
-                   for path in licence_files(folder, package["license_file"])]
+        own = [(path.name, read(path)) for path in licence_files(folder, package["license_file"])]
+        if name == "bevy_mikktspace":
+            own.append(("header of src/lib.rs", section(read(folder / "src" / "lib.rs"), "# Copyright")))
+        numbers = [texts.add(f"{name} {version}", label, text) for label, text in own]
         if not numbers:
             if "Apache-2.0" in licence:
                 numbers = [texts.add(f"{name} {version}", "no licence file in the package: the standard "
@@ -186,6 +220,10 @@ def main():
                                      read(TEXTS / "taffy-LICENSE.txt"))]
             else:
                 stop(f"{name} {version} ({licence}) has no licence file and there is no rule for it")
+        given = " ".join(" ".join(text.split()) for _, text in own)
+        for choice in required(licence or ""):
+            if not any(one in WORDS_OF and WORDS_OF[one] in given for one in choice):
+                stop(f"{name} {version} ({licence}): no text of {' or '.join(choice)} is among its files")
         authors = ", ".join(package["authors"])
         rows.append(("crate", marks(key), name, version, licence or "see its file"))
         index.append((f"{name} {version}", licence, numbers, authors))

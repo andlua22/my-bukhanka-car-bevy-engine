@@ -85,7 +85,14 @@ fn the_licence_file_names_every_part_and_says_where_mpl_source_is() {
     for e in mpl {
         assert!(texts.contains(&format!("https://crates.io/crates/{}/{}\n", e.name, e.version)), "{}", e.name);
     }
-    for words in ["SIL OPEN FONT LICENSE", "UNICODE LICENSE V3", "Mozilla Public License Version 2.0", "Copyright (c) 2026 Nilbong"] {
+    for words in [
+        "SIL OPEN FONT LICENSE",
+        "UNICODE LICENSE V3",
+        "Mozilla Public License Version 2.0",
+        "Copyright (c) 2026 Nilbong",
+        // bevy_mikktspace's Zlib part, which is in no licence file of its package.
+        "Copyright (C) 2011 by Morten S. Mikkelsen",
+    ] {
         assert!(texts.contains(words), "no {words:?}");
     }
 }
