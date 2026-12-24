@@ -1,12 +1,14 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load|window|boot]`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load|window|boot|panic]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
 //! `save` changes the settings and quits; `load`, run next, finds them after the restart. Both use
 //! the game's own settings file and save slot under `XDG_DATA_HOME`; the other parts keep theirs in
 //! `OUT_DIR`. A new game is written to its slot, so no part may be left with the player's own.
+//! `panic` panics on purpose in play, so that `panic.log` under `XDG_DATA_HOME` can be read: it is
+//! to end with exit code 101.
 
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
@@ -184,6 +186,11 @@ fn main() {
             let _ = std::fs::remove_file(path);
             let _ = std::fs::remove_file(path.with_extension("ron.bak"));
         }
+    }
+    if part == "panic" {
+        // As `main` does it, into the probe's own folder.
+        own_folder::claim(SaveSlot::default().0.as_deref());
+        my_golf_4_car::bukhanka::panic_log::install(my_golf_4_car::bukhanka::panic_log::usual_dir());
     }
     let mut app = App::new();
     app.insert_resource(file);
@@ -734,6 +741,14 @@ fn script(out: &str, part: &str) -> Vec<Step> {
         s.push(Step::Seconds(WARMUP_S));
         s.extend(if part == "save" { settings::change_all() } else { settings::after_a_restart() });
         s.extend(quit());
+        return s;
+    }
+    if part == "panic" {
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        s.extend(click(LocKey::MenuNewGame, true));
+        s.extend([until_state(AppState::InGame), Step::Seconds(3.0), game_is_on()]);
+        s.push(act(|_| panic!("QA: a panic on purpose, {} m up", 3)));
         return s;
     }
     if matches!(part, "window" | "boot") {

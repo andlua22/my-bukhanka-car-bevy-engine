@@ -25,6 +25,7 @@ pub mod messages;
 pub mod mud;
 pub mod climate;
 pub mod orders;
+pub mod panic_log;
 pub mod particles;
 pub mod part_spec;
 pub mod player;
