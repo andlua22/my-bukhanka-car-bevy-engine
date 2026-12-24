@@ -32,6 +32,7 @@ pub enum Control {
     Taa,
     Fog,
     Shadows,
+    LowGraphics,
     Fullscreen,
     Vsync,
     Fov,
@@ -140,6 +141,7 @@ fn flag(
         Control::Taa => settings.taa,
         Control::Fog => settings.fog.unwrap_or(atmos.fog_enabled),
         Control::Shadows => settings.shadows,
+        Control::LowGraphics => settings.low_graphics,
         Control::Fullscreen => settings.fullscreen,
         Control::Vsync => settings.vsync,
         Control::InvertY => settings.invert_y,
@@ -215,6 +217,7 @@ fn check(parent: &mut ChildSpawnerCommands, fonts: &Fonts, label: LocKey, contro
                 Control::Taa => settings.taa = on,
                 Control::Fog => settings.fog = Some(on),
                 Control::Shadows => settings.shadows = on,
+                Control::LowGraphics => settings.set_low_graphics(on),
                 Control::Fullscreen => settings.fullscreen = on,
                 Control::Vsync => settings.vsync = on,
                 Control::InvertY => settings.invert_y = on,
@@ -307,6 +310,7 @@ fn fill(
                             check(row, &fonts, label, control, on(control));
                         }
                     });
+                    check(card, &fonts, LocKey::SettingsLowGraphics, Control::LowGraphics, on(Control::LowGraphics));
                     card.spawn(folding()).with_children(|row| {
                         for (label, control) in
                             [(LocKey::SettingsFullscreen, Control::Fullscreen), (LocKey::SettingsVsync, Control::Vsync)]

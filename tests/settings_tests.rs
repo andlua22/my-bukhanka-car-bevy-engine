@@ -5,11 +5,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
+use my_golf_4_car::bukhanka::environment::{LAMP_SHADOW_PX, SUN_SHADOW_PX};
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
 use my_golf_4_car::bukhanka::input::{Action, Bindings, Input};
 use my_golf_4_car::bukhanka::player::LookCaptureState;
@@ -59,6 +61,7 @@ fn changed() -> GameSettings {
         taa: false,
         fog: Some(true),
         shadows: false,
+        low_graphics: true,
         fullscreen: true,
         vsync: false,
         fov_deg: 91.0,
@@ -385,4 +388,54 @@ fn settings_read_from_a_file_reach_the_window_at_the_start() {
 fn an_older_file_leaves_the_window_as_it_was() {
     let old = GameSettings::from_ron("(language: En, taa: false)").unwrap();
     assert_eq!((old.fullscreen, old.vsync), (false, true));
+}
+
+/// Knobs are global: this is the only test that turns the ones of the lower graphics.
+#[test]
+fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(SettingsFile(None))
+        .insert_resource(AtmosControlState::default())
+        .insert_resource(Loc::default())
+        .insert_resource(LookCaptureState::default())
+        .insert_resource(DirectionalLightShadowMap { size: SUN_SHADOW_PX })
+        .insert_resource(PointLightShadowMap { size: LAMP_SHADOW_PX })
+        .add_plugins(SettingsPlugin);
+    knobs::set("clouds.quality", Some(2.0));
+    knobs::set("shadows.cascades", Some(4.0));
+    knobs::set("shafts.enabled", None);
+    let held = |app: &App| {
+        (
+            knobs::get("shafts.enabled", 1.0),
+            knobs::get("clouds.quality", 2.0),
+            knobs::get("shadows.cascades", 4.0),
+            app.world().resource::<DirectionalLightShadowMap>().size,
+            app.world().resource::<PointLightShadowMap>().size,
+        )
+    };
+    app.update();
+    assert_eq!(held(&app), (1.0, 2.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX), "the usual graphics touches nothing");
+
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    assert_eq!(held(&app), (0.0, 1.0, 2.0, SUN_SHADOW_PX / 2, LAMP_SHADOW_PX / 2));
+    assert_eq!(settings(&mut app).ssao, Some(false));
+    assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
+    // A look loaded over it, or the editor, does not undo it.
+    knobs::set("clouds.quality", Some(3.0));
+    frames(&mut app, 1);
+    assert_eq!(knobs::get("clouds.quality", 2.0), 1.0);
+
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!(held(&app), (1.0, 3.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX));
+    assert!(!knobs::is_set("shafts.enabled"), "what was unset is unset again");
+    assert_eq!(knobs::get("ssao.enabled", 0.0), 1.0);
+
+    // Clouds already off stay off.
+    knobs::set("clouds.quality", Some(0.0));
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    assert_eq!(knobs::get("clouds.quality", 2.0), 0.0);
 }

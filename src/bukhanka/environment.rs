@@ -16,6 +16,10 @@ use bevy_atmos::wet::{Wet, WetMaterial};
 use super::i18n::LocKey;
 use super::surface::SurfaceState;
 
+/// The sides of the sun's and of a lamp's shadow map, in texels. The lower graphics halves them.
+pub const SUN_SHADOW_PX: usize = 4096;
+pub const LAMP_SHADOW_PX: usize = 2048;
+
 /// `Garage_PartsShelf` boards and their posts on the right wall. `shelf_items` lays the spares on them.
 pub const SHELF_SIZE: Vec3 = Vec3::new(0.68, 0.04, 3.8);
 pub const SHELF_CENTRE_XZ: Vec2 = Vec2::new(4.42, -1.0);
@@ -227,8 +231,8 @@ pub struct EnvironmentPlugin;
 
 impl Plugin for EnvironmentPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(DirectionalLightShadowMap { size: 4096 })
-            .insert_resource(PointLightShadowMap { size: 2048 })
+        app.insert_resource(DirectionalLightShadowMap { size: SUN_SHADOW_PX })
+            .insert_resource(PointLightShadowMap { size: LAMP_SHADOW_PX })
             .insert_resource(GlobalAmbientLight {
                 color: Color::srgb(0.74, 0.80, 0.88),
                 brightness: 95.0,
@@ -1332,8 +1336,6 @@ fn setup_garage_and_yard(
                 label,
                 occupied: None,
             },
-            Mesh3d(meshes.add(Torus::new(0.012, 0.04))),
-            MeshMaterial3d(pit_curb_mat.clone()),
             RigidBody::Static,
             Sensor,
             lamp_hook_collider(),

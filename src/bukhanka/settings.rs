@@ -9,17 +9,18 @@ use std::{env, fs};
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::app::OnAppExitSystems;
+use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap};
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
-use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
+use bevy_atmos::{AtmosLevel, AtmosSettings, LookSet, knobs};
 use serde::{Deserialize, Serialize};
 
 use super::atmos_weather::{
     AtmosControlState, WeatherPreset, apply_weather_preset, restore_look, set_contact_shadows, set_fog,
     set_hour, sync_controls_to_atmos,
 };
-use super::environment::ShopLampLight;
+use super::environment::{LAMP_SHADOW_PX, SUN_SHADOW_PX, ShopLampLight};
 use super::i18n::{Lang, Loc};
 use super::input::Bindings;
 use super::player::{LookCaptureState, PlayerCamera};
@@ -63,6 +64,9 @@ pub struct GameSettings {
     /// `None`: as the look has it.
     pub fog: Option<bool>,
     pub shadows: bool,
+    /// A cheaper picture: no shafts of light in the air, smaller shadow maps and fewer of them for
+    /// the sun, rougher clouds. Choosing it turns the occlusion off too (`set_low_graphics`).
+    pub low_graphics: bool,
     /// Borderless over the monitor the window is on; otherwise a window.
     pub fullscreen: bool,
     /// Frames wait for the screen.
@@ -89,6 +93,7 @@ impl Default for GameSettings {
             taa: true,
             fog: None,
             shadows: true,
+            low_graphics: false,
             fullscreen: false,
             vsync: true,
             fov_deg: LookCaptureState::default().base_fov_deg,
@@ -104,6 +109,12 @@ impl Default for GameSettings {
 }
 
 impl GameSettings {
+    /// The preset also turns a switch the player sees and may turn again.
+    pub fn set_low_graphics(&mut self, on: bool) {
+        self.low_graphics = on;
+        self.ssao = Some(!on);
+    }
+
     pub fn choose_hour(&mut self, hour: f32) {
         self.hour = Some(hour);
         self.picks[0] += 1;
@@ -282,7 +293,9 @@ impl Plugin for SettingsPlugin {
             .add_systems(
                 Update,
                 (apply.before(sync_controls_to_atmos), show_window).run_if(resource_changed::<GameSettings>),
-            );
+            )
+            // Every frame: a look loaded or the editor's turn would otherwise undo it.
+            .add_systems(Update, hold_low_graphics.before(LookSet));
     }
 }
 
@@ -307,6 +320,42 @@ pub fn show_window(
     }
     if now.1 != was.1 {
         window.present_mode = if now.1 { PresentMode::Fifo } else { PresentMode::AutoNoVsync };
+    }
+}
+
+/// What the lower graphics holds down, each knob and the most it may be.
+const LOW_KNOBS: [(&str, f32); 3] = [("shafts.enabled", 0.0), ("clouds.quality", 1.0), ("shadows.cascades", 2.0)];
+
+/// Holds the knobs of `LOW_KNOBS` and the size of the shadow maps down while the lower graphics is
+/// chosen, and puts back what was there when it no longer is.
+fn hold_low_graphics(
+    settings: Res<GameSettings>,
+    // What each knob was before it was held, `None` inside for one that was unset.
+    mut held: Local<[Option<Option<f32>>; LOW_KNOBS.len()]>,
+    sun_maps: Option<ResMut<DirectionalLightShadowMap>>,
+    lamp_maps: Option<ResMut<PointLightShadowMap>>,
+) {
+    let low = settings.low_graphics;
+    for ((name, most), held) in LOW_KNOBS.into_iter().zip(held.iter_mut()) {
+        if !low {
+            if let Some(was) = held.take() {
+                knobs::set(name, was);
+            }
+        } else if !knobs::is_set(name) || knobs::get(name, most) > most {
+            *held = Some(knobs::is_set(name).then(|| knobs::get(name, most)));
+            knobs::set(name, Some(most));
+        }
+    }
+    let smaller = |usual: usize| if low { usual / 2 } else { usual };
+    if let Some(mut maps) = sun_maps
+        && maps.size != smaller(SUN_SHADOW_PX)
+    {
+        maps.size = smaller(SUN_SHADOW_PX);
+    }
+    if let Some(mut maps) = lamp_maps
+        && maps.size != smaller(LAMP_SHADOW_PX)
+    {
+        maps.size = smaller(LAMP_SHADOW_PX);
     }
 }
 

@@ -771,6 +771,7 @@ loc_keys!(
     SettingsTaa,
     SettingsFog,
     SettingsShadows,
+    SettingsLowGraphics,
     SettingsFullscreen,
     SettingsVsync,
     SettingsFov,

@@ -749,6 +749,7 @@
         "SettingsTaa": "TAA",
         "SettingsFog": "Fog",
         "SettingsShadows": "Shadows",
+        "SettingsLowGraphics": "Lower graphics",
         "SettingsFullscreen": "Full screen",
         "SettingsVsync": "Vertical sync",
         "SettingsFov": "Field of view",
