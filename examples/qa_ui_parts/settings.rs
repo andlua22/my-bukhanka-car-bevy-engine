@@ -298,7 +298,7 @@ fn time_and_weather() -> Vec<Step> {
 }
 
 /// Every widget on screen that keys can use, found by walking with the arrows from `start`.
-fn walk(what: &'static str, start: impl Fn(&mut World) -> Option<Entity> + Send + Sync + 'static) -> Step {
+pub fn walk(what: &'static str, start: impl Fn(&mut World) -> Option<Entity> + Send + Sync + 'static) -> Step {
     const KEYS: [KeyCode; 4] = [KeyCode::ArrowUp, KeyCode::ArrowDown, KeyCode::ArrowLeft, KeyCode::ArrowRight];
     let mut queue: VecDeque<(Entity, usize)> = VecDeque::new();
     let mut seen: Vec<Entity> = Vec::new();

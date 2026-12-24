@@ -23,7 +23,7 @@ use my_golf_4_car::bukhanka::ui::tabs::map::SeenHazards;
 use super::hud::{Thing, aim, find, teleport};
 use super::{Log, Step, act, check, click, connect_a_pad, expect_focus, key, pad, pictures, resize, shot, speak};
 
-fn expect_tab(want: Option<Tab>, how: &'static str) -> Step {
+pub fn expect_tab(want: Option<Tab>, how: &'static str) -> Step {
     act(move |world| {
         let play = world.get_resource::<State<PlayState>>().map(|s| *s.get());
         let pages: Vec<Tab> = world.query::<&Page>().iter(world).map(|p| p.0).collect();

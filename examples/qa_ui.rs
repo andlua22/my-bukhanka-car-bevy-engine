@@ -11,6 +11,8 @@
 mod hud;
 #[path = "qa_ui_parts/settings.rs"]
 mod settings;
+#[path = "qa_ui_parts/sizes.rs"]
+mod sizes;
 #[path = "qa_ui_parts/tabs.rs"]
 mod tabs;
 
@@ -680,6 +682,14 @@ fn script(out: &str, part: &str) -> Vec<Step> {
             s.extend(key(KeyCode::Escape));
             s.push(Step::Frames(6));
         }
+        s.extend(quit());
+        return s;
+    }
+    if part == "sizes" {
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        s.extend(sizes::script(slot));
+        s.extend(back_to_the_menu());
         s.extend(quit());
         return s;
     }
