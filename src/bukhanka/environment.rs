@@ -1049,7 +1049,8 @@ fn setup_garage_and_yard(
                 p.spawn((
                     Mesh3d(meshes.add(with_tangents(Cuboid::new(gate_w, gate_h, 0.07)))),
                     MeshMaterial3d(gate_mat.clone()),
-                    RigidBody::Static,
+                    // No body of its own: a collider alone follows the gate. With one, physics
+                    // wrote its pose back into the swinging parent and left it skewed.
                     Collider::cuboid(gate_w, gate_h, 0.07),
                     Transform::from_xyz(sign * gate_w * 0.5, gate_h * 0.5 + 0.02, 0.0),
                 ));
@@ -1524,6 +1525,58 @@ mod tests {
             .add_systems(Startup, setup_garage_and_yard);
         app.update();
         app
+    }
+
+    #[test]
+    fn a_gate_swung_shut_has_its_panel_square_in_it_and_solid() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, AssetPlugin::default(), PhysicsPlugins::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<WetMaterial>()
+            .init_asset::<WorldAsset>()
+            .insert_resource(MudPatchZones::default())
+            // Several frames to a physics tick, as on a fast screen.
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1.0 / 240.0)))
+            .add_systems(Startup, setup_garage_and_yard)
+            .add_systems(Update, animate_garage_gates);
+        app.finish();
+        app.cleanup();
+        app.update();
+        // Out through the left gate's doorway, from inside.
+        let ahead = |app: &mut App| {
+            app.world_mut()
+                .run_system_once(|space: SpatialQuery| {
+                    let from = Vec3::new(-1.0, 2.2, 4.0);
+                    space.cast_ray(from, Dir3::Z, 3.0, true, &SpatialQueryFilter::default()).map(|hit| hit.distance)
+                })
+                .unwrap()
+        };
+        for open in [false, true, false] {
+            let world = app.world_mut();
+            for mut gate in world.query::<&mut GarageGate>().iter_mut(world) {
+                gate.is_open = open;
+            }
+            for _ in 0..240 * 4 {
+                app.update();
+            }
+            let world = app.world_mut();
+            let mut panels = world.query::<(&ChildOf, &Transform, &Collider)>();
+            let gates: Vec<_> = panels
+                .iter(world)
+                .filter(|(of, ..)| world.get::<GarageGate>(of.parent()).is_some())
+                .map(|(_, at, _)| *at)
+                .collect();
+            assert_eq!(gates.len(), 2);
+            for at in gates {
+                assert!(at.rotation.angle_between(Quat::IDENTITY) < 1e-3, "open {open}: {at:?}");
+                assert!((at.translation.x.abs() - 1.065).abs() < 1e-3 && at.translation.z.abs() < 1e-3, "open {open}: {at:?}");
+            }
+            let hit = ahead(&mut app);
+            assert_eq!(hit.is_some_and(|d| (d - 0.885).abs() < 0.01), !open, "open {open}: {hit:?}");
+        }
     }
 
     #[test]
