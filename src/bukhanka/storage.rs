@@ -171,8 +171,9 @@ pub fn tuck_away(
     children_q: Query<&Children>,
     solid_q: Query<(), (With<Collider>, Without<ColliderDisabled>)>,
 ) {
+    let put_away = |item: Option<&PhysicalItem>| item.is_some_and(|i| i.stowed_in.is_some() || i.hung_on.is_some());
     for (entity, item, tucked) in &items {
-        let away = item.is_some_and(|i| i.stowed_in.is_some() || i.hung_on.is_some()) || hands.worn_backpack == Some(entity);
+        let away = put_away(item) || hands.worn_backpack == Some(entity);
         match (away, tucked) {
             (true, None) => {
                 let mut off = Vec::new();
@@ -182,7 +183,11 @@ pub fn tuck_away(
                         off.push(e);
                         commands.entity(e).insert(ColliderDisabled);
                     }
-                    stack.extend(children_q.get(e).into_iter().flat_map(|c| c.iter()));
+                    // What is packed in it switches its own off and on. Listed here too (a load
+                    // packs a bag and puts it on at once), it would be solid again when the bag
+                    // comes off, still in it.
+                    let children = children_q.get(e).into_iter().flat_map(|c| c.iter());
+                    stack.extend(children.filter(|&c| !items.get(c).is_ok_and(|(_, item, _)| put_away(item))));
                 }
                 commands.entity(entity).insert(Tucked(off));
             }
@@ -196,5 +201,40 @@ pub fn tuck_away(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thing(stowed_in: Option<Entity>) -> PhysicalItem {
+        PhysicalItem {
+            label: "thing".to_owned(),
+            kind: WorkshopKind::Pliers,
+            weight_kg: 1.0,
+            volume_l: 1.0,
+            size: ItemSizeClass::Small,
+            stowed_in,
+            hung_on: None,
+        }
+    }
+
+    #[test]
+    fn what_is_packed_stays_off_when_the_bag_it_went_on_with_is_taken_off() {
+        let mut app = App::new();
+        app.init_resource::<HandsState>().add_systems(Update, tuck_away);
+        let world = app.world_mut();
+        let bag = world.spawn((thing(None), Collider::cuboid(0.3, 0.4, 0.2))).id();
+        let packed = world.spawn((thing(Some(bag)), Collider::cuboid(0.1, 0.1, 0.1), ChildOf(bag))).id();
+        // A load packs the bag and puts it on at once.
+        world.resource_mut::<HandsState>().worn_backpack = Some(bag);
+        app.update();
+        let off = |app: &App, e| app.world().get::<ColliderDisabled>(e).is_some();
+        assert!(off(&app, bag) && off(&app, packed));
+        app.world_mut().resource_mut::<HandsState>().worn_backpack = None;
+        app.update();
+        assert!(!off(&app, bag));
+        assert!(off(&app, packed), "still in the bag, and solid again");
     }
 }
