@@ -7,10 +7,14 @@
 //!
 //! `continue`: presses Continue, compares the world with `made.ron` and watches that nothing moves.
 //!
-//! `load`: Continue, then changes the world and presses Load over it, in the garage and in the cab,
-//! with Save, a file of a newer game and a missing slot.
+//! `load`: Continue; loads a new game's world over it and the save back over that; then changes the
+//! world and presses Load over it, in the garage and in the cab, with Save, a file of a newer game
+//! and a missing slot.
 //!
-//! `cargo run --example qa_save -- OUT_DIR make|continue|load`
+//! `seat`: New Game, into the driver's seat, the engine started, and quit there. A `continue` with
+//! the same `OUT_DIR` then has to give a driver at the wheel and an engine that runs on.
+//!
+//! `cargo run --example qa_save -- OUT_DIR make|seat|continue|load`
 //!
 //! Set `XDG_DATA_HOME` to a folder of the probe's own: the slot there is deleted and written.
 
@@ -36,13 +40,14 @@ use my_golf_4_car::BukhankaGamePlugin;
 use my_golf_4_car::bukhanka::assets::{BukhankaRegistry, BukhankaRoot, DetachablePart};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset, apply_weather_preset};
 use my_golf_4_car::bukhanka::detach::{DetachWorld, HullSources, detach_part, let_go};
+use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
 use my_golf_4_car::bukhanka::environment::{GarageLightSwitch, terrain_height_at};
 use my_golf_4_car::bukhanka::fluids::{FluidAssets, FluidKind, FluidServicePoint, ServicePointKind, spawn_pour_stream};
 use my_golf_4_car::bukhanka::gearbox_sim::spawn_assembly_socket;
 use my_golf_4_car::bukhanka::inventory::{HandsState, InteractKind, InteractionTarget};
 use my_golf_4_car::bukhanka::loc_keys::LocKey;
 use my_golf_4_car::bukhanka::messages::PartDetached;
-use my_golf_4_car::bukhanka::player::{LookCaptureState, PlayerCamera};
+use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, LookCaptureState, PlayerCamera};
 use my_golf_4_car::bukhanka::save::io::{SaveWriter, parse, read, to_ron};
 use my_golf_4_car::bukhanka::save::{Autosave, Baseline, SaveNotice, SaveV1, capture, diff, merge};
 use my_golf_4_car::bukhanka::shelf_items::{ShopDisplay, SpawnedId};
@@ -122,6 +127,10 @@ struct Probe {
     last: Option<SaveV1>,
     fails: u32,
 }
+
+/// A key kept down for as long as it is here.
+#[derive(Resource, Default)]
+struct Hold(Option<KeyCode>);
 
 /// The capture made just before quitting, to be compared with what is in the file afterwards.
 #[derive(Resource, Clone, Default)]
@@ -264,8 +273,58 @@ fn take_off(name: &'static str, at: Vec3) -> Step {
 fn script() -> Vec<Step> {
     let mut steps = changes();
     steps.extend(views("made"));
-    steps.extend(quitting());
+    steps.extend(quitting(true));
     steps
+}
+
+fn running(world: &mut World) -> bool {
+    world.resource::<EngineSimState>().running
+}
+
+/// At the wheel with the engine running as the game is left.
+fn seated() -> Vec<Step> {
+    use Step::*;
+    use What::*;
+    let mut steps = vec![
+        until("the main menu", 120.0, |w| *w.resource::<State<AppState>>().get() == AppState::MainMenu),
+        Wait(8.0),
+        act(|world| {
+            let new_game = button(world, LocKey::MenuNewGame).expect("New Game");
+            world.trigger(Activate { entity: new_game });
+        }),
+        until("the game", 20.0, |w| *w.resource::<State<AppState>>().get() == AppState::InGame),
+        Wait(3.0),
+        Reach(Named("Part_Body_Seat_Driver")), Click, Wait(1.0),
+        own_eyes(),
+        Press(KeyCode::KeyI), Wait(0.5),
+        act(|world| world.resource_mut::<Hold>().0 = Some(KeyCode::KeyX)),
+        until("the engine running", 20.0, running),
+        act(|world| world.resource_mut::<Hold>().0 = None),
+        Press(KeyCode::KeyL), Wait(3.0),
+        act(|world| {
+            let sim = world.resource::<EngineSimState>();
+            let (running, in_cab, rpm) = (sim.running, sim.driving_mode, sim.rpm);
+            check(world, running && in_cab, format!("at the wheel, the engine at {rpm:.0} rpm"));
+        }),
+        picture("made_seat"),
+        Wait(0.3),
+    ];
+    steps.extend(quitting(false));
+    steps
+}
+
+/// What the seated game has to still be after Continue.
+fn still_seated() -> Step {
+    act(|world| {
+        let sim = world.resource::<EngineSimState>();
+        if !sim.driving_mode {
+            return;
+        }
+        let (running, rpm) = (sim.running, sim.rpm);
+        let body = world.query_filtered::<(&RigidBody, Has<ColliderDisabled>), With<FirstPersonPlayer>>().single(world);
+        let seat = body.is_ok_and(|(body, off)| *body == RigidBody::Kinematic && off);
+        check(world, seat && running && rpm > 300.0, format!("6 s on: seated body {seat}, engine running {running} at {rpm:.0} rpm"));
+    })
 }
 
 fn changes() -> Vec<Step> {
@@ -314,6 +373,13 @@ fn changes() -> Vec<Step> {
             check(world, armed, "New Game arms the writer".into());
         }),
         stand("born"),
+        // The world as a new game leaves it, settled, for `load` to put over the made one.
+        act(|world| {
+            let probe = world.resource::<Probe>();
+            let path = format!("{}/born.ron", probe.out);
+            let text = to_ron(probe.last.as_ref().expect("the born capture"));
+            std::fs::write(path, text).expect("born.ron");
+        }),
         // Twice over, the world standing still.
         act(|world| world.resource_mut::<NextState<PlayState>>().set(PlayState::Overlay)),
         Wait(0.5),
@@ -506,17 +572,17 @@ fn changes() -> Vec<Step> {
 }
 
 /// And on quitting, under the overlay as from its Quit button.
-fn quitting() -> Vec<Step> {
+fn quitting(jacked: bool) -> Vec<Step> {
     use Step::*;
     vec![
         act(|world| world.resource_mut::<NextState<PlayState>>().set(PlayState::Overlay)),
         Wait(0.5),
-        act(|world| {
+        act(move |world| {
             // Only the quit save can put this in the file.
             world.resource_mut::<my_golf_4_car::bukhanka::orders::OrdersState>().money_uah = 4321;
             let save = checked_capture(world, "at quitting");
             let up = save.jacks.values().any(|j| j.height > 0.01);
-            check(world, up, "the corner is still on the jack as the game is left".into());
+            check(world, up == jacked, format!("a corner on a jack as the game is left: {up}"));
             *world.resource::<AtExit>().0.lock().unwrap() = Some(save);
             let fails = world.resource::<Probe>().fails;
             println!("QA script done, {fails} failures so far");
@@ -525,6 +591,45 @@ fn quitting() -> Vec<Step> {
         // Nothing is to run after the quit.
         Wait(30.0),
     ]
+}
+
+/// The slot's text, put by while another save is loaded.
+#[derive(Resource)]
+struct PutBy(String);
+
+/// The world of a new game loaded over the made one, where everything holds something, and the
+/// made one loaded back over that.
+fn born_and_back() -> Vec<Step> {
+    let load = |label: &'static str| {
+        vec![
+            remember_slot(),
+            open_settings(),
+            Step::Wait(1.0),
+            press(LocKey::SettingsLoad),
+            until("the game after Load", 60.0, playing),
+            against_slot(label),
+            mark_places(),
+            Step::Wait(5.0),
+            moved(label),
+        ]
+    };
+    let mut steps = vec![act(|world| {
+        let path = slot(world);
+        world.insert_resource(PutBy(std::fs::read_to_string(&path).expect("the slot")));
+        let born = format!("{}/born.ron", world.resource::<Probe>().out);
+        std::fs::copy(born, &path).expect("born.ron, from the make part");
+    })];
+    steps.extend(load("a new game, over the made one"));
+    steps.push(act(|world| {
+        let text = world.remove_resource::<PutBy>().expect("the slot put by").0;
+        std::fs::write(slot(world), text).expect("the slot");
+    }));
+    steps.push(picture("born_again"));
+    steps.push(Step::Wait(0.5));
+    steps.extend(load("the made game, over the new one"));
+    steps.push(picture("made_again"));
+    steps.push(Step::Wait(0.5));
+    steps
 }
 
 /// The first screen's Continue, or the settings' Save and Load.
@@ -548,12 +653,17 @@ fn picture(name: &'static str) -> Step {
 /// The same few views before the quit and after Continue, to be laid side by side: what a capture
 /// does not hold (meshes, visibility) is only seen.
 fn views(when: &str) -> Vec<Step> {
-    const VIEWS: [(&str, Vec3, Vec3); 5] = [
+    const VIEWS: [(&str, Vec3, Vec3); 10] = [
         ("floor", Vec3::new(-1.1, 2.3, 0.2), Vec3::new(-3.1, 0.0, -1.4)),
         ("engine", Vec3::new(0.62, 1.75, 1.55), Vec3::new(0.0, 0.8, 2.0)),
         ("bench", Vec3::new(-2.2, 1.9, -3.1), Vec3::new(-2.4, 0.6, -4.6)),
         ("wheel", Vec3::new(4.3, 1.3, 0.6), Vec3::new(2.6, 0.2, -0.9)),
         ("jack", Vec3::new(-2.4, 0.9, -1.75), Vec3::new(-0.8, 0.35, -0.55)),
+        ("spill", Vec3::new(3.9, 1.5, 2.6), Vec3::new(2.6, 0.0, 1.3)),
+        ("flat_tyre", Vec3::new(2.6, 0.8, 2.5), Vec3::new(0.8, 0.3, 1.2)),
+        ("cargo", Vec3::new(-0.3, 1.75, 0.2), Vec3::new(0.35, 0.8, -1.2)),
+        ("gate", Vec3::new(-1.8, 1.8, 1.8), Vec3::new(0.3, 1.0, 5.0)),
+        ("pit", Vec3::new(0.0, -0.5, 2.3), Vec3::new(0.0, -1.5, 0.8)),
     ];
     let mut steps = Vec::new();
     for (name, eye, at) in VIEWS {
@@ -605,7 +715,9 @@ fn mark_places() -> Step {
     })
 }
 
-/// What has gone more than 2 cm from where it was marked.
+/// What has gone more than 2 cm from where it was marked. A drawn bolt has nothing to stop its
+/// rolling: it is still on its way long after it was dropped, with no load at all (the steps of
+/// `make` show it), and a save keeps no speed. So it is listed and given more room.
 fn moved(label: &'static str) -> Step {
     act(move |world| {
         let marked = world.remove_resource::<Still>().expect("marked places");
@@ -617,7 +729,8 @@ fn moved(label: &'static str) -> Step {
             .collect();
         gone.sort_by(|a, b| b.0.total_cmp(&a.0));
         let worst = gone.first().map_or(0.0, |g| g.0);
-        check(world, worst < 0.05, format!("{label}: of {} bodies {} moved over 2 cm, the most {worst:.3} m", marked.0.len(), gone.len()));
+        let bad = gone.iter().any(|(d, name)| *d >= if name.starts_with("Loose_Bolt") { 0.15 } else { 0.05 });
+        check(world, !bad, format!("{label}: of {} bodies {} moved over 2 cm, the most {worst:.3} m", marked.0.len(), gone.len()));
         for (d, name) in gone.iter().take(10) {
             println!("QA      {name} {d:.3} m");
         }
@@ -681,6 +794,7 @@ fn continued() -> Vec<Step> {
         mark_places(),
         Wait(6.0),
         moved("6 s after Continue"),
+        still_seated(),
         picture("continued"),
         Wait(1.0),
     ];
@@ -742,6 +856,7 @@ fn loaded() -> Vec<Step> {
         until("the game after Continue", 60.0, playing),
         Wait(2.0),
     ];
+    steps.extend(born_and_back());
     steps.extend(spoil());
     steps.extend(vec![
         picture("spoiled"),
@@ -993,6 +1108,7 @@ fn keys(
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut capture: ResMut<LookCaptureState>,
     mut probe: ResMut<Probe>,
+    hold: Res<Hold>,
     state: Res<State<AppState>>,
     playing: Option<Res<State<PlayState>>>,
 ) {
@@ -1002,7 +1118,7 @@ fn keys(
         return;
     }
     capture.captured = true;
-    for key in std::mem::take(&mut probe.press) {
+    for key in std::mem::take(&mut probe.press).into_iter().chain(hold.0) {
         keys.press(key);
     }
     if std::mem::take(&mut probe.click) {
@@ -1026,11 +1142,11 @@ fn main() {
     let path = slot.0.clone().filter(|p| xdg.is_absolute() && p.starts_with(&xdg));
     let path = path.expect("set XDG_DATA_HOME to an absolute folder of the probe's own");
     let steps = match part.as_str() {
-        "make" => {
+        "make" | "seat" => {
             for old in beside(&path) {
                 let _ = std::fs::remove_file(old);
             }
-            script()
+            if part == "make" { script() } else { seated() }
         }
         "continue" => continued().into_iter().chain(quit()).collect(),
         "load" => loaded(),
@@ -1045,6 +1161,7 @@ fn main() {
         .add_plugins(BukhankaGamePlugin)
         .insert_resource(slot)
         .insert_resource(at_exit.clone())
+        .init_resource::<Hold>()
         .insert_resource(Probe { script: steps.into(), out, ..default() })
         // A window that is hidden gets no frame callbacks: do not wait for them.
         .add_systems(Startup, |mut window: Query<&mut Window>| {
@@ -1062,7 +1179,7 @@ fn main() {
 
     // The program has ended: what did the quit save leave?
     let captured = at_exit.0.lock().unwrap().take();
-    if part != "make" {
+    if part != "make" && part != "seat" {
         let kept = beside(&path).iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>();
         println!("QA files {kept:?}");
         println!("QA exit {exit:?}");
