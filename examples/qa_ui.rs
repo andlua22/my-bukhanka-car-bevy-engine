@@ -10,6 +10,8 @@
 
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
+#[path = "qa_ui_parts/own_folder.rs"]
+mod own_folder;
 #[path = "qa_ui_parts/settings.rs"]
 mod settings;
 #[path = "qa_ui_parts/sizes.rs"]
@@ -152,11 +154,9 @@ fn main() {
     probe.script = script(&out, &part).into();
     // The restart is checked through the game's own path; everything else starts from nothing.
     let file = if matches!(part.as_str(), "save" | "load") {
-        // A relative or empty one is ignored by the game, and the player's own file would be next.
-        let xdg = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
+        // Before anything of the game's is touched.
+        own_folder::claim(SaveSlot::default().0.as_deref());
         let file = SettingsFile::default();
-        let ours = xdg.is_absolute() && file.0.as_ref().is_some_and(|p| p.starts_with(&xdg));
-        assert!(ours, "set XDG_DATA_HOME to an absolute, empty folder: {part} uses the real path");
         if part == "save" {
             file.0.iter().for_each(|path| drop(std::fs::remove_file(path)));
         }
@@ -168,10 +168,7 @@ fn main() {
     };
     // The same for the saved game.
     let slot = if matches!(part.as_str(), "save" | "load") {
-        let xdg = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
-        let slot = SaveSlot::default();
-        assert!(slot.0.as_ref().is_some_and(|p| p.starts_with(&xdg)), "the slot is not under XDG_DATA_HOME");
-        slot
+        SaveSlot::default()
     } else {
         let path = std::path::Path::new(&out).join("slot.ron");
         SaveSlot(Some(std::path::absolute(path).expect("an output folder")))

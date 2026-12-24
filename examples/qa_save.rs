@@ -16,7 +16,8 @@
 //!
 //! `cargo run --example qa_save -- OUT_DIR make|seat|continue|load`
 //!
-//! Set `XDG_DATA_HOME` to a folder of the probe's own: the slot there is deleted and written.
+//! Set `XDG_DATA_HOME` to a folder of the probe's own: the slot there is deleted and written. The
+//! game's folder in it has to be empty the first time.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,9 @@ use my_golf_4_car::bukhanka::state::{AppState, OverlayAsked, PlayState};
 use my_golf_4_car::bukhanka::tire_physics::TireState;
 use my_golf_4_car::bukhanka::ui::main_menu::SaveSlot;
 use my_golf_4_car::bukhanka::ui::theme::Tr;
+
+#[path = "qa_ui_parts/own_folder.rs"]
+mod own_folder;
 
 /// Places and angles closer than this are the same.
 const TOLERANCE: f32 = 0.01;
@@ -1153,10 +1157,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| ".".to_owned());
     let part = args.next().unwrap_or_else(|| "make".to_owned());
-    let xdg = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
     let slot = SaveSlot::default();
-    let path = slot.0.clone().filter(|p| xdg.is_absolute() && p.starts_with(&xdg));
-    let path = path.expect("set XDG_DATA_HOME to an absolute folder of the probe's own");
+    let path = own_folder::claim(slot.0.as_deref());
     let steps = match part.as_str() {
         "make" | "seat" => {
             for old in beside(&path) {
