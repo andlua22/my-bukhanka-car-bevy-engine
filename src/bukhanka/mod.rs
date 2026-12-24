@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod audio;
 pub mod axle_visuals;
+pub mod body_metrics;
 pub mod bolts;
 pub mod atmos_weather;
 pub mod body_layout;
@@ -60,7 +61,9 @@ impl Plugin for BukhankaGamePlugin {
             .init_resource::<i18n::Loc>()
             .init_resource::<drivetrain::DrivetrainState>()
             .add_plugins((
-                PhysicsPlugins::default(),
+                // Avian's own measure of body sizes is far too slow for the van: `body_metrics`.
+                PhysicsPlugins::default().build().disable::<BodySizeMetricsPlugin<Collider>>(),
+                body_metrics::BodyMetricsPlugin,
                 AudioPlugin,
                 atmos_weather::AtmosWeatherPlugin,
                 assets::BukhankaAssetPlugin,
