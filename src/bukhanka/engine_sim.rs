@@ -398,6 +398,11 @@ pub(crate) fn handle_driving_inputs(
     }
 }
 
+/// A warm engine left on the choke floods.
+pub fn floods(choke: f32, coolant_c: f32) -> bool {
+    choke > 0.5 && coolant_c > 60.0
+}
+
 /// How willing the UMZ-4178 is to catch right now: choke, residual coolant heat and a mild
 /// ambient bonus against a penalty for frost-cold oil.
 pub fn cold_start_chance(choke: f32, coolant_c: f32, ambient_c: f32) -> f32 {
@@ -552,8 +557,7 @@ fn step_umz417_engine(
     };
 
     // Dirty filters and a dead cylinder make it run lumpy; `wear::torque_factor` takes the power.
-    // A warm engine left on the choke floods.
-    let flooded = sim.choke > 0.5 && sim.coolant_temp_c > 60.0;
+    let flooded = floods(sim.choke, sim.coolant_temp_c);
     sim.sputtering =
         sim.running && (sim.air_filter_ok < 0.25 || sim.fuel_filter_ok < 0.25 || missing_sparks > 0 || flooded);
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bevy::light::VolumetricFog;
 use bevy::prelude::*;
 use bevy_atmos::weather::Weather;
@@ -201,6 +203,38 @@ pub fn set_hour(ctrl: &mut AtmosControlState, hour: f32) {
     knobs::set("time.speed", Some(ctrl.time_speed));
 }
 
+/// What a weather turns, the fog and the clock apart.
+const WEATHER_KNOBS: [&str; 5] = ["sky.cover", "sky.darkness", "weather.rain", "weather.snow", "sun.brightness"];
+
+/// Gives up the chosen weather and hour: the sky, the haze and the clock go to what `saved`, the
+/// look's file, says, and where it says nothing to the game's own, as the next start would have
+/// them. `fog` is the player's own switch, which stays.
+pub fn restore_look(ctrl: &mut AtmosControlState, saved: &BTreeMap<String, f32>, fog: Option<bool>) {
+    let of = |name: &str| {
+        saved.get(name).copied().or_else(|| LOOK_DEFAULTS.iter().find(|(n, _)| *n == name).map(|d| d.1))
+    };
+    for name in WEATHER_KNOBS {
+        knobs::set(name, of(name));
+    }
+    (ctrl.preset, ctrl.dirty) = (WeatherPreset::default(), false);
+
+    let haze = (of("fog.distance").unwrap_or(0.0), of("shafts.strength").unwrap_or(0.0));
+    let hazy = haze.0 > 0.0 || haze.1 > 0.0;
+    ctrl.fog_enabled = fog.unwrap_or(hazy);
+    // Switched off, the look's haze is kept for when the fog comes back.
+    ctrl.fog_before = (!ctrl.fog_enabled && hazy).then_some(haze);
+    let (distance, shafts) = match (ctrl.fog_enabled, hazy) {
+        (false, _) => (0.0, 0.0),
+        (true, true) => haze,
+        (true, false) => fog_of(ctrl.preset),
+    };
+    knobs::set("fog.distance", Some(distance));
+    knobs::set("shafts.strength", Some(shafts));
+
+    ctrl.time_speed = of("time.speed").unwrap_or(ctrl.time_speed);
+    set_hour(ctrl, of("time.hour").unwrap_or(ctrl.hour));
+}
+
 /// How far the haze lets the eye see, and how strong the shafts of light are, in each weather.
 fn fog_of(preset: WeatherPreset) -> (f32, f32) {
     match preset {
@@ -232,7 +266,8 @@ pub fn set_contact_shadows(ctrl: &mut AtmosControlState, on: bool) {
     let knob = if on {
         ctrl.contact_before.take().unwrap_or(1.0)
     } else {
-        ctrl.contact_before = Some(knobs::get("shadows.contact", 1.0));
+        // Off already, as a look saved without shadows has it, is nothing to give back.
+        ctrl.contact_before = Some(knobs::get("shadows.contact", 1.0)).filter(|&v| v >= 0.5);
         0.0
     };
     knobs::set("shadows.contact", Some(knob));
@@ -460,6 +495,24 @@ mod tests {
         app.world_mut().resource_mut::<AtmosControlState>().fog_enabled = false;
         app.update();
         assert!(app.world().get::<DistanceFog>(camera).is_none());
+    }
+
+    /// Knobs are global: this is the only test that touches `shadows.contact`.
+    #[test]
+    fn contact_shadows_saved_off_come_back_on() {
+        let mut ctrl = AtmosControlState::default();
+        // A look saved while the shadows were off, then loaded with them still off.
+        knobs::set("shadows.contact", Some(0.0));
+        set_contact_shadows(&mut ctrl, false);
+        set_contact_shadows(&mut ctrl, true);
+        assert_eq!(knobs::get("shadows.contact", 0.0), 1.0);
+        // What was on is given back as it was.
+        knobs::set("shadows.contact", Some(0.75));
+        set_contact_shadows(&mut ctrl, false);
+        assert_eq!(knobs::get("shadows.contact", 1.0), 0.0);
+        set_contact_shadows(&mut ctrl, true);
+        assert_eq!(knobs::get("shadows.contact", 0.0), 0.75);
+        knobs::set("shadows.contact", None);
     }
 
     #[test]

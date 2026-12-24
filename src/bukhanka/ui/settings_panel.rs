@@ -5,6 +5,7 @@ use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::ui::Checked;
 use bevy::ui_widgets::{Activate, SliderPrecision, ValueChange};
+use bevy_atmos::time::TimeOfDay;
 
 use super::tabs::card;
 use super::theme::{Chosen, Fonts, GAP, MUTED, TEXT, Tr, bold, button, checkbox, disabled_button, slider, text};
@@ -37,6 +38,8 @@ pub enum Control {
     /// Sets the clock to this hour.
     Hour(f32),
     Weather(WeatherPreset),
+    /// Gives the time and the weather back to the saved look.
+    SavedLook,
     Lamps,
     ResetVan,
     Save,
@@ -47,6 +50,10 @@ pub enum Control {
 /// The reading beside a slider.
 #[derive(Component)]
 struct Reading(Control);
+
+/// What the clock says.
+#[derive(Component)]
+pub struct ClockReading;
 
 /// Where the panel is to be built.
 #[derive(Component)]
@@ -95,6 +102,22 @@ fn flag(
         Control::Lamps => lamps.on,
         _ => return None,
     })
+}
+
+/// Whether a choice of the time or the weather is the one in force.
+fn in_force(control: Control, settings: &GameSettings, atmos: &AtmosControlState) -> Option<bool> {
+    match control {
+        // Until one has been chosen the sky is the look's, whatever preset the game counts it as.
+        Control::Weather(preset) => Some(settings.weather.is_some() && atmos.preset == preset),
+        Control::SavedLook => Some(settings.follows_the_look()),
+        _ => None,
+    }
+}
+
+fn clock(tod: Option<&TimeOfDay>) -> Msg {
+    // A hair up, so that an hour set to the minute is not read as the one before.
+    let minutes = tod.map_or(0, |tod| (tod.hours * 60.0 + 0.01) as u32 % (24 * 60));
+    LocKey::SettingsClock.with(format!("{:02}:{:02}", minutes / 60, minutes % 60))
 }
 
 /// The number behind a slider, with its range and step.
@@ -202,6 +225,7 @@ fn fill(
     settings: Res<GameSettings>,
     lamps: Res<GarageLightsState>,
     atmos: Res<AtmosControlState>,
+    tod: Option<Res<TimeOfDay>>,
 ) {
     for panel in &panels {
         let on = |control| flag(control, &settings, &atmos, &lamps).unwrap_or(false);
@@ -241,6 +265,7 @@ fn fill(
                     }
                 });
                 card(col, &fonts, LocKey::SettingsTime, Node::default()).with_children(|card| {
+                    card.spawn((bold(&fonts, clock(tod.as_deref()), 12.0, TEXT), ClockReading));
                     card.spawn(folding()).with_children(|row| {
                         for (hour, label) in HOURS {
                             row.spawn((button(&fonts, LocKey::Plain.with(label)), Control::Hour(hour))).observe(
@@ -252,7 +277,7 @@ fn fill(
                 card(col, &fonts, LocKey::SettingsWeather, Node::default()).with_children(|card| {
                     card.spawn(folding()).with_children(|row| {
                         for preset in WEATHERS {
-                            let chosen = Chosen(atmos.preset == preset);
+                            let chosen = Chosen(settings.weather.is_some() && atmos.preset == preset);
                             row.spawn((button(&fonts, preset.key()), Control::Weather(preset), chosen)).observe(
                                 move |_: On<Activate>, mut settings: ResMut<GameSettings>| {
                                     settings.choose_weather(preset);
@@ -260,6 +285,11 @@ fn fill(
                             );
                         }
                     });
+                    // One button for both: the hour of the Time card goes back with the weather.
+                    let chosen = Chosen(settings.follows_the_look());
+                    card.spawn((button(&fonts, LocKey::SettingsSavedLook), Control::SavedLook, chosen)).observe(
+                        |_: On<Activate>, mut settings: ResMut<GameSettings>| settings.follow_the_look(),
+                    );
                 });
             });
             panel.spawn(column()).with_children(|col| {
@@ -336,6 +366,8 @@ fn show_state(
     atmos: Res<AtmosControlState>,
     mut widgets: Query<(Entity, &Control, Has<Checked>, Option<&mut Chosen>)>,
     mut readings: Query<(&Reading, &mut Tr)>,
+    tod: Option<Res<TimeOfDay>>,
+    mut clocks: Query<&mut Tr, (With<ClockReading>, Without<Reading>)>,
 ) {
     for (widget, &control, checked, chosen) in &mut widgets {
         if let Some(on) = flag(control, &settings, &atmos, &lamps) {
@@ -345,13 +377,16 @@ fn show_state(
                 commands.entity(widget).remove::<Checked>();
             }
         }
-        if let (Control::Weather(preset), Some(mut chosen)) = (control, chosen) {
-            chosen.set_if_neq(Chosen(atmos.preset == preset));
+        if let (Some(on), Some(mut chosen)) = (in_force(control, &settings, &atmos), chosen) {
+            chosen.set_if_neq(Chosen(on));
         }
     }
     for (&Reading(control), mut tr) in &mut readings {
         if let Some((value, ..)) = number(control, &settings) {
             tr.set_if_neq(Tr(reading(control, value)));
         }
+    }
+    for mut tr in &mut clocks {
+        tr.set_if_neq(Tr(clock(tod.as_deref())));
     }
 }

@@ -345,6 +345,13 @@ fn aside(from: Entity, east: bool, widgets: &Query<Widget, With<AutoDirectionalN
         .map(|(entity, ..)| entity)
 }
 
+/// Whether the F9 editor has the arrows and the pad: while it is open, and for the very press that
+/// shuts it. `was` is the caller's memory of the frame before.
+pub fn editor_has_the_pad(was: &mut bool) -> bool {
+    let open = bevy_atmos::editor::open();
+    std::mem::replace(was, open) || open
+}
+
 /// Arrows and the d-pad move the focus; a pad's lower button presses what has it. Enter and Space
 /// are the widgets' own.
 #[allow(clippy::too_many_arguments)]
@@ -355,7 +362,12 @@ fn navigate(
     mut visible: ResMut<InputFocusVisible>,
     widgets: Query<Widget, With<AutoDirectionalNavigation>>,
     mut commands: Commands,
+    mut editor: Local<bool>,
 ) {
+    if editor_has_the_pad(&mut editor) {
+        keys.clear();
+        return;
+    }
     let mut steps = Vec::new();
     for key in keys.read() {
         if key.state != ButtonState::Pressed {
@@ -370,7 +382,8 @@ fn navigate(
         }
     }
     let mut press = false;
-    for pad in &pads {
+    // With Select held the d-pad is the editor's chord, not a step.
+    for pad in pads.iter().filter(|p| !p.pressed(GamepadButton::Select)) {
         for (button, step) in [
             (GamepadButton::DPadUp, CompassOctant::North),
             (GamepadButton::DPadDown, CompassOctant::South),

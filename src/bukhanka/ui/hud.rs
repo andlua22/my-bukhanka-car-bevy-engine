@@ -136,7 +136,7 @@ fn advice(sim: &EngineSimState, drive: &DrivetrainState, wipers: bool, punctured
     // Frozen glass is a danger before anything else, even in neutral.
     if sim.windshield_frost > FROST_WARNING {
         let frost = format!("{:.0}", sim.windshield_frost * 100.0);
-        return (LocKey::HudFrozen.with(frost).with(Arg::name("Part_Switch_HeaterFan")), true);
+        return (LocKey::HudFrozen.with(frost), true);
     }
     if sim.gear == 0 {
         let gear = |gear: i8| match gear {
@@ -258,6 +258,11 @@ impl Game<'_, '_> {
             metres: at.xz().distance(to).round() as u32,
         };
         let van = self.sim.veh_pos.xz();
+        // The mark's distance is from the player, the order's from the van: the line says whose.
+        let mut order = order_status_line(&self.orders, self.sim.veh_pos);
+        if order.key == LocKey::OrderStatus {
+            order.key = LocKey::OrderStatusHud;
+        }
         Compass {
             heading: heading as u16,
             marks: [
@@ -266,7 +271,7 @@ impl Game<'_, '_> {
                 (!self.sim.driving_mode).then(|| mark(van)),
                 Some(mark(GARAGE)),
             ],
-            order: order_status_line(&self.orders, self.sim.veh_pos),
+            order,
             money: self.orders.money_uah,
             hill_m: at.xz().distance(HILL).round() as u32,
         }

@@ -8,12 +8,12 @@ use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, ScrollArea};
 
-use super::theme::{Chosen, Fonts, GAP, MUTED, button, panel, text};
+use super::theme::{Chosen, Fonts, GAP, button, editor_has_the_pad, panel};
+use crate::bukhanka::i18n::LocKey;
+use crate::bukhanka::state::{OverlayAsked, PlayState};
 
 /// How far one press of up or down scrolls.
 const SCROLL_STEP_PX: f32 = 80.0;
-use crate::bukhanka::i18n::LocKey;
-use crate::bukhanka::state::{OverlayAsked, PlayState};
 
 /// The tab on show, or the one that was last.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,7 +125,10 @@ fn open(
                             }
                         }
                         row.spawn((Node { flex_grow: 1.0, ..default() }, Pickable::IGNORE));
-                        row.spawn(text(&fonts, LocKey::TabClose, 12.0, MUTED));
+                        // The way back for the pointer.
+                        row.spawn(button(&fonts, LocKey::TabClose)).observe(
+                            |_: On<Activate>, mut next: ResMut<NextState<PlayState>>| next.set(PlayState::Running),
+                        );
                     });
                 }
             }),
@@ -173,7 +176,12 @@ fn scroll_by_keys(
     focus: Res<InputFocus>,
     buttons: Query<(), With<TabButton>>,
     mut lists: Query<(&ComputedNode, &mut ScrollPosition), With<ScrollArea>>,
+    mut editor: Local<bool>,
 ) {
+    if editor_has_the_pad(&mut editor) {
+        keys.clear();
+        return;
+    }
     let mut steps = 0.0;
     for key in keys.read().filter(|k| k.state == ButtonState::Pressed) {
         match key.key_code {
@@ -182,7 +190,8 @@ fn scroll_by_keys(
             _ => {}
         }
     }
-    for pad in &pads {
+    // With Select held the d-pad is the editor's chord, as in `theme::navigate`.
+    for pad in pads.iter().filter(|p| !p.pressed(GamepadButton::Select)) {
         steps += f32::from(i8::from(pad.just_pressed(GamepadButton::DPadDown)));
         steps -= f32::from(i8::from(pad.just_pressed(GamepadButton::DPadUp)));
     }

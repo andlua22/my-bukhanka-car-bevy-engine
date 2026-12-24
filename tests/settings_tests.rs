@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use bevy_atmos::knobs;
+use bevy::window::PrimaryWindow;
+use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use my_golf_4_car::bukhanka::atmos_weather::{AtmosControlState, WeatherPreset};
 use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
 use my_golf_4_car::bukhanka::player::LookCaptureState;
@@ -187,6 +188,50 @@ fn closing_the_game_writes_at_once() {
     assert!(!on_disk(&file).taa);
 }
 
+/// Bevy says `AppExit` for a closed window in `Last` itself, where the file is written too.
+#[test]
+fn closing_the_window_writes_at_once() {
+    let file = folder("window").join("settings.ron");
+    let mut app = game(&file);
+    app.add_plugins(WindowPlugin::default());
+    frames(&mut app, 2);
+    settings(&mut app).taa = false;
+    frames(&mut app, 1);
+    assert!(!file.exists());
+    let world = app.world_mut();
+    let window = world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).unwrap();
+    world.despawn(window);
+    app.update();
+    assert!(app.should_exit().is_some(), "the window's closing did not end the game");
+    assert!(!on_disk(&file).taa);
+}
+
+/// The data folder cannot be made while a file stands where it should be.
+#[test]
+fn a_write_that_failed_is_tried_again_and_once_more_on_the_way_out() {
+    for leaving in [false, true] {
+        let dir = folder(if leaving { "retry-exit" } else { "retry" });
+        let blocker = dir.join("bukhanka");
+        let file = blocker.join("settings.ron");
+        fs::write(&blocker, "in the way").unwrap();
+        let mut app = game(&file);
+        frames(&mut app, 2);
+        settings(&mut app).invert_y = true;
+        frames(&mut app, 10);
+        assert!(!file.exists());
+        fs::remove_file(&blocker).unwrap();
+        if leaving {
+            app.world_mut().write_message(AppExit::Success);
+            frames(&mut app, 1);
+        } else {
+            frames(&mut app, 20);
+            assert!(!file.exists(), "tried again at once");
+            frames(&mut app, 40);
+        }
+        assert!(on_disk(&file).invert_y, "leaving {leaving}");
+    }
+}
+
 #[test]
 fn a_probe_reads_nothing_and_writes_nothing() {
     let file = folder("probe").join("settings.ron");
@@ -210,8 +255,19 @@ fn what_was_saved_is_handed_to_the_game_and_time_and_weather_only_once() {
     fs::write(&file, "(language: En, fov_deg: 90.0, hour: Some(17.75), weather: Some(FoggyMorning))").unwrap();
     knobs::set("fog.distance", Some(200.0));
     knobs::set("ssao.enabled", Some(0.0));
+    // The look as it was saved: a dull morning.
+    let looks = folder("apply-look");
+    fs::write(looks.join("yard.txt"), "sky.cover = 0.6\nweather.rain = 0.2\ntime.hour = 8\nfog.distance = 180\n").unwrap();
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
+        .insert_resource(AtmosLevel("yard".into()))
+        .insert_resource(AtmosSettings {
+            save_dir: looks,
+            builtin: &[],
+            editor_key: KeyCode::F9,
+            flycam_key: KeyCode::F8,
+            water_words: Vec::new(),
+        })
         .init_resource::<Loc>()
         .init_resource::<AtmosControlState>()
         .init_resource::<LookCaptureState>()
@@ -246,4 +302,30 @@ fn what_was_saved_is_handed_to_the_game_and_time_and_weather_only_once() {
     let atmos = app.world().resource::<AtmosControlState>();
     assert!(atmos.dirty);
     assert_eq!((atmos.hour, app.world().resource::<GameSettings>().hour), (6.4, None));
+
+    // Given up, both: the look's sky, haze and clock are back at once, not at the next start.
+    knobs::set("sky.cover", Some(0.95));
+    knobs::set("sky.darkness", Some(0.75));
+    app.world_mut().resource_mut::<AtmosControlState>().dirty = false;
+    settings(&mut app).follow_the_look();
+    app.update();
+    let atmos = app.world().resource::<AtmosControlState>();
+    assert_eq!((atmos.preset, atmos.hour, atmos.dirty), (WeatherPreset::Clear, 8.0, false));
+    assert_eq!(knobs::get("time.hour", 0.0), 8.0);
+    assert_eq!((knobs::get("sky.cover", 0.0), knobs::get("weather.rain", 0.0)), (0.6, 0.2));
+    // What the look does not set is the game's own again.
+    assert!(!knobs::is_set("sky.darkness") && !knobs::is_set("weather.snow"));
+    assert_eq!((knobs::get("fog.distance", 0.0), knobs::get("shafts.strength", 0.0)), (180.0, 0.85));
+    let kept = app.world().resource::<GameSettings>();
+    assert!(kept.follows_the_look() && GameSettings::from_ron(&kept.to_ron()).unwrap().follows_the_look());
+
+    // The player's own switch for the fog outlasts it.
+    settings(&mut app).fog = Some(false);
+    settings(&mut app).choose_weather(WeatherPreset::Rain);
+    app.update();
+    settings(&mut app).follow_the_look();
+    app.update();
+    let atmos = app.world().resource::<AtmosControlState>();
+    assert_eq!((atmos.fog_enabled, atmos.fog_before), (false, Some((180.0, 0.85))));
+    assert_eq!(knobs::get("fog.distance", 1.0), 0.0);
 }

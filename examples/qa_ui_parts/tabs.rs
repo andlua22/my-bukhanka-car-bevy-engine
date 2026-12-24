@@ -8,6 +8,7 @@ use bevy::ui_widgets::ScrollArea;
 use bevy::window::{CursorMoved, WindowEvent};
 use my_golf_4_car::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, WheelCorner};
 use my_golf_4_car::bukhanka::flexible_wiring::{CableEnd, Harness, HeldEnd};
+use my_golf_4_car::bukhanka::engine_sim::EngineSimState;
 use my_golf_4_car::bukhanka::fluids::VehicleFluids;
 use my_golf_4_car::bukhanka::gearbox_sim::PartCondition;
 use my_golf_4_car::bukhanka::i18n::{Lang, LocKey};
@@ -214,8 +215,13 @@ fn break_the_van(world: &mut World) {
         }
     }
     let mut harness = world.resource_mut::<Harness>();
+    // The battery's positive cable, which leaves the van with no voltage to read.
+    let positive = (0..14)
+        .flat_map(|cable| [CableEnd::A, CableEnd::B].map(|end| HeldEnd { cable, end }))
+        .find(|at| harness.at(at.cable, at.end) == Some("Conn_Battery_Pos"));
+    let cut = positive.is_some_and(|at| harness.pull(at).is_ok());
     let pulled = (0..14).filter(|&cable| harness.pull(HeldEnd { cable, end: CableEnd::B }).is_ok()).take(2).count();
-    println!("QA broke: {pan} pan bolts, {lugs} lug nuts, {pulled} wires");
+    println!("QA broke: {pan} pan bolts, {lugs} lug nuts, {pulled} wires, battery cable {cut}");
 }
 
 fn said(key: LocKey) -> Step {
@@ -366,9 +372,15 @@ pub fn script(fresh: bool) -> Vec<Step> {
         LocKey::DiagFaultMissing,
         LocKey::DiagFaultLugs,
         LocKey::DiagFaultBald,
+        LocKey::DiagNotConnected,
     ] {
         s.push(said(fault));
     }
+    s.push(act(|world| {
+        let flat = world.query::<&my_golf_4_car::bukhanka::ui::theme::Tr>().iter(world).any(|tr| tr.0.key == LocKey::DiagFaultFlat);
+        let volts = world.resource::<EngineSimState>().battery_volts;
+        check(world, !flat && volts < 10.2, format!("a cable off is not a flat battery ({volts:.1} V, said flat: {flat})"));
+    }));
     s.push(read_scroll());
     s.extend(look("tab_diag_broken"));
     // Windows narrower than 16:9, for the eye: the design asks for the fit at 1280x720 only.

@@ -12,7 +12,7 @@ use bevy::transform::TransformSystems;
 use bevy::ui_widgets::Activate;
 
 use super::settings_panel;
-use super::theme::{Fonts, GAP, TEXT, button, disabled_button, header, panel, text};
+use super::theme::{Fonts, GAP, TEXT, button, disabled_button, editor_has_the_pad, header, panel, text};
 use crate::bukhanka::i18n::LocKey;
 use crate::bukhanka::inventory::InteractionTarget;
 use crate::bukhanka::player::{FirstPersonPlayer, PlayerCamera, STAND_EYE_M, update_mouse_look_and_cab_cam};
@@ -237,7 +237,16 @@ fn start_over_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts) {
 }
 
 /// Esc and a pad's right button.
-fn go_back(mut keys: MessageReader<KeyboardInput>, pads: Query<&Gamepad>, mut screen: ResMut<Screen>) {
+fn go_back(
+    mut keys: MessageReader<KeyboardInput>,
+    pads: Query<&Gamepad>,
+    mut screen: ResMut<Screen>,
+    mut editor: Local<bool>,
+) {
+    if editor_has_the_pad(&mut editor) {
+        keys.clear();
+        return;
+    }
     let esc = keys
         .read()
         .filter(|k| k.key_code == KeyCode::Escape && k.state == ButtonState::Pressed && !k.repeat)

@@ -10,8 +10,8 @@ use bevy::prelude::*;
 use super::{card, column, row, scrolling};
 use crate::bukhanka::assets::{BoltSocket, BukhankaRegistry, DetachablePart, WheelCorner};
 use crate::bukhanka::engine_heat::{CRANK_PARTS, MIN_PRESSURE_BAR};
-use crate::bukhanka::engine_sim::EngineSimState;
-use crate::bukhanka::flexible_wiring::{CABLE_COUNT, CableEnd, Harness, cable_id};
+use crate::bukhanka::engine_sim::{EngineSimState, floods};
+use crate::bukhanka::flexible_wiring::{CABLE_COUNT, CableEnd, GROUND, Harness, cable_id};
 use crate::bukhanka::fluids::{FuelTankSelect, Joint, LEAKS_BELOW, VehicleFluids, joint_of};
 use crate::bukhanka::gearbox_sim::PartCondition;
 use crate::bukhanka::i18n::{Arg, LocKey, Msg};
@@ -170,6 +170,9 @@ struct Van {
     /// As `WHEEL_SPECS` lists them, then the spare.
     wheels: [Wheel; 5],
     loose_wires: Vec<&'static str>,
+    /// What is wrong with the battery's own two cables, if anything. The voltage is then the dead
+    /// circuit's, and says nothing about the charge.
+    miswired: Option<LocKey>,
     mass_kg: f32,
     com: Vec3,
 }
@@ -351,7 +354,7 @@ impl Van {
     }
 
     fn battery_health(&self) -> Health {
-        if self.off(BATTERY) {
+        if self.off(BATTERY) || self.miswired.is_some() {
             Health::Bad
         } else {
             Health::under(self.sim.battery_volts, 12.0, FLAT_BATTERY_V)
@@ -442,6 +445,8 @@ impl Van {
         ];
         let battery = if self.off(BATTERY) {
             (LocKey::DiagOff.into(), Health::Bad)
+        } else if let Some(wrong) = self.miswired {
+            (wrong.into(), Health::Bad)
         } else {
             (LocKey::DiagVolts.with(tenths(sim.battery_volts)), self.battery_health())
         };
@@ -510,8 +515,11 @@ impl Van {
                 LocKey::DiagWhyLowCoolant.with(coolant.clone()).with(coolant_max.clone())
             } else if no_belt {
                 LocKey::DiagWhyNoBelt.into()
-            } else {
+            } else if sim.oil_knocking {
                 LocKey::DiagWhyHot.into()
+            } else {
+                // A stopped engine cools slowly, and the clock stands under these tabs.
+                LocKey::DiagWhyStillHot.into()
             };
             bad(LocKey::DiagFaultOverheat.into(), why);
         }
@@ -543,10 +551,12 @@ impl Van {
             } else if wheel.bare {
                 bad(LocKey::DiagFaultBare.with(at), LocKey::DiagWhyBare.into());
             } else if wheel.punctured {
-                bad(LocKey::DiagFaultPuncture.with(at), LocKey::DiagWhyPuncture.into());
+                // No patch brings back a tread.
+                let why = if wheel.wear > BLOWS_OUT { LocKey::DiagWhyTreadGone } else { LocKey::DiagWhyPuncture };
+                bad(LocKey::DiagFaultPuncture.with(at), why.into());
             }
         }
-        if !self.off(BATTERY) && sim.battery_volts < FLAT_BATTERY_V {
+        if !self.off(BATTERY) && self.miswired.is_none() && sim.battery_volts < FLAT_BATTERY_V {
             bad(LocKey::DiagFaultFlat.into(), LocKey::DiagWhyFlat.with(tenths(sim.battery_volts)));
         }
         if sim.spark_wire_short {
@@ -559,7 +569,9 @@ impl Van {
             bad(LocKey::DiagFaultMissing.with(Arg::name(RADIATOR)), LocKey::DiagWhyNoRadiator.into());
         }
         if no_belt {
-            bad(LocKey::DiagFaultMissing.with(Arg::name(BELT)), LocKey::DiagWhyNoBelt.into());
+            // Worn through, it is still on its pulleys.
+            let title = if self.off(BELT) { LocKey::DiagFaultMissing } else { LocKey::DiagFaultWorn };
+            bad(title.with(Arg::name(BELT)), LocKey::DiagWhyNoBelt.into());
         }
         for (_, name, _) in TANKS {
             if self.off(name) {
@@ -584,8 +596,11 @@ impl Van {
         let clogged = [FILTERS[0], FILTERS[1]].iter().any(|n| self.left(n).is_some_and(|c| c < FILTER_CLOGGED));
         if sim.sputtering && clogged {
             worn(LocKey::DiagFaultRough.into(), LocKey::DiagWhyClogged.into());
-        } else if sim.sputtering && sim.misfire_count == 0 {
+        } else if sim.sputtering && floods(sim.choke, sim.coolant_temp_c) {
             worn(LocKey::DiagFaultRough.into(), LocKey::DiagWhyFlooded.into());
+        }
+        if self.off(FILTERS[0]) {
+            worn(LocKey::DiagFaultMissing.with(Arg::name(FILTERS[0])), LocKey::DiagWhyNoElement.into());
         }
         if low_coolant && !sim.overheating {
             worn(LocKey::DiagFaultLowCoolant.into(), LocKey::DiagWhyTopUp.with(coolant).with(coolant_max));
@@ -600,7 +615,11 @@ impl Van {
                 worn(LocKey::DiagFaultSoft.with(at), why);
             }
             if wheel.wear > BALD {
-                let why = if wheel.wear > BLOWS_OUT { LocKey::DiagWhyPuncture.into() } else { LocKey::DiagWhyBald.with(percent_of(wheel.wear)) };
+                let why = if wheel.wear > BLOWS_OUT {
+                    LocKey::DiagWhyTreadGone.into()
+                } else {
+                    LocKey::DiagWhyBald.with(percent_of(wheel.wear))
+                };
                 worn(LocKey::DiagFaultBald.with(at), why);
             }
             if wheel.slack_lugs > 0 {
@@ -741,6 +760,15 @@ impl Game<'_, '_> {
             }
         };
         let wheels = std::array::from_fn(wheel);
+        // As `engine_sim` reads the two cables.
+        let made = |a, b| self.harness.made(a, b);
+        let miswired = if made("Conn_Battery_Neg", "Conn_Starter") && made("Conn_Battery_Pos", GROUND) {
+            Some(LocKey::DiagReversed)
+        } else if made("Conn_Battery_Pos", "Conn_Starter") && made("Conn_Battery_Neg", GROUND) {
+            None
+        } else {
+            Some(LocKey::DiagNotConnected)
+        };
         let loose_wires = (0..CABLE_COUNT)
             .filter(|&c| [CableEnd::A, CableEnd::B].into_iter().any(|end| self.harness.at(c, end).is_none()))
             .map(cable_id)
@@ -762,6 +790,7 @@ impl Game<'_, '_> {
             leaks,
             wheels,
             loose_wires,
+            miswired,
             mass_kg: self.mass.total_mass_kg,
             com: self.mass.com_local,
         }
@@ -984,6 +1013,75 @@ mod tests {
         // The wheel the game calls front left stands on the van's right.
         assert_eq!(van.faults()[2].title, LocKey::DiagFaultPuncture.with(LocKey::DiagFrontRight));
         assert_eq!(van.corner(2), (LocKey::DiagNoShock.into(), Health::Bad));
+    }
+
+    fn why(van: &Van, title: impl Into<Msg>) -> Option<LocKey> {
+        let title = title.into();
+        van.faults().into_iter().find(|f| f.title == title).map(|f| f.why.key)
+    }
+
+    fn off() -> Part {
+        Part { off: true, ..default() }
+    }
+
+    #[test]
+    fn only_dry_bearings_are_blamed_for_dry_bearings() {
+        let mut van = sound();
+        van.sim.overheating = true;
+        assert_eq!(why(&van, LocKey::DiagFaultOverheat), Some(LocKey::DiagWhyStillHot));
+        van.sim.oil_knocking = true;
+        assert_eq!(why(&van, LocKey::DiagFaultOverheat), Some(LocKey::DiagWhyHot));
+    }
+
+    #[test]
+    fn a_missing_air_element_is_not_taken_for_the_choke() {
+        let mut van = sound();
+        van.parts.insert(FILTERS[0].into(), off());
+        (van.sim.running, van.sim.charging, van.sim.sputtering) = (true, true, true);
+        assert_eq!(titles(&van), [LocKey::DiagFaultMissing]);
+        assert_eq!(van.faults()[0].why.key, LocKey::DiagWhyNoElement);
+        (van.sim.choke, van.sim.coolant_temp_c) = (0.8, 90.0);
+        assert_eq!(why(&van, LocKey::DiagFaultRough), Some(LocKey::DiagWhyFlooded));
+        // The choke of a cold engine floods nothing.
+        van.sim.coolant_temp_c = 20.0;
+        assert_eq!(why(&van, LocKey::DiagFaultRough), None);
+    }
+
+    #[test]
+    fn a_tyre_worn_through_is_not_to_be_patched() {
+        let mut van = sound();
+        let at = wheel_key(0);
+        van.wheels[0].wear = 0.9;
+        assert_eq!(why(&van, LocKey::DiagFaultBald.with(at)), Some(LocKey::DiagWhyBald));
+        van.wheels[0].wear = 0.97;
+        assert_eq!(why(&van, LocKey::DiagFaultBald.with(at)), Some(LocKey::DiagWhyTreadGone));
+        van.wheels[0].punctured = true;
+        assert_eq!(why(&van, LocKey::DiagFaultPuncture.with(at)), Some(LocKey::DiagWhyTreadGone));
+        van.wheels[0].wear = 0.1;
+        assert_eq!(why(&van, LocKey::DiagFaultPuncture.with(at)), Some(LocKey::DiagWhyPuncture));
+    }
+
+    #[test]
+    fn a_battery_with_a_cable_off_is_not_called_flat() {
+        let mut van = sound();
+        van.sim.battery_volts = 0.0;
+        assert_eq!(titles(&van), [LocKey::DiagFaultFlat]);
+        for wrong in [LocKey::DiagNotConnected, LocKey::DiagReversed] {
+            van.miswired = Some(wrong);
+            assert_eq!(titles(&van), []);
+            assert_eq!(van.battery_health(), Health::Bad);
+            let row = van.readings()[5].1[0].clone();
+            assert_eq!((row.1, row.2), (wrong.into(), Health::Bad));
+        }
+    }
+
+    #[test]
+    fn a_belt_worn_through_is_worn_not_missing() {
+        let mut van = sound();
+        van.parts.insert(BELT.into(), Part { condition: Some(0.03), ..default() });
+        assert_eq!(titles(&van), [LocKey::DiagFaultWorn]);
+        van.parts.insert(BELT.into(), off());
+        assert_eq!(titles(&van), [LocKey::DiagFaultMissing]);
     }
 
     #[test]

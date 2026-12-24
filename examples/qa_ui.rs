@@ -79,6 +79,8 @@ struct Log {
     fails: u32,
     /// The next click is on Quit, and the program is to end with it.
     quitting: bool,
+    /// Whether the overlay was up after each repeat of a key held down.
+    held: Vec<bool>,
 }
 
 /// The probe's own keys and pointer, on their way into the next frame. What comes from the desk is
@@ -145,8 +147,11 @@ fn main() {
     probe.script = script(&out, &part).into();
     // The restart is checked through the game's own path; everything else starts from nothing.
     let file = if matches!(part.as_str(), "save" | "load") {
-        assert!(std::env::var_os("XDG_DATA_HOME").is_some(), "set XDG_DATA_HOME: {part} uses the real path");
+        // A relative or empty one is ignored by the game, and the player's own file would be next.
+        let xdg = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
         let file = SettingsFile::default();
+        let ours = xdg.is_absolute() && file.0.as_ref().is_some_and(|p| p.starts_with(&xdg));
+        assert!(ours, "set XDG_DATA_HOME to an absolute, empty folder: {part} uses the real path");
         if part == "save" {
             file.0.iter().for_each(|path| drop(std::fs::remove_file(path)));
         }
@@ -316,6 +321,11 @@ fn expect_focus(key: LocKey) -> Step {
 }
 
 fn send_key(world: &mut World, code: KeyCode, down: bool) {
+    send_key_as(world, code, down, false);
+}
+
+/// `repeat` as the desktop marks what it sends for a key still held.
+fn send_key_as(world: &mut World, code: KeyCode, down: bool, repeat: bool) {
     let window = window_of(world);
     let logical_key = match code {
         KeyCode::Enter => Key::Enter,
@@ -329,13 +339,40 @@ fn send_key(world: &mut World, code: KeyCode, down: bool) {
         _ => Key::Dead(None),
     };
     let state = if down { ButtonState::Pressed } else { ButtonState::Released };
-    let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat: false, window };
+    let key = KeyboardInput { key_code: code, logical_key, state, text: None, repeat, window };
     world.resource_mut::<Sent>().keys.push(key);
 }
 
 fn key(code: KeyCode) -> Vec<Step> {
     let send = move |down: bool| act(move |world: &mut World| send_key(world, code, down));
     vec![send(true), Step::Frames(3), send(false), Step::Frames(3)]
+}
+
+/// A key held past the desktop's repeat delay: the overlay opens or shuts once and stays so.
+fn hold_key(code: KeyCode, open: bool) -> Vec<Step> {
+    let send = move |down: bool, repeat: bool| act(move |world: &mut World| send_key_as(world, code, down, repeat));
+    let mut steps = vec![act(|world| world.resource_mut::<Log>().held.clear()), send(true, false), Step::Frames(3)];
+    for _ in 0..8 {
+        steps.extend([
+            send(true, true),
+            Step::Frames(2),
+            act(|world| {
+                let up = overlay_is_up(world);
+                world.resource_mut::<Log>().held.push(up);
+            }),
+        ]);
+    }
+    steps.extend([
+        send(false, false),
+        Step::Frames(3),
+        act(move |world| {
+            let up = overlay_is_up(world);
+            let held = world.resource::<Log>().held.clone();
+            let steady = held.len() == 8 && held.iter().all(|&h| h == open) && up == open;
+            check(world, steady, format!("{code:?} held: the overlay is open {open} all along ({held:?}, then {up})"));
+        }),
+    ]);
+    steps
 }
 
 fn pad(button: GamepadButton) -> Vec<Step> {
@@ -346,6 +383,55 @@ fn pad(button: GamepadButton) -> Vec<Step> {
         })
     };
     vec![send(1.0), Step::Frames(3), send(0.0), Step::Frames(3)]
+}
+
+/// Holds Select and presses the d-pad down, which opens and shuts the atmosphere editor.
+fn editor_chord() -> Vec<Step> {
+    let send = |button: GamepadButton, value: f32| {
+        act(move |world: &mut World| {
+            let Some(pad) = world.resource::<Log>().pad else { return };
+            world.write_message(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, button, value)));
+        })
+    };
+    vec![
+        send(GamepadButton::Select, 1.0),
+        Step::Frames(3),
+        send(GamepadButton::DPadDown, 1.0),
+        Step::Frames(3),
+        send(GamepadButton::DPadDown, 0.0),
+        send(GamepadButton::Select, 0.0),
+        Step::Frames(5),
+    ]
+}
+
+/// The editor over the menu's settings has the pad and the arrows to itself, the press that shuts
+/// it included.
+fn editor_over_the_menu() -> Vec<Step> {
+    let expect_editor = |open: bool| {
+        act(move |world: &mut World| {
+            let now = bevy_atmos::editor::open();
+            check(world, now == open, format!("the atmosphere editor is open: {now}"));
+        })
+    };
+    let still = |what: &'static str| {
+        act(move |world: &mut World| {
+            let there = widget(world, LocKey::MenuBack).is_some();
+            let got = focused(world);
+            check(world, there && got == Some(LocKey::MenuBack), format!("{what} leaves the menu be ({got:?})"));
+        })
+    };
+    let mut s = vec![expect_focus(LocKey::MenuBack)];
+    s.extend(editor_chord());
+    s.extend([expect_editor(true), still("the editor's chord")]);
+    s.extend(pad(GamepadButton::DPadUp));
+    s.push(still("the d-pad under the editor"));
+    s.extend(key(KeyCode::ArrowUp));
+    s.push(still("an arrow under the editor"));
+    s.extend(key(KeyCode::Escape));
+    s.push(still("Esc under the editor"));
+    s.extend(pad(GamepadButton::East));
+    s.extend([expect_editor(false), still("the press that shuts the editor")]);
+    s
 }
 
 fn connect_a_pad() -> Vec<Step> {
@@ -688,6 +774,7 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.push(expect_focus(LocKey::MenuSettings));
     s.extend(pad(GamepadButton::South));
     s.push(expect_screen(LocKey::MenuBack, "the pad's lower button opens Settings"));
+    s.extend(editor_over_the_menu());
     s.extend(pad(GamepadButton::East));
     s.extend([expect_screen(LocKey::MenuNewGame, "the pad's right button goes back"), expect_focus(LocKey::MenuSettings)]);
 
@@ -708,6 +795,16 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.extend(key(KeyCode::Tab));
     s.extend([Step::Frames(4), expect_panel(true)]);
     s.extend(key(KeyCode::Tab));
+    s.extend([Step::Frames(4), expect_panel(false), game_is_on()]);
+    // Held keys, and the way back for the pointer.
+    for code in [KeyCode::Tab, KeyCode::Escape] {
+        s.extend(hold_key(code, true));
+        s.extend(hold_key(code, false));
+        s.push(game_is_on());
+    }
+    s.extend(key(KeyCode::Tab));
+    s.extend([Step::Frames(4), expect_panel(true)]);
+    s.extend(click(LocKey::TabClose, true));
     s.extend([Step::Frames(4), expect_panel(false), game_is_on()]);
 
     // With a saved game.

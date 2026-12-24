@@ -24,7 +24,7 @@ use my_golf_4_car::bukhanka::player::{FirstPersonPlayer, PlayerCamera};
 use my_golf_4_car::bukhanka::settings::{GameSettings, SettingsFile};
 use my_golf_4_car::bukhanka::state::AppState;
 use my_golf_4_car::bukhanka::ui::overlay::{Tab, TabButton};
-use my_golf_4_car::bukhanka::ui::settings_panel::{Control, LanguageChoice};
+use my_golf_4_car::bukhanka::ui::settings_panel::{ClockReading, Control, LanguageChoice};
 use my_golf_4_car::bukhanka::ui::tabs::map::PX_PER_M;
 
 use super::hud::teleport;
@@ -236,6 +236,27 @@ const WEATHERS: [WeatherPreset; 5] = [
     WeatherPreset::Clear,
 ];
 
+/// What the time card says against the clock of the game.
+fn clock_reads() -> Step {
+    act(|world| {
+        let hours = world.resource::<bevy_atmos::time::TimeOfDay>().hours;
+        let minutes = (hours * 60.0 + 0.01) as u32 % (24 * 60);
+        let want = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+        let said = world.query_filtered::<&Text, With<ClockReading>>().iter(world).next().map(|t| t.0.clone());
+        let right = said.as_ref().is_some_and(|s| s.ends_with(&want));
+        check(world, right, format!("the time card says {said:?} at {want}"));
+    })
+}
+
+fn marked(world: &mut World) -> Vec<Control> {
+    world
+        .query::<(&Control, &my_golf_4_car::bukhanka::ui::theme::Chosen)>()
+        .iter(world)
+        .filter(|(_, chosen)| chosen.0)
+        .map(|(c, _)| *c)
+        .collect()
+}
+
 fn time_and_weather() -> Vec<Step> {
     let mut s = Vec::new();
     for hour in HOURS {
@@ -243,7 +264,7 @@ fn time_and_weather() -> Vec<Step> {
         s.extend([Step::Frames(6), act(move |world| {
             let shown = world.resource::<bevy_atmos::time::TimeOfDay>().hours;
             check(world, (shown - hour).abs() < 0.05, format!("the clock is at {shown:.2}, wanted {hour}"));
-        })]);
+        }), clock_reads()]);
     }
     for preset in WEATHERS {
         s.extend(press(Control::Weather(preset)));
@@ -251,15 +272,28 @@ fn time_and_weather() -> Vec<Step> {
             let now = world.resource::<AtmosControlState>().preset;
             let rain = knobs::get("weather.rain", 0.0);
             let right = now == preset && (rain > 0.0) == (preset == WeatherPreset::Rain);
-            let marked: Vec<Control> = world
-                .query::<(&Control, &my_golf_4_car::bukhanka::ui::theme::Chosen)>()
-                .iter(world)
-                .filter(|(_, chosen)| chosen.0)
-                .map(|(c, _)| *c)
-                .collect();
+            let marked = marked(world);
             check(world, right && marked == [Control::Weather(preset)], format!("{preset:?} is in force and marked ({now:?}, {marked:?})"));
         })]);
     }
+    // Snow and a late hour first, so that there is something to give up. The probe starts in a clean
+    // folder: there is no look file, and the look is the game's own.
+    s.extend(press(Control::Weather(WeatherPreset::Snowfall)));
+    s.extend(press(Control::Hour(22.5)));
+    s.push(Step::Frames(6));
+    s.extend(press(Control::SavedLook));
+    s.extend([Step::Frames(6), act(|world| {
+        let now = settings(world);
+        let hours = world.resource::<bevy_atmos::time::TimeOfDay>().hours;
+        let (snow, cover) = (knobs::get("weather.snow", 0.0), knobs::get("sky.cover", -1.0));
+        let marked = marked(world);
+        let back = now.follows_the_look()
+            && (hours - 10.5).abs() < 0.05
+            && snow == 0.0
+            && (cover - 0.28).abs() < 0.001
+            && marked == [Control::SavedLook];
+        check(world, back, format!("the look is back at once: hour {hours:.2}, snow {snow}, cover {cover}, marked {marked:?}"));
+    }), clock_reads()]);
     s
 }
 

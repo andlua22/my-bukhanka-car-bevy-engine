@@ -8,14 +8,15 @@ use std::time::Duration;
 use std::{env, fs};
 
 use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::app::OnAppExitSystems;
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
-use bevy_atmos::knobs;
+use bevy_atmos::{AtmosLevel, AtmosSettings, knobs};
 use serde::{Deserialize, Serialize};
 
 use super::atmos_weather::{
-    AtmosControlState, WeatherPreset, apply_weather_preset, set_contact_shadows, set_fog, set_hour,
-    sync_controls_to_atmos,
+    AtmosControlState, WeatherPreset, apply_weather_preset, restore_look, set_contact_shadows, set_fog,
+    set_hour, sync_controls_to_atmos,
 };
 use super::environment::ShopLampLight;
 use super::i18n::{Lang, Loc};
@@ -30,6 +31,8 @@ const FILE_NAME: &str = "settings.ron";
 /// How long nothing may change before the file is written, so that a slider being dragged is not
 /// written at every step.
 const WRITE_AFTER: Duration = Duration::from_millis(500);
+/// How long after a write that failed the next one is tried.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Loudness of the whole and of each channel, 0..1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -104,6 +107,15 @@ impl GameSettings {
         }
     }
 
+    /// Gives up the chosen time and weather: the saved look's own are in force again.
+    pub fn follow_the_look(&mut self) {
+        (self.hour, self.weather) = (None, None);
+    }
+
+    pub fn follows_the_look(&self) -> bool {
+        self.hour.is_none() && self.weather.is_none()
+    }
+
     /// What a file says, with what it leaves out at its default and what is out of range brought in.
     pub fn from_ron(text: &str) -> Result<Self, ron::error::SpannedError> {
         ron::from_str(text).map(Self::in_range)
@@ -169,7 +181,8 @@ impl Plugin for SettingsFilePlugin {
             .init_resource::<SettingsFile>()
             .init_resource::<Stored>()
             .add_systems(PreStartup, load)
-            .add_systems(Last, save);
+            // Closing the window says `AppExit` in `Last` itself: this has to come after that.
+            .add_systems(Last, save.in_set(OnAppExitSystems));
     }
 }
 
@@ -200,7 +213,8 @@ fn load(
     stored.text = settings.to_ron();
 }
 
-/// Writes once the changes have stopped for a moment, or at once when the game is closing.
+/// Writes once the changes have stopped for a moment. When the game is closing, whatever the file
+/// does not hold is written at once, what an earlier write failed to as well.
 fn save(
     time: Res<Time<Real>>,
     settings: Res<GameSettings>,
@@ -212,7 +226,7 @@ fn save(
         stored.due = Some(time.elapsed() + WRITE_AFTER);
     }
     let leaving = exit.read().count() > 0;
-    if !stored.due.is_some_and(|due| leaving || time.elapsed() >= due) {
+    if !(leaving || stored.due.is_some_and(|due| time.elapsed() >= due)) {
         return;
     }
     stored.due = None;
@@ -226,7 +240,10 @@ fn save(
             info!("settings: wrote {}", path.display());
             stored.text = text;
         }
-        Err(error) => warn!("settings: cannot write {}: {error}", path.display()),
+        Err(error) => {
+            warn!("settings: cannot write {}: {error}", path.display());
+            stored.due = Some(time.elapsed() + RETRY_AFTER);
+        }
     }
 }
 
@@ -296,6 +313,8 @@ fn apply(
     mut capture: ResMut<LookCaptureState>,
     camera: Query<(Entity, Has<TemporalAntiAliasing>), With<PlayerCamera>>,
     mut lamps: Query<(Entity, &mut SpotLight, Has<ShadowsHeld>), With<ShopLampLight>>,
+    looks: Option<Res<AtmosSettings>>,
+    level: Option<Res<AtmosLevel>>,
 ) {
     if loc.lang != settings.language {
         loc.lang = settings.language;
@@ -339,6 +358,11 @@ fn apply(
     // not mistaken for the one to give back; the weather before the hour, which has the last word.
     let now = (settings.hour, settings.weather, settings.picks);
     let last = handed.replace(now);
+    // Given up: the look's own come back at once, not only at the next start.
+    if settings.follows_the_look() && last.is_some_and(|(hour, weather, _)| hour.is_some() || weather.is_some()) {
+        let saved = looks.zip(level).and_then(|(looks, level)| knobs::read(&looks, &level.0));
+        restore_look(&mut atmos, &saved.unwrap_or_default(), settings.fog);
+    }
     if let Some(preset) = settings.weather
         && last.is_none_or(|(_, weather, picks)| (weather, picks[1]) != (now.1, now.2[1]))
     {

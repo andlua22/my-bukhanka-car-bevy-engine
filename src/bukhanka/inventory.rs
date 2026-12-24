@@ -2600,7 +2600,7 @@ fn handle_mechanic_interactions(
             }
             engine.driving_mode = true;
             engine.cab_toggle_cooldown = 0.40;
-            hands.notify(LocKey::InvInCabClick);
+            hands.notify(LocKey::InvInCabKey);
         }
         InteractKind::LampHook => {
             if let Some(held_ent) = hands.main_hand

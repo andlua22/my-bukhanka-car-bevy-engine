@@ -1,7 +1,8 @@
 //! Where the program is: loading, at the main menu, playing, or paused under the overlay.
 
-use bevy::input::InputSystems;
+use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::input::{ButtonState, InputSystems};
 use bevy::prelude::*;
 use bevy_kira_audio::prelude::*;
 
@@ -58,14 +59,13 @@ impl Plugin for AppStatePlugin {
             .configure_sets(PostUpdate, InWorld.run_if(in_state(AppState::InGame)))
             .add_systems(
                 PreUpdate,
-                (
-                    toggle_overlay.run_if(in_state(AppState::InGame)),
-                    mute_game_input.run_if(not(in_state(PlayState::Running))),
-                )
+                (toggle_overlay, mute_game_input.run_if(not(in_state(PlayState::Running))))
                     .chain()
                     .after(InputSystems),
             )
             .add_systems(Update, leave_boot.run_if(in_state(AppState::Boot)))
+            // Loading can last, or never end: the pointer is the player's until there is a game.
+            .add_systems(OnEnter(AppState::Boot), free_the_cursor)
             .add_systems(OnEnter(AppState::MainMenu), free_the_cursor)
             .add_systems(OnEnter(PlayState::Running), take_the_cursor)
             .add_systems(OnExit(PlayState::Running), free_the_cursor)
@@ -88,18 +88,24 @@ fn leave_boot(
 /// Tab opens the tabs where they were left, Esc at the settings, and either shuts them. On a pad
 /// Start does both and the right button shuts.
 fn toggle_overlay(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: MessageReader<KeyboardInput>,
     pads: Query<&Gamepad>,
     now: Option<Res<State<PlayState>>>,
     mut next: ResMut<NextState<PlayState>>,
     mut asked: ResMut<OverlayAsked>,
 ) {
+    // Not from `ButtonInput`: under the overlay it is emptied every frame, and the next repeat of a
+    // key still held would pass for a new press. Read every frame, so that no old press waits.
+    let (mut tab, mut esc) = (false, false);
+    for key in keys.read().filter(|k| k.state == ButtonState::Pressed && !k.repeat) {
+        tab |= key.key_code == KeyCode::Tab;
+        esc |= key.key_code == KeyCode::Escape;
+    }
     let Some(now) = now else { return };
     if bevy_atmos::editor::open() {
         return;
     }
     let pad = |button| pads.iter().any(|p| p.just_pressed(button));
-    let (tab, esc) = (keys.just_pressed(KeyCode::Tab), keys.just_pressed(KeyCode::Escape));
     let both = tab || esc || pad(GamepadButton::Start);
     match now.get() {
         PlayState::Running if both => {
