@@ -1,6 +1,7 @@
-//! What a crash leaves behind: a log beside the saves with the message, the place and the
-//! backtrace of every panic. A death that is no panic (the graphics driver's own, a kill) leaves
-//! nothing here.
+//! What a crash leaves behind: a log beside the saves with the message and the place (source file
+//! and line) of every panic. There is a backtrace too where the build kept its function names; the
+//! release build is stripped of them, and the log says so. A death that is no panic (the graphics
+//! driver's own, a kill) leaves nothing here.
 
 use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
@@ -20,6 +21,8 @@ pub const OLD_NAME: &str = "panic.log.old";
 pub const MAX_BYTES: u64 = 256 * 1024;
 /// The most one panic may add: a message can quote a whole structure.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
+/// What stands for a backtrace that could name nothing.
+pub const NO_NAMES: &str = "no backtrace: this build has no function names";
 
 /// The folder the saves are in, which is where the log goes.
 pub fn usual_dir() -> Option<PathBuf> {
@@ -43,13 +46,15 @@ pub fn install(dir: Option<PathBuf>) {
 fn entry(info: &PanicHookInfo) -> String {
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let thread = thread::current();
+    // This hook is a frame of every backtrace: where any name is known, its own is.
+    let trace = Backtrace::force_capture().to_string();
+    let trace = if trace.contains("panic_log::") { trace.as_str() } else { NO_NAMES };
     let mut text = format!(
-        "---- unix time {at}, version {}, {} {}, thread {}\n{info}\n{}",
+        "---- unix time {at}, version {}, {} {}, thread {}\n{info}\n{trace}",
         env!("CARGO_PKG_VERSION"),
         env::consts::OS,
         env::consts::ARCH,
         thread.name().unwrap_or("without a name"),
-        Backtrace::force_capture(),
     );
     let mut end = text.len().min(MAX_ENTRY_BYTES - 2);
     while !text.is_char_boundary(end) {

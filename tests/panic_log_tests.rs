@@ -1,15 +1,30 @@
 //! The log a panic leaves. The hook is the whole process's, so there is one test and no other in
 //! this binary.
 
+use std::backtrace::Backtrace;
 use std::fs;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use my_golf_4_car::bukhanka::panic_log::{FILE_NAME, MAX_BYTES, MAX_ENTRY_BYTES, OLD_NAME, install};
+use my_golf_4_car::bukhanka::panic_log::{FILE_NAME, MAX_BYTES, MAX_ENTRY_BYTES, NO_NAMES, OLD_NAME, install};
 
 /// Stands for the hook that was there: it only counts.
 static SAID: AtomicUsize = AtomicUsize::new(0);
+
+/// The line of the panic, for the log to name.
+const BOLT_LINE: u32 = line!() + 4;
+
+#[inline(never)]
+fn drop_the_bolt() {
+    panic!("a bolt of {} mm", 17)
+}
+
+/// Whether this build knows its functions' names: the release one is stripped of them.
+#[inline(never)]
+fn names_are_known() -> bool {
+    Backtrace::force_capture().to_string().contains("names_are_known")
+}
 
 #[test]
 fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
@@ -23,8 +38,7 @@ fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
     install(Some(dir.clone()));
     let made_early = dir.exists();
 
-    let line = line!() + 1;
-    let caught = panic::catch_unwind(|| panic!("a bolt of {} mm", 17)).is_err();
+    let caught = panic::catch_unwind(drop_the_bolt).is_err();
     let first = fs::read_to_string(&log).unwrap_or_default();
 
     let named = std::thread::Builder::new().name("worker".into()).spawn(|| panic!("on another thread"));
@@ -61,11 +75,15 @@ fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
     assert!(!made_early, "nothing is made before there is something to write");
     assert!(caught && joined && survived);
     assert_eq!(SAID.load(Ordering::SeqCst), 2 + 12 + 8 + 1, "the hook before is still called");
-    for part in ["a bolt of 17 mm", &format!("panic_log_tests.rs:{line}:"), "unix time", env!("CARGO_PKG_VERSION")] {
+    for part in ["a bolt of 17 mm", &format!("panic_log_tests.rs:{BOLT_LINE}:"), "unix time", env!("CARGO_PKG_VERSION")] {
         assert!(first.contains(part), "no {part:?} in:\n{first}");
     }
-    // The backtrace names what was running.
-    assert!(first.contains("a_panic_is_logged_as_well_as_said"), "{first}");
+    // The backtrace names what was running; with no names to give, it says that and nothing more.
+    if names_are_known() {
+        assert!(first.contains("drop_the_bolt") && !first.contains(NO_NAMES), "{first}");
+    } else {
+        assert!(first.contains(NO_NAMES) && !first.contains("<unknown>"), "{first}");
+    }
     assert!(second.starts_with(&first) && second.contains("thread worker") && second.contains("on another thread"));
     assert!(entries.iter().all(|&n| n > 0 && n <= MAX_ENTRY_BYTES as u64), "{entries:?}");
     assert!(sizes.iter().all(|&n| n > 0 && n <= MAX_BYTES), "{sizes:?}");
