@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::bolts::{HANDFUL, prototype};
 use super::super::flexible_wiring::{GROUND, terminal_gauge, terminal_name};
-use super::super::fluids::{PUDDLES_MAX, VehicleFluids};
+use super::super::fluids::{OIL_BRIM_L, PUDDLES_MAX, VehicleFluids};
 use super::super::orders::shop_price;
 use super::dto::*;
 use super::walk::{Fields, Walk, sane};
@@ -317,7 +317,8 @@ fn ranges(out: &mut SaveV1, w: &mut Walk) {
     if let Some(fluids) = &mut out.fluids {
         let born = VehicleFluids::default();
         w.at("fluids", |w| {
-            within(w, "oil_l", &mut fluids.oil_l, 0.0, born.oil_max_liters);
+            // The sump takes more than the upper mark: the filler's own limit.
+            within(w, "oil_l", &mut fluids.oil_l, 0.0, OIL_BRIM_L);
             within(w, "coolant_l", &mut fluids.coolant_l, 0.0, born.coolant_max_liters);
             within(w, "fuel_left_l", &mut fluids.fuel_left_l, 0.0, born.fuel_tank_max);
             within(w, "fuel_right_l", &mut fluids.fuel_right_l, 0.0, born.fuel_tank_max);

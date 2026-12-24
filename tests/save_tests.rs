@@ -9,7 +9,7 @@ use my_golf_4_car::bukhanka::assets::WheelCorner;
 use my_golf_4_car::bukhanka::atmos_weather::WeatherPreset;
 use my_golf_4_car::bukhanka::cab_controls::WiperMode;
 use my_golf_4_car::bukhanka::engine_sim::DriveMode;
-use my_golf_4_car::bukhanka::fluids::{FluidKind, FuelTankSelect, ServicePointKind};
+use my_golf_4_car::bukhanka::fluids::{FluidKind, FuelTankSelect, OIL_BRIM_L, ServicePointKind};
 use my_golf_4_car::bukhanka::save::io::{
     ReadError, SaveWriter, Unreadable, WriteError, exists, keep_old, keep_partial, parse, read, to_ron,
 };
@@ -748,4 +748,18 @@ fn the_writer_on_the_pool_and_the_one_at_exit_take_turns() {
     writer.start(under_a_file, born()).unwrap();
     assert!(matches!(writer.wait(), Some(Err(WriteError::Io(_)))));
     assert_eq!(money(&read_text(&slot, "slot.ron")), 850);
+}
+
+#[test]
+fn oil_over_the_upper_mark_is_not_cut() {
+    // The filler takes more than the mark: what was poured in is in the sump when it is loaded.
+    let mut file = born();
+    file.fluids.as_mut().unwrap().oil_l = 6.2;
+    let (merged, warnings) = merge(&born(), file.clone());
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(merged.fluids.unwrap().oil_l, 6.2);
+    file.fluids.as_mut().unwrap().oil_l = 7.0;
+    let (merged, warnings) = merge(&born(), file);
+    warned(&warnings, "oil_l");
+    assert_eq!(merged.fluids.unwrap().oil_l, OIL_BRIM_L);
 }
