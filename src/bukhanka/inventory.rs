@@ -472,6 +472,7 @@ pub enum InteractKind {
     DoorHandle,
     Gate,
     LightSwitch,
+    BodyHoist,
     LampHook,
     FluidPoint,
     Spill,
@@ -1387,6 +1388,7 @@ struct MechQueries<'w, 's> {
     proxies_q: Query<'w, 's, &'static ChildOf, With<ParsedColliderProxy>>,
     detached: MessageWriter<'w, PartDetached>,
     installed: MessageWriter<'w, PartInstalled>,
+    lift: Option<ResMut<'w, super::body_lift::BodyLift>>,
     hulls: HullSources<'w, 's>,
     cargo_q: Query<'w, 's, (&'static CargoLocked, &'static GlobalTransform)>,
     bodies_q: Query<'w, 's, &'static RigidBody>,
@@ -2340,6 +2342,11 @@ fn handle_mechanic_interactions(
                 hands.notify(LocKey::InvPickedUp.with(item_name(&item.label)).with(format!("{:.1}", item.weight_kg)));
             }
         }
+        InteractKind::BodyHoist => {
+            if let Some(lift) = mq.lift.as_mut() {
+                lift.pressed = true;
+            }
+        }
         InteractKind::LightSwitch => {
             lights.on = !lights.on;
             hands.push_sfx(MechanicSfx::SwitchClick);
@@ -2668,6 +2675,11 @@ fn handle_mechanic_interactions(
                     hands.notify(LocKey::InvSeatRemoved);
                     return;
                 }
+            }
+            if mq.lift.as_ref().is_some_and(|l| l.up()) {
+                hands.notify(LocKey::HoistIsUp);
+                hands.push_sfx(MechanicSfx::ErrorBuzz);
+                return;
             }
             engine.driving_mode = true;
             engine.cab_toggle_cooldown = 0.40;
@@ -3042,7 +3054,7 @@ fn handle_drop_pack_backpack_keys(
     actions: Actions,
     capture: Res<super::player::LookCaptureState>,
     mut engine: ResMut<super::engine_sim::EngineSimState>,
-    registry: Res<BukhankaRegistry>,
+    (registry, lift): (Res<BukhankaRegistry>, Option<Res<super::body_lift::BodyLift>>),
     gtf_q: Query<&GlobalTransform>,
     target: Res<InteractionTarget>,
     mut hands: ResMut<HandsState>,
@@ -3094,6 +3106,10 @@ fn handle_drop_pack_backpack_keys(
         let seat_world = rtf.transform_point(engine.driver_cam_pos);
         let ppos = cam_gtf.translation();
         if ppos.distance(door_world) < 3.4 || ppos.distance(seat_world) < 3.0 {
+            if lift.as_ref().is_some_and(|l| l.up()) {
+                hands.notify(LocKey::HoistIsUp);
+                return;
+            }
             engine.driving_mode = true;
             engine.cab_toggle_cooldown = 0.40;
             hands.notify(LocKey::InvInCabKey);

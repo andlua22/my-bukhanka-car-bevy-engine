@@ -314,6 +314,11 @@ fn clamp_reach(anchor: Vec3, target: Vec3, max: f32) -> Vec3 {
 
 const RADIAL_SEGS: usize = 6;
 
+/// The terminals a wire is made to join.
+pub(crate) fn cable_ends(cable: usize) -> (&'static str, &'static str) {
+    CABLE_SPECS.get(cable).map_or(("", ""), |c| (c.end_a, c.end_b))
+}
+
 // All 15 dynamic flexible UAZ-452 cables mapped between verified snapped Conn_* terminals
 // (Bevy local coords: +Z front, +Y up, +X driver LEFT).
 const CABLE_SPECS: [CableSpec; CABLE_COUNT] = [

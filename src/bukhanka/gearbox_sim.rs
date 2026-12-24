@@ -100,7 +100,7 @@ fn in_the_way(part: &str, state: impl Fn(&str) -> Option<bool>) -> Vec<&'static 
     STRIP_ORDER[..depth].iter().flat_map(|rank| rank.iter().copied()).filter(|&n| state(n) == Some(true)).collect()
 }
 
-fn listed(parts: &[&str]) -> Arg {
+pub(crate) fn listed(parts: &[&str]) -> Arg {
     Arg::List(parts.iter().map(|&n| Arg::name(n)).collect())
 }
 

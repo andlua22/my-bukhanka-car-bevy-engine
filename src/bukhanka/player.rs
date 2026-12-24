@@ -641,6 +641,8 @@ struct RaycastWorldQueries<'w, 's> {
     asm_q: Query<'w, 's, &'static PartAssemblySocket>,
     gates_q: Query<'w, 's, &'static GarageGate>,
     switch_q: Query<'w, 's, &'static GarageLightSwitch>,
+    hoist_q: Query<'w, 's, (), With<super::body_lift::BodyHoistButton>>,
+    lift: Option<Res<'w, super::body_lift::BodyLift>>,
     hooks_q: Query<'w, 's, &'static WorkLampHook>,
     fpts_q: Query<'w, 's, &'static FluidServicePoint>,
     spills_q: Query<'w, 's, &'static SpillDecal>,
@@ -845,7 +847,7 @@ fn update_interaction_raycast(
         });
     }
     let wall = veh_inv
-        .filter(|_| !sim.driving_mode)
+        .filter(|_| !sim.driving_mode && !rq.lift.as_ref().is_some_and(|l| l.up()))
         .and_then(|inv| layout::partition_in_view(cam_local, inv.transform_vector3(*dir).normalize_or_zero()));
     all_hits.retain(|h| wall.is_none_or(|w| h.distance <= w));
     // An empty terminal is only there for a wire in the hand: otherwise what it sits on is meant.
@@ -855,7 +857,9 @@ fn update_interaction_raycast(
         rq.harness.ends_at(terminal).any(|e| rq.harness.at(e.cable, e.end.other()).is_some())
     };
     all_hits.retain(|h| holding_wire || rq.conns_q.get(h.entity).map_or(true, |c| pullable_at(&c.name)));
-    let doghouse_accessible = rq.registry.doghouse.is_none_or(|de| {
+    // With the body on the hoist everything on the frame is in the open.
+    let lifted = rq.lift.as_ref().is_some_and(|l| l.up());
+    let doghouse_accessible = lifted || rq.registry.doghouse.is_none_or(|de| {
         let open = rq.hinges_q.get(de).is_ok_and(|h| h.progress > 0.35);
         let removed = rq.parts_q.get(de).is_ok_and(|(p, _)| !p.installed);
         open || removed
@@ -866,7 +870,7 @@ fn update_interaction_raycast(
             .get(nm)
             .is_none_or(|e| rq.hinges_q.get(*e).is_ok_and(|h| h.progress > 0.25) || rq.parts_q.get(*e).is_ok_and(|(p, _)| !p.installed))
     };
-    let in_pit_or_under = cam_local.y < 0.72;
+    let in_pit_or_under = lifted || cam_local.y < 0.72;
     let outside_closed_sides = (cam_local.x > layout::OUTSIDE_X && !door_open("Part_Body_Door_FR"))
         || (cam_local.x < -layout::OUTSIDE_X && !door_open("Part_Body_Door_FL") && !door_open("Part_Body_CargoDoor_R"))
         || cam_local.z > layout::OUTSIDE_FRONT_Z
@@ -1438,6 +1442,20 @@ fn update_interaction_raycast(
             };
             return;
         }
+        if rq.hoist_q.get(cur).is_ok()
+            && let Some(lift) = rq.lift.as_deref()
+        {
+            let action = if lift.raised { LocKey::HoverActionLowerBody } else { LocKey::HoverActionRaiseBody };
+            *target = InteractionTarget {
+                entity: Some(cur),
+                kind: InteractKind::BodyHoist,
+                title: LocKey::HoverBodyHoist.into(),
+                info: vec![super::body_lift::hoist_hint(lift, rq.parts_q.iter().map(|(p, _)| p))],
+                actions: vec![action.into()],
+                ..default()
+            };
+            return;
+        }
         if rq.switch_q.get(cur).is_ok() {
             *target = InteractionTarget {
                 entity: Some(cur),
@@ -1755,6 +1773,7 @@ fn update_interaction_raycast(
                 let mut info = vec![hover_hint];
                 if part.name == "Part_Frame_Ladder" {
                     info.push(super::gearbox_sim::frame_carries(rq.parts_q.iter().map(|(p, _)| p), 5));
+                    info.push(LocKey::FrameHoistHint.into());
                 }
                 *target = InteractionTarget { info, ..base };
                 return;

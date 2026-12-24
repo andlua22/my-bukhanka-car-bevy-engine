@@ -130,6 +130,7 @@ pub fn lock_resting_cargo(
     mut commands: Commands,
     time: Res<Time>,
     registry: Res<BukhankaRegistry>,
+    lift: Option<Res<super::body_lift::BodyLift>>,
     mut readout: ResMut<VehicleMassReadout>,
     van_q: Query<Van, With<BukhankaRoot>>,
     mut items: Query<
@@ -149,6 +150,10 @@ pub fn lock_resting_cargo(
         (Without<BukhankaRoot>, Without<Dragged>),
     >,
 ) {
+    // With the body off there is no bay to lie in.
+    if lift.is_some_and(|l| l.up()) {
+        return;
+    }
     let Some(root) = registry.root else { return };
     let Ok((van_at, van_turn, van_linear, van_angular, van_com)) = van_q.get(root) else { return };
     let upright = (van_turn.0 * Vec3::Y).y > SPILL_TILT_DEG.to_radians().cos();

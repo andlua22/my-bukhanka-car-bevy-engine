@@ -155,6 +155,15 @@ pub fn chassis_collider() -> Collider {
     compound(&chassis_boxes())
 }
 
+/// The chassis collider with the body up on the hoist: its boxes `lift` higher, and a slab left
+/// where the frame is. One flat list, as a compound cannot hold another.
+pub fn raised_chassis_collider(lift: f32) -> Collider {
+    let up = Vec3::Y * lift;
+    let mut boxes: Vec<Box3> = chassis_boxes().into_iter().map(|(lo, hi)| (lo + up, hi + up)).collect();
+    boxes.push((Vec3::new(-0.45, 0.50, -2.0), Vec3::new(0.45, 0.60, 2.0)));
+    compound(&boxes)
+}
+
 /// Player-only collider in a doorway. It never touches the ground, tools or the interaction ray.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct DoorwayCollider {

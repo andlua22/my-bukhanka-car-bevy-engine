@@ -108,6 +108,7 @@ fn place_of(world: &World, thing: Entity, holders: &Holders, ids: &HashMap<Entit
 /// The whole game as it is now.
 pub fn capture(world: &mut World) -> SaveV1 {
     let mut save = SaveV1 { version: VERSION, saved_at: unix_now(), ..default() };
+    save.body_lifted = world.get_resource::<crate::bukhanka::body_lift::BodyLift>().is_some_and(|l| l.raised);
     let parts = all::<DetachablePart>(world);
     let things = all::<PhysicalItem>(world);
 

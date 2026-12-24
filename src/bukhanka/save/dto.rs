@@ -64,6 +64,8 @@ pub struct SaveV1 {
     pub orders: Option<OrdersDto>,
     pub player: Option<PlayerDto>,
     pub van: Option<Pose>,
+    /// The body is up on the hoist.
+    pub body_lifted: bool,
 }
 
 /// Where something is and how it is turned (x, y, z, w).
@@ -495,7 +497,7 @@ impl Default for PlayerDto {
 
 fields!(SaveV1 {
     version, saved_at as same_world, parts, bolts, loose_fasteners, wires, items, hands, fluids, puddles, tires,
-    engine, cab, jacks, world, orders, player, van,
+    engine, cab, jacks, world, orders, player, van, body_lifted,
 });
 fields!(Pose { pos as point, rot as rotation });
 fields!(PartDto { installed, condition, place });

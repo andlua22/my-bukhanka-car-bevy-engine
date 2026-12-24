@@ -44,6 +44,7 @@ pub fn merge(baseline: &SaveV1, mut file: SaveV1) -> (SaveV1, Vec<String>) {
         orders: block("orders", &baseline.orders, file.orders, w),
         player: block("player", &baseline.player, file.player, w),
         van: block("van", &baseline.van, file.van, w),
+        body_lifted: file.body_lifted,
     };
     names(baseline, &mut out, w);
     wires(baseline, &mut out, w);

@@ -330,6 +330,9 @@ pub fn apply(world: &mut World, save: &SaveV1, made: &Made) -> Vec<String> {
     set_wires(world, save, &mut warnings);
     set_fluids(world, save, &mut warnings);
     set_cab(world, save, &mut warnings);
+    if let Some(mut lift) = world.get_resource_mut::<crate::bukhanka::body_lift::BodyLift>() {
+        lift.raised = save.body_lifted;
+    }
 
     place_things(world, save, root, &things, &mut warnings);
     set_jacks(world, save, &things, &mut warnings);

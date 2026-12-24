@@ -5,6 +5,7 @@ pub mod body_metrics;
 pub mod bolts;
 pub mod atmos_weather;
 pub mod body_layout;
+pub mod body_lift;
 pub mod cab_controls;
 pub mod cargo;
 pub mod detach;
@@ -76,7 +77,7 @@ impl Plugin for BukhankaGamePlugin {
                 orders::OrdersPlugin,
             ))
             .add_plugins((
-                vehicle_mass::VehicleMassPlugin,
+                (vehicle_mass::VehicleMassPlugin, body_lift::BodyLiftPlugin),
                 tire_physics::TirePhysicsPlugin,
                 suspension_physics::SuspensionPhysicsPlugin,
                 engine_sim::EngineSimPlugin,
