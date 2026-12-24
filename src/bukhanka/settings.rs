@@ -287,6 +287,8 @@ pub struct SettingsPlugin;
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(SettingsFilePlugin)
+            .init_resource::<LowHold>()
+            .init_resource::<LookEditor>()
             // After the atmosphere has its knobs, and again where the F9 editor may have turned them.
             .add_systems(PostStartup, read_look)
             .add_systems(OnEnter(PlayState::Overlay), (read_look, follow_the_editor).chain())
@@ -294,8 +296,10 @@ impl Plugin for SettingsPlugin {
                 Update,
                 (apply.before(sync_controls_to_atmos), show_window).run_if(resource_changed::<GameSettings>),
             )
-            // Every frame: a look loaded or the editor's turn would otherwise undo it.
-            .add_systems(Update, hold_low_graphics.before(LookSet))
+            // Every frame: a look loaded would otherwise undo it. Before the editor's own turn too, so
+            // that what it saves is never what is held.
+            .add_systems(PreUpdate, hold_low_graphics)
+            .add_systems(Update, hold_low_graphics.after(apply).after(sync_controls_to_atmos).before(LookSet))
             // After the atmosphere has brought its volume to the camera.
             .add_systems(Last, put_shafts_away);
     }
@@ -325,27 +329,54 @@ pub fn show_window(
     }
 }
 
+/// Whether the F9 editor is open. While it is, the look is shown and saved as it is, without what
+/// the lower graphics holds down.
+#[derive(Resource, Clone, Copy)]
+pub struct LookEditor(pub fn() -> bool);
+
+impl Default for LookEditor {
+    fn default() -> Self {
+        Self(bevy_atmos::editor::open)
+    }
+}
+
 /// What the lower graphics holds down, each knob and the most it may be.
 const LOW_KNOBS: [(&str, f32); 2] = [("clouds.quality", 1.0), ("shadows.cascades", 2.0)];
 
+/// For each of `LOW_KNOBS` that is held, what the look had before, `None` inside for a knob that was
+/// unset.
+#[derive(Resource, Default)]
+struct LowHold([Option<Option<f32>>; LOW_KNOBS.len()]);
+
 /// Holds the knobs of `LOW_KNOBS` and the size of the shadow maps down while the lower graphics is
-/// chosen, and puts back what was there when it no longer is.
+/// chosen, and puts back what was there when it no longer is, or while the look is being edited.
+/// What someone else has since put there stays.
 fn hold_low_graphics(
     settings: Res<GameSettings>,
-    // What each knob was before it was held, `None` inside for one that was unset.
-    mut held: Local<[Option<Option<f32>>; LOW_KNOBS.len()]>,
+    editor: Res<LookEditor>,
+    mut held: ResMut<LowHold>,
     sun_maps: Option<ResMut<DirectionalLightShadowMap>>,
     lamp_maps: Option<ResMut<PointLightShadowMap>>,
 ) {
     let low = settings.low_graphics;
-    for ((name, most), held) in LOW_KNOBS.into_iter().zip(held.iter_mut()) {
-        if !low {
-            if let Some(was) = held.take() {
-                knobs::set(name, was);
+    let hold = low && !(editor.0)();
+    if hold || held.0.iter().any(Option::is_some) {
+        // Not through `knobs::get`: the editor's comparison makes it answer with the defaults.
+        let look = knobs::all();
+        for ((name, most), held) in LOW_KNOBS.into_iter().zip(held.0.iter_mut()) {
+            let now = look.get(name).copied();
+            if !hold {
+                if let Some(was) = held.take()
+                    && now == Some(most)
+                {
+                    knobs::set(name, was);
+                }
+            } else if now.is_none_or(|v| v > most) {
+                *held = Some(now);
+                knobs::set(name, Some(most));
+            } else if now != Some(most) {
+                *held = None;
             }
-        } else if !knobs::is_set(name) || knobs::get(name, most) > most {
-            *held = Some(knobs::is_set(name).then(|| knobs::get(name, most)));
-            knobs::set(name, Some(most));
         }
     }
     let smaller = |usual: usize| if low { usual / 2 } else { usual };
@@ -367,8 +398,12 @@ const OUT_OF_SIGHT: Vec3 = Vec3::new(0.0, -1.0e5, 0.0);
 /// The lower graphics has no shafts of light. How strong they are is the look's and the weather's to
 /// say, and they keep saying it: it is the volume the atmosphere keeps round the camera that is put
 /// where nothing sees it. The atmosphere brings it back every frame it is not.
-fn put_shafts_away(settings: Res<GameSettings>, mut volumes: Query<&mut GlobalTransform, With<FogVolume>>) {
-    if !settings.low_graphics {
+fn put_shafts_away(
+    settings: Res<GameSettings>,
+    editor: Res<LookEditor>,
+    mut volumes: Query<&mut GlobalTransform, With<FogVolume>>,
+) {
+    if !settings.low_graphics || (editor.0)() {
         return;
     }
     for mut at in &mut volumes {

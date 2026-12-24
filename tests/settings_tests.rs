@@ -16,7 +16,7 @@ use my_golf_4_car::bukhanka::i18n::{Lang, Loc};
 use my_golf_4_car::bukhanka::input::{Action, Bindings, Input};
 use my_golf_4_car::bukhanka::player::LookCaptureState;
 use my_golf_4_car::bukhanka::settings::{
-    FOV_RANGE, GameSettings, SENSITIVITY_RANGE, SettingsFile, SettingsFilePlugin, SettingsPlugin, Volumes, data_dir,
+    FOV_RANGE, GameSettings, LookEditor, SENSITIVITY_RANGE, SettingsFile, SettingsFilePlugin, SettingsPlugin, Volumes, data_dir,
     show_window,
 };
 use my_golf_4_car::bukhanka::state::SkipMainMenu;
@@ -412,12 +412,21 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
             app.world().resource::<PointLightShadowMap>().size,
         )
     };
+    // The shafts' volume is moved, and no knob of theirs is.
+    let volume = app.world_mut().spawn(FogVolume::default()).id();
+    let shafts_at = |app: &App| app.world().get::<GlobalTransform>(volume).unwrap().translation().length();
     app.update();
     assert_eq!(held(&app), (2.0, 4.0, SUN_SHADOW_PX, LAMP_SHADOW_PX), "the usual graphics touches nothing");
+    assert_eq!(shafts_at(&app), 0.0);
 
     settings(&mut app).set_low_graphics(true);
     frames(&mut app, 2);
     assert_eq!(held(&app), (1.0, 2.0, SUN_SHADOW_PX / 2, LAMP_SHADOW_PX / 2));
+    assert!(shafts_at(&app) > 1.0e4);
+    // The atmosphere takes it back to the camera every frame, as here; it is put away again.
+    *app.world_mut().get_mut::<GlobalTransform>(volume).unwrap() = GlobalTransform::IDENTITY;
+    frames(&mut app, 1);
+    assert!(shafts_at(&app) > 1.0e4);
     assert_eq!(settings(&mut app).ssao, Some(false));
     assert_eq!(knobs::get("ssao.enabled", 1.0), 0.0);
     // A look loaded over it, or the editor, does not undo it.
@@ -435,27 +444,31 @@ fn the_lower_graphics_holds_the_costly_things_down_and_gives_them_back() {
     settings(&mut app).set_low_graphics(true);
     frames(&mut app, 2);
     assert_eq!(knobs::get("clouds.quality", 2.0), 0.0);
-}
+    // And so does what is turned down while it is chosen.
+    knobs::set("shadows.cascades", Some(1.0));
+    frames(&mut app, 2);
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!(knobs::get("shadows.cascades", 4.0), 1.0);
 
-/// The shafts' volume is moved, and the knob that says how strong they are is not.
-#[test]
-fn the_lower_graphics_puts_the_shafts_out_of_sight() {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .insert_resource(SettingsFile(None))
-        .insert_resource(AtmosControlState::default())
-        .insert_resource(Loc::default())
-        .insert_resource(LookCaptureState::default())
-        .add_plugins(SettingsPlugin);
-    let volume = app.world_mut().spawn(FogVolume::default()).id();
-    let at = |app: &App| app.world().get::<GlobalTransform>(volume).unwrap().translation();
+    // With the editor open the look is what it was, so that a Save writes that; closed, held again.
+    let look = |clouds: f32, cascades: f32| {
+        knobs::set("clouds.quality", Some(clouds));
+        knobs::set("shadows.cascades", Some(cascades));
+    };
+    look(3.0, 4.0);
+    settings(&mut app).set_low_graphics(true);
+    frames(&mut app, 2);
+    app.insert_resource(LookEditor(|| true));
     app.update();
-    assert_eq!(at(&app), Vec3::ZERO, "the usual graphics leaves them");
-    settings(&mut app).low_graphics = true;
+    let saved = knobs::parse(&knobs::to_text("test"));
+    assert_eq!((saved["clouds.quality"], saved["shadows.cascades"]), (3.0, 4.0), "{saved:?}");
+    // What the editor turns stays through its closing and the lower graphics' going.
+    knobs::set("clouds.quality", Some(0.0));
+    app.insert_resource(LookEditor(|| false));
     app.update();
-    assert!(at(&app).length() > 1.0e4, "{}", at(&app));
-    // The atmosphere takes it back to the camera every frame, as here; it is put away again.
-    *app.world_mut().get_mut::<GlobalTransform>(volume).unwrap() = GlobalTransform::IDENTITY;
-    app.update();
-    assert!(at(&app).length() > 1.0e4);
+    assert_eq!((knobs::get("clouds.quality", 2.0), knobs::get("shadows.cascades", 4.0)), (0.0, 2.0));
+    settings(&mut app).set_low_graphics(false);
+    frames(&mut app, 2);
+    assert_eq!((knobs::get("clouds.quality", 2.0), knobs::get("shadows.cascades", 4.0)), (0.0, 4.0));
 }
