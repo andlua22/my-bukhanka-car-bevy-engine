@@ -301,14 +301,23 @@ def main():
         rows.append(("std", "LW", f"{name} {used}", licence, "in the Rust standard library"))
         index.append((f"{name} {used} (standard library)", licence, numbers, ""))
 
-    write(rows, index, texts, mpl)
+    write(rows, index, texts, mpl, f"# from Cargo.lock {lock_hash()}, {run('rustc', '--version').strip()}")
     print(f"{len(crates)} crates, {sum(r[0] != 'crate' for r in rows)} other parts, {len(texts.users)} texts")
 
 
-def write(rows, index, texts, mpl):
+def lock_hash():
+    """FNV-1a of Cargo.lock without its carriage returns, as tests/credits_tests.rs takes it."""
+    value = 0xcbf29ce484222325
+    for byte in (ROOT / "Cargo.lock").read_bytes().replace(b"\r", b""):
+        value = ((value ^ byte) * 0x100000001b3) % (1 << 64)
+    return f"{value:016x}"
+
+
+def write(rows, index, texts, mpl, made_from):
     head = ["# Written by scripts/credits.py; do not edit. Tab-separated:",
             "# crate, platforms (L Linux, W Windows), name, version, licence",
-            "# font | data | std, platforms, name, licence (empty: none found), copyright or source"]
+            "# font | data | std, platforms, name, licence (empty: none found), copyright or source",
+            made_from]
     lines = head + ["\t".join(" ".join(field.split()) for field in row) for row in rows]
     (ROOT / "assets" / "credits.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
 

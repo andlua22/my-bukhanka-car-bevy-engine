@@ -1,7 +1,9 @@
-//! The credits are what `scripts/credits.py` wrote: they keep step with the lock file, name every
-//! part in the licence file, and can be drawn. After a change of Cargo.lock, run the script.
+//! The credits are what `scripts/credits.py` wrote: they keep step with the lock file and the
+//! toolchain, name every part in the licence file, and can be drawn. After a change of either, run
+//! the script.
 
 use std::path::Path;
+use std::process::Command;
 
 use my_golf_4_car::bukhanka::ui::credits::{Entry, Kind, TEXTS_FILE, entries};
 
@@ -38,6 +40,20 @@ fn every_line_of_the_list_is_read() {
         // Only data whose source states none may be without a licence.
         assert!(!entry.licence.is_empty() || entry.kind == Kind::Data, "{entry:?}");
     }
+}
+
+/// A crate or a toolchain that comes in without the script being run again would be in the game and
+/// not in the list: the list says what it was made from.
+#[test]
+fn the_list_was_made_from_this_lock_file_and_toolchain() {
+    let hash = read("Cargo.lock")
+        .bytes()
+        .filter(|&byte| byte != b'\r')
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    let rustc = Command::new("rustc").arg("--version").current_dir(env!("CARGO_MANIFEST_DIR")).output();
+    let rustc = String::from_utf8(rustc.expect("rustc").stdout).expect("its version");
+    let now = format!("# from Cargo.lock {hash:016x}, {}", rustc.trim());
+    assert!(read("assets/credits.tsv").lines().any(|line| line == now), "run scripts/credits.py: {now}");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 # Written by scripts/credits.py; do not edit. Tab-separated:
 # crate, platforms (L Linux, W Windows), name, version, licence
 # font | data | std, platforms, name, licence (empty: none found), copyright or source
+# from Cargo.lock 56d831173a750942, rustc 1.99.1 (58cf8f9c3 2026-10-13)
 crate	L	ab_glyph	0.2.33	Apache-2.0
 crate	L	ab_glyph_rasterizer	0.1.10	Apache-2.0
 crate	LW	accesskit	0.24.1	Apache-2.0 OR MIT
