@@ -12,6 +12,7 @@ use bevy::transform::TransformSystems;
 use bevy::ui_widgets::Activate;
 
 use super::controls::{ControlsPage, Rebind};
+use super::credits;
 use super::settings_panel;
 use super::theme::{Fonts, GAP, TEXT, button, disabled_button, editor_has_the_pad, header, panel, text};
 use crate::bukhanka::assets::BukhankaRegistry;
@@ -78,9 +79,12 @@ enum Screen {
     /// The saved game could not be copied aside, so no new one was started.
     NotKept,
     Settings,
+    /// Whose work is in the game.
+    Credits,
     /// The first screen again, on the button that led away from it.
     BackFromStartOver,
     BackFromSettings,
+    BackFromCredits,
 }
 
 impl Screen {
@@ -88,6 +92,7 @@ impl Screen {
         match self {
             Self::StartOver | Self::NotKept => Some(Self::BackFromStartOver),
             Self::Settings => Some(Self::BackFromSettings),
+            Self::Credits => Some(Self::BackFromCredits),
             _ => None,
         }
     }
@@ -186,14 +191,20 @@ fn fill_menu(
     if !(screen.is_changed() || added.is_added()) {
         return;
     }
-    // A third of the screen for the buttons, all of it for the settings.
-    let wide = if *screen == Screen::Settings { 100.0 } else { 100.0 / 3.0 };
+    // A third of the screen for the buttons, all of it for the settings and the credits.
+    let wide = if matches!(*screen, Screen::Settings | Screen::Credits) { 100.0 } else { 100.0 / 3.0 };
     if let Ok(mut root) = root.single_mut() {
         root.width = percent(wide);
     }
     commands.entity(body).despawn_related::<Children>().with_children(|menu| match *screen {
-        Screen::Start | Screen::BackFromStartOver | Screen::BackFromSettings => {
+        Screen::Start | Screen::BackFromStartOver | Screen::BackFromSettings | Screen::BackFromCredits => {
             start_screen(menu, &fonts, *screen, slot.exists())
+        }
+        Screen::Credits => {
+            menu.spawn(header(&fonts, LocKey::MenuCredits, 15.0));
+            credits::build(menu, &fonts);
+            menu.spawn((button(&fonts, LocKey::MenuBack), AutoFocus))
+                .observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::BackFromCredits);
         }
         Screen::StartOver => start_over_screen(menu, &fonts),
         Screen::NotKept => not_kept_screen(menu, &fonts),
@@ -265,13 +276,18 @@ fn start_screen(menu: &mut ChildSpawnerCommands, fonts: &Fonts, screen: Screen, 
     } else {
         new.observe(new_game);
     }
-    if screen != Screen::BackFromSettings {
+    if !matches!(screen, Screen::BackFromSettings | Screen::BackFromCredits) {
         new.insert(AutoFocus);
     }
     let mut settings = menu.spawn(button(fonts, LocKey::MenuSettings));
     settings.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::Settings);
     if screen == Screen::BackFromSettings {
         settings.insert(AutoFocus);
+    }
+    let mut about = menu.spawn(button(fonts, LocKey::MenuCredits));
+    about.observe(|_: On<Activate>, mut screen: ResMut<Screen>| *screen = Screen::Credits);
+    if screen == Screen::BackFromCredits {
+        about.insert(AutoFocus);
     }
     menu.spawn(button(fonts, LocKey::MenuQuit))
         .observe(|_: On<Activate>, mut exit: MessageWriter<AppExit>| {

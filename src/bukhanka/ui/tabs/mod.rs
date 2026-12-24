@@ -64,9 +64,10 @@ fn column(width: Val) -> impl Bundle {
 }
 
 /// A list that takes the height it is given and scrolls what does not fit: by the wheel, by the bar
-/// beside it, and by up and down from the tab buttons (`overlay`).
-fn scrolling(parent: &mut ChildSpawnerCommands, fill: impl FnOnce(&mut ChildSpawnerCommands)) {
+/// beside it, and by up and down from the tab buttons (`overlay`). Returns the list itself.
+pub(super) fn scrolling(parent: &mut ChildSpawnerCommands, fill: impl FnOnce(&mut ChildSpawnerCommands)) -> Entity {
     let frame = Node { flex_grow: 1.0, flex_basis: px(0), min_height: px(0), column_gap: px(4), ..default() };
+    let mut made = Entity::PLACEHOLDER;
     parent.spawn((frame, Pickable::IGNORE)).with_children(|frame| {
         let list = Node {
             flex_direction: FlexDirection::Column,
@@ -86,7 +87,9 @@ fn scrolling(parent: &mut ChildSpawnerCommands, fill: impl FnOnce(&mut ChildSpaw
             Visibility::Hidden,
             children![(ScrollbarThumb::default(), BackgroundColor(MUTED))],
         ));
+        made = list;
     });
+    made
 }
 
 /// A bar is there only where there is something to scroll to.

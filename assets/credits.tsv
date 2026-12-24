@@ -1,0 +1,436 @@
+# Written by scripts/credits.py; do not edit. Tab-separated:
+# crate, platforms (L Linux, W Windows), name, version, licence
+# font | data | std, platforms, name, licence (empty: none found), copyright or source
+crate	L	ab_glyph	0.2.33	Apache-2.0
+crate	L	ab_glyph_rasterizer	0.1.10	Apache-2.0
+crate	LW	accesskit	0.24.1	Apache-2.0 OR MIT
+crate	W	accesskit_consumer	0.38.0	Apache-2.0 OR MIT
+crate	W	accesskit_windows	0.34.0	Apache-2.0 OR MIT
+crate	LW	accesskit_winit	0.33.2	Apache-2.0
+crate	LW	adler2	2.0.1	0BSD OR Apache-2.0 OR MIT
+crate	L	ahash	0.8.17	Apache-2.0 OR MIT
+crate	LW	aho-corasick	1.1.5	MIT OR Unlicense
+crate	LW	allocator-api2	0.2.22	Apache-2.0 OR MIT
+crate	L	alsa	0.11.0	Apache-2.0 OR MIT
+crate	L	alsa-sys	0.4.0	MIT
+crate	LW	annotate-snippets	0.12.18	Apache-2.0 OR MIT
+crate	LW	anstream	1.0.1	Apache-2.0 OR MIT
+crate	LW	anstyle	1.0.15	Apache-2.0 OR MIT
+crate	LW	anstyle-parse	1.0.1	Apache-2.0 OR MIT
+crate	LW	anstyle-query	1.1.6	Apache-2.0 OR MIT
+crate	W	anstyle-wincon	3.0.12	Apache-2.0 OR MIT
+crate	LW	anyhow	1.0.105	Apache-2.0 OR MIT
+crate	LW	approx	0.5.1	Apache-2.0
+crate	LW	arbitrary-chunks	0.4.1	Apache-2.0 OR MIT
+crate	L	arrayref	0.3.9	BSD-2-Clause
+crate	LW	arrayvec	0.7.9	Apache-2.0 OR MIT
+crate	L	as-raw-xcb-connection	1.0.1	Apache-2.0 OR MIT
+crate	LW	ash	0.38.0+1.3.281	Apache-2.0 OR MIT
+crate	LW	async-broadcast	0.7.2	Apache-2.0 OR MIT
+crate	LW	async-channel	2.5.0	Apache-2.0 OR MIT
+crate	LW	async-executor	1.14.1	Apache-2.0 OR MIT
+crate	LW	async-fs	2.3.0	Apache-2.0 OR MIT
+crate	L	async-io	2.7.0	Apache-2.0 OR MIT
+crate	LW	async-lock	3.5.0	Apache-2.0 OR MIT
+crate	LW	async-task	4.8.0	Apache-2.0 OR MIT
+crate	LW	atomic-arena	0.1.2	Apache-2.0 OR MIT
+crate	LW	atomic-waker	1.1.2	Apache-2.0 OR MIT
+crate	LW	atomicow	1.2.0	Apache-2.0 OR MIT
+crate	LW	avian3d	0.8.0	Apache-2.0 OR MIT
+crate	LW	base64	0.23.1	Apache-2.0 OR MIT
+crate	LW	bevy	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy-tnua	0.33.2	Apache-2.0 OR MIT
+crate	LW	bevy-tnua-avian3d	0.13.2	Apache-2.0 OR MIT
+crate	LW	bevy-tnua-physics-integration-layer	0.14.2	Apache-2.0 OR MIT
+crate	LW	bevy_a11y	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_animation	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_anti_alias	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_app	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_asset	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_atmos	0.2.0	Apache-2.0 OR MIT
+crate	LW	bevy_camera	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_clipboard	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_color	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_core_pipeline	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_curve	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_diagnostic	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_ecs	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_extract	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_gilrs	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_gizmos	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_gizmos_render	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_gltf	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_heavy	0.6.0	Apache-2.0 OR MIT
+crate	LW	bevy_image	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_input	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_input_focus	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_internal	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_kira_audio	0.27.1	Apache-2.0 OR MIT
+crate	LW	bevy_light	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_log	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_material	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_math	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_mesh	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_mikktspace	1.0.0	Zlib AND (MIT OR Apache-2.0)
+crate	LW	bevy_pbr	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_picking	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_platform	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_post_process	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_ptr	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_reflect	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_render	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_scene	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_shader	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_shape	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_sprite	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_sprite_render	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_state	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_tasks	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_text	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_time	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_transform	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_transform_interpolation	0.6.0	Apache-2.0 OR MIT
+crate	LW	bevy_ui	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_ui_render	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_ui_widgets	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_utils	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_window	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_winit	0.20.1	Apache-2.0 OR MIT
+crate	LW	bevy_world_serialization	0.20.1	Apache-2.0 OR MIT
+crate	LW	bit-set	0.10.0	Apache-2.0 OR MIT
+crate	LW	bit-vec	0.9.1	Apache-2.0 OR MIT
+crate	LW	bitflags	2.13.2	Apache-2.0 OR MIT
+crate	LW	bitvec	1.1.1	MIT
+crate	LW	blake3	1.8.9	CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+crate	LW	blocking	1.7.0	Apache-2.0 OR MIT
+crate	LW	bumpalo	3.20.4	Apache-2.0 OR MIT
+crate	LW	bytemuck	1.25.2	Apache-2.0 OR MIT OR Zlib
+crate	LW	byteorder	1.5.1	MIT OR Unlicense
+crate	LW	byteorder-lite	0.1.0	MIT OR Unlicense
+crate	L	calloop	0.13.0	MIT
+crate	L	calloop-wayland-source	0.3.0	MIT
+crate	LW	cfg-if	1.0.5	Apache-2.0 OR MIT
+crate	LW	chacha20	0.10.2	Apache-2.0 OR MIT
+crate	LW	codespan-reporting	0.13.1	Apache-2.0
+crate	LW	colorchoice	1.0.6	Apache-2.0 OR MIT
+crate	LW	concurrent-queue	2.5.0	Apache-2.0 OR MIT
+crate	LW	const-fnv1a-hash	1.1.0	MIT
+crate	LW	const_panic	0.2.17	Zlib
+crate	LW	const_soft_float	0.1.4	Apache-2.0 OR MIT
+crate	LW	constant_time_eq	0.6.2	Apache-2.0 OR CC0-1.0 OR MIT-0
+crate	LW	constgebra	0.1.4	Apache-2.0 OR MIT
+crate	LW	cpal	0.18.2	Apache-2.0
+crate	LW	cpufeatures	0.3.2	Apache-2.0 OR MIT
+crate	LW	crc32fast	1.5.6	Apache-2.0 OR MIT
+crate	LW	crossbeam-channel	0.5.17	Apache-2.0 OR MIT
+crate	LW	crossbeam-deque	0.8.8	Apache-2.0 OR MIT
+crate	LW	crossbeam-epoch	0.9.21	Apache-2.0 OR MIT
+crate	LW	crossbeam-queue	0.3.14	Apache-2.0 OR MIT
+crate	LW	crossbeam-utils	0.8.23	Apache-2.0 OR MIT
+crate	LW	ctrlc	3.5.4	Apache-2.0 OR MIT
+crate	LW	cursor-icon	1.2.0	Apache-2.0 OR MIT OR Zlib
+crate	LW	dasp_sample	0.11.0	Apache-2.0 OR MIT
+crate	LW	derive_more	2.1.1	MIT
+crate	LW	disqualified	1.1.0	Apache-2.0 OR MIT
+crate	L	dlib	0.5.3	MIT
+crate	L	downcast-rs	1.2.1	Apache-2.0 OR MIT
+crate	LW	downcast-rs	2.0.2	Apache-2.0 OR MIT
+crate	LW	dpi	0.1.2	Apache-2.0 AND MIT
+crate	LW	either	1.19.0	Apache-2.0 OR MIT
+crate	LW	ena	0.14.4	Apache-2.0 OR MIT
+crate	LW	encase	0.12.1	MIT-0
+crate	LW	equivalent	1.0.3	Apache-2.0 OR MIT
+crate	LW	erased-serde	0.4.12	Apache-2.0 OR MIT
+crate	LW	euclid	0.22.14	Apache-2.0 OR MIT
+crate	LW	event-listener	5.4.2	Apache-2.0 OR MIT
+crate	LW	event-listener-strategy	0.5.4	Apache-2.0 OR MIT
+crate	LW	extended	0.1.0	MIT
+crate	LW	fastrand	2.5.0	Apache-2.0 OR MIT
+crate	LW	fdeflate	0.3.7	Apache-2.0 OR MIT
+crate	LW	fixedbitset	0.5.9	Apache-2.0 OR MIT
+crate	LW	flate2	1.1.11	Apache-2.0 OR MIT
+crate	LW	fnv	1.0.7	Apache-2.0 OR MIT
+crate	LW	foldhash	0.1.5	Zlib
+crate	LW	foldhash	0.2.0	Zlib
+crate	LW	font-types	0.12.7	Apache-2.0 OR MIT
+crate	LW	fontique	0.11.1	Apache-2.0 OR MIT
+crate	LW	funty	2.0.0	MIT
+crate	LW	futures-core	0.3.34	Apache-2.0 OR MIT
+crate	LW	futures-io	0.3.34	Apache-2.0 OR MIT
+crate	LW	futures-lite	2.7.0	Apache-2.0 OR MIT
+crate	LW	futures-task	0.3.34	Apache-2.0 OR MIT
+crate	LW	futures-util	0.3.34	Apache-2.0 OR MIT
+crate	L	gethostname	1.1.0	Apache-2.0
+crate	LW	getrandom	0.4.4	Apache-2.0 OR MIT
+crate	LW	gilrs	0.11.2	Apache-2.0 OR MIT
+crate	LW	gilrs-core	0.6.8	Apache-2.0 OR MIT
+crate	LW	glam	0.33.12	Apache-2.0 OR MIT
+crate	LW	glam	0.34.4	Apache-2.0 OR MIT
+crate	LW	glam_matrix_extras	0.4.0	Apache-2.0 OR MIT
+crate	LW	glamx	0.3.1	Apache-2.0 OR MIT
+crate	LW	glob	0.3.4	Apache-2.0 OR MIT
+crate	LW	gltf	1.4.1	Apache-2.0 OR MIT
+crate	LW	gltf-json	1.4.1	Apache-2.0 OR MIT
+crate	LW	gpu-allocator	0.28.0	Apache-2.0 OR MIT
+crate	LW	guillotiere	0.7.0	Apache-2.0 OR MIT
+crate	LW	half	2.7.1	Apache-2.0 OR MIT
+crate	LW	harfrust	0.12.0	MIT
+crate	LW	hash32	0.3.1	Apache-2.0 OR MIT
+crate	LW	hashbrown	0.15.5	Apache-2.0 OR MIT
+crate	LW	hashbrown	0.16.1	Apache-2.0 OR MIT
+crate	LW	hashbrown	0.17.2	Apache-2.0 OR MIT
+crate	LW	heapless	0.8.0	Apache-2.0 OR MIT
+crate	LW	hexasphere	19.0.0	Apache-2.0 OR MIT
+crate	LW	icu_collections	2.4.0	Unicode-3.0
+crate	LW	icu_locale_core	2.4.0	Unicode-3.0
+crate	LW	icu_locale_fallback	2.4.0	Unicode-3.0
+crate	LW	icu_locale_fallback_data	2.4.0	Unicode-3.0
+crate	LW	icu_normalizer	2.4.0	Unicode-3.0
+crate	LW	icu_normalizer_data	2.4.0	Unicode-3.0
+crate	LW	icu_properties	2.4.0	Unicode-3.0
+crate	LW	icu_properties_data	2.4.0	Unicode-3.0
+crate	LW	icu_provider	2.4.0	Unicode-3.0
+crate	LW	icu_segmenter	2.4.0	Unicode-3.0
+crate	LW	icu_segmenter_data	2.4.0	Unicode-3.0
+crate	LW	image	0.25.10	Apache-2.0 OR MIT
+crate	LW	indexmap	2.15.0	Apache-2.0 OR MIT
+crate	L	inotify	0.11.5	ISC
+crate	L	inotify-sys	0.1.8	ISC
+crate	LW	inventory	0.3.27	Apache-2.0 OR MIT
+crate	LW	is_terminal_polyfill	1.70.2	Apache-2.0 OR MIT
+crate	LW	itertools	0.14.0	Apache-2.0 OR MIT
+crate	LW	itertools	0.15.0	Apache-2.0 OR MIT
+crate	LW	itoa	1.0.19	Apache-2.0 OR MIT
+crate	LW	kira	0.12.6	Apache-2.0 OR MIT
+crate	LW	ktx2	0.5.0	Apache-2.0
+crate	LW	lalrpop-util	0.23.2	Apache-2.0 OR MIT
+crate	LW	lazy_static	1.5.1	Apache-2.0 OR MIT
+crate	LW	lexical	7.0.5	Apache-2.0 OR MIT
+crate	LW	lexical-core	1.0.6	Apache-2.0 OR MIT
+crate	LW	lexical-parse-float	1.0.6	Apache-2.0 OR MIT
+crate	LW	lexical-parse-integer	1.0.6	Apache-2.0 OR MIT
+crate	LW	lexical-util	1.0.7	Apache-2.0 OR MIT
+crate	LW	lexical-write-float	1.0.6	Apache-2.0 OR MIT
+crate	LW	lexical-write-integer	1.0.6	Apache-2.0 OR MIT
+crate	LW	libc	0.2.191	Apache-2.0 OR MIT
+crate	LW	libloading	0.8.9	ISC
+crate	LW	libm	0.2.16	MIT
+crate	L	libudev-sys	0.1.4	MIT
+crate	LW	linebender_resource_handle	0.1.1	Apache-2.0 OR MIT
+crate	L	linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+crate	L	linux-raw-sys	0.4.15	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+crate	LW	litemap	0.8.3	Unicode-3.0
+crate	LW	lock_api	0.4.14	Apache-2.0 OR MIT
+crate	LW	log	0.4.35	Apache-2.0 OR MIT
+crate	LW	logos	0.16.2	Apache-2.0 OR MIT
+crate	LW	matchers	0.2.0	MIT
+crate	LW	memchr	2.8.4	MIT OR Unlicense
+crate	LW	memmap2	0.9.12	Apache-2.0 OR MIT
+crate	LW	miniz_oxide	0.8.9	Apache-2.0 OR MIT OR Zlib
+crate	LW	miniz_oxide	0.9.1	Apache-2.0 OR MIT OR Zlib
+crate	LW	mint	0.5.9	MIT
+crate	LW	moxcms	0.8.2	Apache-2.0 OR BSD-3-Clause
+crate	LW	naga	30.0.2	Apache-2.0 OR MIT
+crate	LW	naga-types	30.0.2	Apache-2.0 OR MIT
+crate	L	nix	0.31.4	MIT
+crate	L	nix	0.32.0	MIT
+crate	LW	nonmax	0.5.5	Apache-2.0 OR MIT
+crate	W	ntapi	0.4.3	Apache-2.0 OR MIT
+crate	LW	nu-ansi-term	0.50.3	MIT
+crate	LW	num-complex	0.4.6	Apache-2.0 OR MIT
+crate	LW	num-traits	0.2.19	Apache-2.0 OR MIT
+crate	LW	obvhs	0.4.0	Apache-2.0 OR MIT
+crate	LW	offset-allocator	0.2.0	MIT
+crate	LW	once_cell	1.21.4	Apache-2.0 OR MIT
+crate	W	once_cell_polyfill	1.70.2	Apache-2.0 OR MIT
+crate	LW	ordered-float	5.5.1	MIT
+crate	L	owned_ttf_parser	0.25.3	Apache-2.0
+crate	LW	parking	2.2.1	Apache-2.0 OR MIT
+crate	LW	parking_lot	0.12.5	Apache-2.0 OR MIT
+crate	LW	parking_lot_core	0.9.12	Apache-2.0 OR MIT
+crate	LW	parlance	0.1.2	Apache-2.0 OR MIT
+crate	LW	parley	0.11.1	Apache-2.0 OR MIT
+crate	LW	parley_data	0.11.1	Apache-2.0 OR MIT
+crate	LW	parry3d	0.31.1	Apache-2.0
+crate	LW	partition	0.1.2	Apache-2.0 OR MIT
+crate	LW	percent-encoding	2.3.2	Apache-2.0 OR MIT
+crate	LW	petgraph	0.8.3	Apache-2.0 OR MIT
+crate	LW	pin-project-lite	0.2.19	Apache-2.0 OR MIT
+crate	LW	piper	0.2.5	Apache-2.0 OR MIT
+crate	LW	png	0.18.1	Apache-2.0 OR MIT
+crate	L	polling	3.12.0	Apache-2.0 OR MIT
+crate	LW	potential_utf	0.1.6	Unicode-3.0
+crate	LW	presser	0.3.1	Apache-2.0 OR MIT
+crate	LW	profiling	1.0.18	Apache-2.0 OR MIT
+crate	LW	pxfm	0.2.2	Apache-2.0 OR BSD-3-Clause
+crate	LW	radium	0.7.0	MIT
+crate	LW	radsort	0.1.1	Apache-2.0 OR MIT
+crate	LW	rand	0.10.5	Apache-2.0 OR MIT
+crate	LW	rand_core	0.10.1	Apache-2.0 OR MIT
+crate	LW	rand_distr	0.6.0	Apache-2.0 OR MIT
+crate	W	range-alloc	0.1.5	Apache-2.0 OR MIT
+crate	LW	raw-window-handle	0.6.2	Apache-2.0 OR MIT OR Zlib
+crate	LW	rayon	1.12.0	Apache-2.0 OR MIT
+crate	LW	rayon-core	1.13.0	Apache-2.0 OR MIT
+crate	LW	rdst	0.20.14	Apache-2.0 OR MIT
+crate	LW	read-fonts	0.41.0	Apache-2.0 OR MIT
+crate	LW	read-fonts	0.47.0	Apache-2.0 OR MIT
+crate	LW	rectangle-pack	0.4.2	Apache-2.0 OR MIT
+crate	LW	regex-automata	0.4.19	Apache-2.0 OR MIT
+crate	LW	regex-lite	0.1.9	Apache-2.0 OR MIT
+crate	LW	regex-syntax	0.8.12	Apache-2.0 OR MIT
+crate	LW	renderdoc-sys	1.1.0	Apache-2.0 OR MIT
+crate	LW	robust	1.2.0	Apache-2.0 OR MIT
+crate	LW	ron	0.12.3	Apache-2.0 OR MIT
+crate	LW	rstar	0.13.1	Apache-2.0 OR MIT
+crate	LW	rtrb	0.4.1	Apache-2.0 OR MIT
+crate	LW	rustc-hash	1.1.0	Apache-2.0 OR MIT
+crate	L	rustix	0.38.44	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+crate	L	rustix	1.1.6	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+crate	LW	ruzstd	0.9.1	MIT
+crate	L	scoped-tls	1.0.1	Apache-2.0 OR MIT
+crate	LW	scopeguard	1.2.0	Apache-2.0 OR MIT
+crate	L	sctk-adwaita	0.10.1	MIT
+crate	LW	serde	1.0.230	Apache-2.0 OR MIT
+crate	LW	serde_core	1.0.230	Apache-2.0 OR MIT
+crate	LW	serde_json	1.0.157	Apache-2.0 OR MIT
+crate	LW	serde_spanned	1.1.3	Apache-2.0 OR MIT
+crate	LW	sharded-slab	0.1.7	MIT
+crate	LW	simba	0.10.2	Apache-2.0
+crate	LW	simd-adler32	0.3.10	MIT
+crate	LW	skrifa	0.44.0	Apache-2.0 OR MIT
+crate	LW	skrifa	0.50.0	Apache-2.0 OR MIT
+crate	LW	slab	0.4.12	MIT
+crate	LW	slotmap	1.1.1	Zlib
+crate	LW	smallvec	1.16.7	Apache-2.0 OR MIT
+crate	L	smithay-client-toolkit	0.19.2	MIT
+crate	LW	smol_str	0.2.2	Apache-2.0 OR MIT
+crate	LW	spade	2.15.1	Apache-2.0 OR MIT
+crate	LW	spin	0.12.3	MIT
+crate	LW	spirv	0.4.0+sdk-1.4.341.0	Apache-2.0
+crate	LW	stable_deref_trait	1.2.1	Apache-2.0 OR MIT
+crate	LW	stackfuture	0.3.1	MIT
+crate	LW	static_assertions	1.1.0	Apache-2.0 OR MIT
+crate	L	strict-num	0.1.1	MIT
+crate	LW	swash	0.2.11	Apache-2.0 OR MIT
+crate	LW	symphonia	0.6.1	MPL-2.0
+crate	LW	symphonia-codec-pcm	0.6.1	MPL-2.0
+crate	LW	symphonia-codec-vorbis	0.6.1	MPL-2.0
+crate	LW	symphonia-common	0.6.1	MPL-2.0
+crate	LW	symphonia-core	0.6.1	MPL-2.0
+crate	LW	symphonia-format-ogg	0.6.1	MPL-2.0
+crate	LW	symphonia-format-riff	0.6.1	MPL-2.0
+crate	LW	symphonia-metadata	0.6.1	MPL-2.0
+crate	LW	sys-locale	0.3.2	Apache-2.0 OR MIT
+crate	LW	sysinfo	0.39.6	MIT
+crate	LW	taffy	0.14.0	MIT
+crate	LW	tap	1.0.1	MIT
+crate	L	thiserror	1.0.69	Apache-2.0 OR MIT
+crate	LW	thiserror	2.0.21	Apache-2.0 OR MIT
+crate	LW	thread_local	1.1.10	Apache-2.0 OR MIT
+crate	L	tiny-skia	0.11.4	BSD-3-Clause
+crate	L	tiny-skia-path	0.11.4	BSD-3-Clause
+crate	LW	tinystr	0.8.5	Unicode-3.0
+crate	LW	toml	1.2.3+spec-1.1.0	Apache-2.0 OR MIT
+crate	LW	toml_datetime	1.1.3+spec-1.1.0	Apache-2.0 OR MIT
+crate	LW	toml_parser	1.1.7+spec-1.1.0	Apache-2.0 OR MIT
+crate	LW	toml_writer	1.2.0+spec-1.1.0	Apache-2.0 OR MIT
+crate	LW	tracing	0.1.45	MIT
+crate	LW	tracing-core	0.1.37	MIT
+crate	LW	tracing-log	0.2.0	MIT
+crate	LW	tracing-subscriber	0.3.24	MIT
+crate	LW	triple_buffer	9.0.1	MPL-2.0
+crate	L	ttf-parser	0.25.1	Apache-2.0 OR MIT
+crate	LW	twox-hash	2.1.5	MIT
+crate	LW	typeid	1.0.3	Apache-2.0 OR MIT
+crate	LW	typewit	1.15.2	Zlib
+crate	LW	unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0
+crate	W	unicode-segmentation	1.14.0	Apache-2.0 OR MIT
+crate	LW	unicode-width	0.2.3	Apache-2.0 OR MIT
+crate	LW	utf8_iter	1.1.0	Apache-2.0 OR MIT
+crate	LW	utf8parse	0.2.2	Apache-2.0 OR MIT
+crate	LW	utf_types	1.0.0	Apache-2.0 OR MIT
+crate	LW	uuid	1.29.3	Apache-2.0 OR MIT
+crate	LW	vec_map	0.8.2	Apache-2.0 OR MIT
+crate	L	wayland-backend	0.3.17	MIT
+crate	L	wayland-client	0.31.15	MIT
+crate	L	wayland-csd-frame	0.3.0	MIT
+crate	L	wayland-cursor	0.31.14	MIT
+crate	L	wayland-protocols	0.32.13	MIT
+crate	L	wayland-protocols-plasma	0.3.12	MIT
+crate	L	wayland-protocols-wlr	0.3.12	MIT
+crate	L	wayland-sys	0.31.11	MIT
+crate	LW	weak-table	0.4.0	MIT
+crate	LW	wesl	0.6.0	Apache-2.0 OR MIT
+crate	LW	wesl-core	0.1.0	Apache-2.0 OR MIT
+crate	LW	wgpu	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgpu-core	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgpu-core-deps-windows-linux-android	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgpu-hal	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgpu-naga-bridge	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgpu-types	30.0.2	Apache-2.0 OR MIT
+crate	LW	wgsl-parse	0.6.0	Apache-2.0 OR MIT
+crate	LW	wgsl-types	0.6.0	Apache-2.0 OR MIT
+crate	LW	wide	1.8.0	Apache-2.0 OR MIT OR Zlib
+crate	W	winapi	0.3.9	Apache-2.0 OR MIT
+crate	W	windows	0.62.2	Apache-2.0 OR MIT
+crate	W	windows-collections	0.3.2	Apache-2.0 OR MIT
+crate	W	windows-core	0.62.2	Apache-2.0 OR MIT
+crate	W	windows-future	0.3.2	Apache-2.0 OR MIT
+crate	W	windows-link	0.101.0	Apache-2.0 OR MIT
+crate	W	windows-link	0.2.1	Apache-2.0 OR MIT
+crate	W	windows-numerics	0.3.1	Apache-2.0 OR MIT
+crate	W	windows-result	0.4.1	Apache-2.0 OR MIT
+crate	W	windows-strings	0.5.1	Apache-2.0 OR MIT
+crate	W	windows-sys	0.101.0	Apache-2.0 OR MIT
+crate	W	windows-sys	0.52.0	Apache-2.0 OR MIT
+crate	W	windows-sys	0.61.2	Apache-2.0 OR MIT
+crate	W	windows-targets	0.52.6	Apache-2.0 OR MIT
+crate	W	windows-threading	0.2.1	Apache-2.0 OR MIT
+crate	W	windows_x86_64_msvc	0.52.6	Apache-2.0 OR MIT
+crate	LW	winit	0.30.13	Apache-2.0
+crate	LW	winnow	1.0.5	MIT
+crate	LW	writeable	0.6.4	Unicode-3.0
+crate	LW	wyz	0.5.1	MIT
+crate	L	x11-dl	2.21.0	MIT
+crate	L	x11rb	0.13.2	Apache-2.0 OR MIT
+crate	L	x11rb-protocol	0.13.2	Apache-2.0 OR MIT
+crate	L	xcursor	0.3.12	MIT
+crate	L	xkbcommon-dl	0.4.2	MIT
+crate	L	xkeysym	0.2.1	Apache-2.0 OR MIT OR Zlib
+crate	LW	yazi	0.2.2	Apache-2.0 OR MIT
+crate	LW	yoke	0.8.4	Unicode-3.0
+crate	LW	zeno	0.3.3	Apache-2.0 OR MIT
+crate	LW	zerocopy	0.8.66	Apache-2.0 OR BSD-2-Clause OR MIT
+crate	LW	zerofrom	0.1.8	Unicode-3.0
+crate	LW	zerotrie	0.2.5	Unicode-3.0
+crate	LW	zerovec	0.11.9	Unicode-3.0
+crate	LW	zmij	1.0.23	MIT
+font	LW	Noto Sans Regular	OFL-1.1	Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+font	LW	Noto Sans Bold	OFL-1.1	Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+font	LW	Noto Sans Mono Bold	OFL-1.1	Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+font	LW	Fira Mono	OFL-1.1	Digitized data copyright © 2012-2015, The Mozilla Foundation and Telefonica S.A.
+font	L	Cantarell Regular	OFL-1.1	Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com), Copyright (c) 2010-2011, Jakub Steiner (jimmac@gmail.com).
+data	LW	AgX		github.com/MrLixm/AgXc
+data	LW	Blender Filmic		blender.org
+data	LW	tony-mc-mapface	Apache-2.0 OR MIT	github.com/h3r2tic/tony-mc-mapface
+data	LW	SMAA	MIT	github.com/iryoku/smaa
+data	LW	SDL_GameControllerDB	Zlib	github.com/mdqinc/SDL_GameControllerDB
+data	LW	Adobe Glyph List	BSD-3-Clause	github.com/adobe-type-tools/agl-aglfn
+data	LW	Chromium (AccessKit)	BSD-3-Clause	github.com/AccessKit/accesskit
+data	LW	Unicode (regex-syntax)	Unicode-DFS-2016	unicode.org
+data	LW	spin (tracing-core)	MIT	spin-rs
+data	L	Wayland	MIT	wayland.freedesktop.org
+data	L	wayland-protocols	MIT AND HPND-sell-variant	gitlab.freedesktop.org/wayland/wayland-protocols
+data	L	wlr-protocols	MIT AND HPND-sell-variant	gitlab.freedesktop.org/wlroots/wlr-protocols
+data	L	plasma-wayland-protocols	LGPL-2.1-or-later	github.com/KDE/plasma-wayland-protocols
+std	LW	Rust 1.99.1	Apache-2.0 OR MIT	rust-lang.org
+std	LW	addr2line 0.27.1	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	adler2 2.0.1	0BSD OR Apache-2.0 OR MIT	in the Rust standard library
+std	LW	cfg-if 1.0.4	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	gimli 0.34.0	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	hashbrown 0.17.1	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	libc 0.2.189	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	memchr 2.8.3	MIT OR Unlicense	in the Rust standard library
+std	LW	object 0.39.1	Apache-2.0 OR MIT	in the Rust standard library
+std	LW	rustc-demangle 0.1.28	Apache-2.0 OR MIT	in the Rust standard library

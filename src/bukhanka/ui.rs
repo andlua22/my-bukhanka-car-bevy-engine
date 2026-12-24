@@ -1,4 +1,5 @@
 pub mod controls;
+pub mod credits;
 pub mod hud;
 mod icons;
 mod loading;
@@ -30,6 +31,7 @@ impl Plugin for GameUiPlugin {
             overlay::OverlayPlugin,
             tabs::TabsPlugin,
             controls::ControlsPlugin,
+            credits::CreditsPlugin,
         ))
         .add_systems(Update, translate_window_title);
     }

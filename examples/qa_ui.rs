@@ -1,7 +1,7 @@
 //! Drives the screens of Phase 8 in the real game, by keys, pad and pointer, and takes a picture of
 //! each in both languages at three sizes.
 //!
-//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load|window|boot|panic]`
+//! `cargo run --example qa_ui -- OUT_DIR [menu|hud|tabs|settings|save|load|window|boot|credits|panic]`
 //!
 //! Set `XDG_DATA_HOME` to an empty folder, so that nobody's own saves and settings are read.
 //! `save` changes the settings and quits; `load`, run next, finds them after the restart. Both use
@@ -10,6 +10,8 @@
 //! `panic` panics on purpose in play, so that `panic.log` under `XDG_DATA_HOME` can be read: it is
 //! to end with exit code 101.
 
+#[path = "qa_ui_parts/credits.rs"]
+mod credits;
 #[path = "qa_ui_parts/hud.rs"]
 mod hud;
 #[path = "qa_ui_parts/own_folder.rs"]
@@ -751,6 +753,13 @@ fn script(out: &str, part: &str) -> Vec<Step> {
         s.push(act(|_| panic!("QA: a panic on purpose, {} m up", 3)));
         return s;
     }
+    if part == "credits" {
+        s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
+        s.push(Step::Seconds(WARMUP_S));
+        s.extend(credits::script());
+        s.extend(quit());
+        return s;
+    }
     if matches!(part, "window" | "boot") {
         s.extend([act(|world| world.resource_mut::<HoldBoot>().0 = false), until_state(AppState::MainMenu)]);
         s.push(Step::Seconds(WARMUP_S));
@@ -810,7 +819,10 @@ fn script(out: &str, part: &str) -> Vec<Step> {
     s.push(expect_focus(LocKey::MenuNewGame));
     s.extend(key(ArrowDown));
     s.extend(key(ArrowDown));
+    s.push(expect_focus(LocKey::MenuCredits));
+    s.extend(key(ArrowDown));
     s.push(expect_focus(LocKey::MenuQuit));
+    s.extend(key(ArrowUp));
     s.extend(key(ArrowUp));
     s.extend(key(Enter));
     s.extend([expect_screen(LocKey::MenuBack, "Enter on Settings opens them"), expect_focus(LocKey::MenuBack)]);
