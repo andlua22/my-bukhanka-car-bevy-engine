@@ -45,6 +45,12 @@ fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
     let joined = named.expect("a thread").join().is_err();
     let second = fs::read_to_string(&log).unwrap_or_default();
 
+    // A path under the home directory is not to carry the player's name into the log.
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).expect("a home directory");
+    let inside = PathBuf::from(&home).join("yard.ron").display().to_string();
+    let _ = panic::catch_unwind(|| panic!("cannot open {inside}"));
+    let third = fs::read_to_string(&log).unwrap_or_default();
+
     // A message out of all measure, many times over: two logs, neither past its size.
     let mut entries = Vec::new();
     for _ in 0..12 {
@@ -74,7 +80,7 @@ fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
 
     assert!(!made_early, "nothing is made before there is something to write");
     assert!(caught && joined && survived);
-    assert_eq!(SAID.load(Ordering::SeqCst), 2 + 12 + 8 + 1, "the hook before is still called");
+    assert_eq!(SAID.load(Ordering::SeqCst), 3 + 12 + 8 + 1, "the hook before is still called");
     for part in ["a bolt of 17 mm", &format!("panic_log_tests.rs:{BOLT_LINE}:"), "unix time", env!("CARGO_PKG_VERSION")] {
         assert!(first.contains(part), "no {part:?} in:\n{first}");
     }
@@ -85,6 +91,8 @@ fn a_panic_is_logged_as_well_as_said_and_the_log_stays_small() {
         assert!(first.contains(NO_NAMES) && !first.contains("<unknown>"), "{first}");
     }
     assert!(second.starts_with(&first) && second.contains("thread worker") && second.contains("on another thread"));
+    let under_home = PathBuf::from("~").join("yard.ron").display().to_string();
+    assert!(third.contains(&format!("cannot open {under_home}")) && !third.contains(&home), "{third}");
     assert!(entries.iter().all(|&n| n > 0 && n <= MAX_ENTRY_BYTES as u64), "{entries:?}");
     assert!(sizes.iter().all(|&n| n > 0 && n <= MAX_BYTES), "{sizes:?}");
     assert!(readable, "cut between characters");
